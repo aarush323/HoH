@@ -17,7 +17,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from ._compat import current_correlation_id, get_logger, jsonify
+from ..core.logging import get_correlation_id, get_logger
+from ..core.utils import jsonable
 
 __all__ = [
     "ApiError",
@@ -74,7 +75,7 @@ class ApiError(Exception):
             self.code = code
         elif self.status_code in _DEFAULT_CODES:
             self.code = _DEFAULT_CODES[self.status_code]
-        self.detail: dict[str, Any] = jsonify(dict(detail or {}))
+        self.detail: dict[str, Any] = jsonable(dict(detail or {}))
         self.headers: dict[str, str] = dict(headers or {})
 
 
@@ -124,10 +125,10 @@ def error_body(
         "error": {
             "code": code,
             "message": message,
-            "detail": jsonify(dict(detail or {})),
+            "detail": jsonable(dict(detail or {})),
         }
     }
-    cid = correlation_id or current_correlation_id()
+    cid = correlation_id or get_correlation_id()
     if cid and cid != "-":
         payload["correlation_id"] = cid
     return payload
@@ -183,7 +184,7 @@ def install_exception_handlers(app: FastAPI) -> None:
             422,
             "unprocessable_entity",
             "Request validation failed",
-            detail={"errors": jsonify(exc.errors())},
+            detail={"errors": jsonable(exc.errors())},
         )
 
     @app.exception_handler(Exception)

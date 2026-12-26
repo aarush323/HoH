@@ -8,23 +8,27 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 
-from .._compat import call_first_method, maybe_await, setting, to_dict
+from ...core.config import Settings
+from ...core.utils import to_mapping
 from ..auth import Principal, require_role
 from ..deps import get_app_settings, get_dashboard_repo
 from ..errors import NotFound, ServiceUnavailable
+from ..scoring import call_method
 
 router = APIRouter(prefix="/api", tags=["dashboard"])
 
 
 async def _dashboard_call(repo: Any, names: tuple[str, ...], **kwargs: Any) -> dict[str, Any]:
-    found, result = call_first_method(repo, names, **kwargs)
-    if not found:
-        raise ServiceUnavailable(
-            "Dashboard repository does not implement the requested query",
-            detail={"expected": list(names)},
-        )
-    data = await maybe_await(result)
-    payload = to_dict(data)
+    try:
+        data, _ = await call_method(repo, names, **kwargs)
+    except ServiceUnavailable as exc:
+        if exc.detail.get("expected_one_of"):
+            raise ServiceUnavailable(
+                "Dashboard repository does not implement the requested query",
+                detail={"expected": list(names)},
+            ) from exc
+        raise
+    payload = to_mapping(data)
     if not payload and isinstance(data, list):
         return {"items": data}
     return payload
@@ -67,23 +71,11 @@ async def dashboard_trends(
     return await _dashboard_call(repo, ("trends", "get_trends", "risk_trends", "weekly_trends"))
 
 
-def _metrics_path(settings: Any) -> Path:
-    configured = setting(
-        settings,
-        "metrics_json_path",
-        "ews_report_path",
-        "reports_path",
-        default=None,
-    )
-    if configured:
-        path = Path(str(configured))
-        if path.suffix != ".json":
-            path = path / "metrics.json"
-        return path if path.is_absolute() else Path.cwd() / path
-    reports = Path(str(setting(settings, "reports_dir", default="reports")))
-    if not reports.is_absolute():
-        reports = Path.cwd() / reports
-    return reports / "metrics.json"
+def _metrics_path(settings: Settings) -> Path:
+    path = Path(settings.ews_report_path)
+    if path.suffix != ".json":
+        path = path / "metrics.json"
+    return path if path.is_absolute() else Path.cwd() / path
 
 
 @router.get("/models/report")

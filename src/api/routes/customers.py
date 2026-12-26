@@ -15,7 +15,8 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 
-from .._compat import first_attr, jsonify, to_dict
+from ...core.utils import jsonable, pick, to_mapping, to_records
+from ...domain.enums import HARD_STOP_RULES
 from ..auth import Principal, require_role
 from ..deps import (
     get_cassandra,
@@ -56,12 +57,7 @@ SORTABLE_COLUMNS = frozenset(
 
 _SORT_ALIASES = {"latest_risk_score": "risk_score"}
 
-COMPLIANCE_FLAGS: tuple[tuple[str, str], ...] = (
-    ("fraud_flag", "Confirmed fraud flag"),
-    ("legal_npa_flag", "Account under legal/NPA proceedings"),
-    ("existing_restructuring", "Active restructuring plan in place"),
-    ("kyc_lapsed", "KYC expired - regulatory outreach hold"),
-)
+COMPLIANCE_FLAGS: tuple[tuple[str, str], ...] = tuple(HARD_STOP_RULES.items())
 
 _CUSTOMER_GET_METHODS = ("get", "get_customer", "fetch", "get_by_id", "find")
 _WATCHLIST_METHODS = ("list_watchlist", "list_customers", "watchlist", "list", "fetch_watchlist")
@@ -81,7 +77,7 @@ def _attention_series(weights: Any) -> list[dict[str, Any]]:
     series: list[dict[str, Any]] = []
     for index, item in enumerate(weights):
         if isinstance(item, dict):
-            series.append(jsonify(item))
+            series.append(jsonable(item))
         else:
             try:
                 series.append({"week": index + 1, "weight": float(item)})
@@ -105,7 +101,7 @@ async def _get_customer(repo: Any, customer_id: str) -> dict[str, Any]:
         raise ServiceUnavailable(
             "Customer lookup failed", detail={"customer_id": customer_id, "error": repr(exc)}
         ) from exc
-    customer = to_dict(result)
+    customer = to_mapping(result)
     if not customer:
         raise NotFound("Customer not found", detail={"customer_id": customer_id})
     return customer
@@ -122,8 +118,8 @@ async def _latest_prediction(repo: Any | None, customer_id: str) -> dict[str, An
         raise
     except Exception:  # noqa: BLE001 - prediction history is optional context
         return None
-    prediction = to_dict(result)
-    return jsonify(prediction) if prediction else None
+    prediction = to_mapping(result)
+    return jsonable(prediction) if prediction else None
 
 
 async def _history(
@@ -216,10 +212,14 @@ def _driver_changes(before: dict[str, Any], after: dict[str, Any]) -> list[dict[
             if not isinstance(factor, dict):
                 continue
             name = factor.get("feature") or factor.get("name")
-            value = first_attr(
+            value = pick(
                 factor,
-                ("contribution", "log_odds", "shap_value", "value", "weight"),
-                None,
+                "contribution",
+                "log_odds",
+                "shap_value",
+                "value",
+                "weight",
+                default=None,
             )
             if name is None or value is None:
                 continue
@@ -320,21 +320,15 @@ async def list_customers(
 def _normalise_page(result: Any, *, limit: int, offset: int) -> tuple[list[dict[str, Any]], int]:
     if isinstance(result, tuple) and len(result) == 2:
         rows, total = result
-        return _records(rows), int(total or 0)
+        return to_records(rows), int(total or 0)
     if isinstance(result, dict):
         rows = result.get("items") or result.get("rows") or result.get("data") or []
         total = result.get("total")
         if total is None:
             total = result.get("count")
-        return _records(rows), int(total if total is not None else offset + len(rows))
-    rows = _records(result)
+        return to_records(rows), int(total if total is not None else offset + len(rows))
+    rows = to_records(result)
     return rows, offset + len(rows)
-
-
-def _records(value: Any) -> list[dict[str, Any]]:
-    from .._compat import to_records
-
-    return to_records(value)
 
 
 @router.get("/{customer_id}", response_model=CustomerDetailResponse)
@@ -378,12 +372,12 @@ async def customer_detail(
         }
 
     return CustomerDetailResponse(
-        customer=jsonify(customer),
+        customer=jsonable(customer),
         compliance=_compliance(customer),
         history=history,
         latest_prediction=prediction,
         score=score,
-        shap=jsonify(prediction.get("top_factors") if prediction else []) or [],
+        shap=jsonable(prediction.get("top_factors") if prediction else []) or [],
         attention=_attention_series(prediction.get("attention_weights") if prediction else None),
         degraded=degraded,
     )
@@ -495,11 +489,11 @@ async def analyze_transactions(
     return TxnAnalyzeResponse(
         customer_id=customer_id,
         transaction_count=len(body.transactions),
-        transactions=jsonify(analysis.get("transactions") or []),
+        transactions=jsonable(analysis.get("transactions") or []),
         overrides=overrides,
         score=score,
         latency_ms=round(clock.ms, 3),
-        categories=jsonify(analysis.get("categories") or {}),
+        categories=jsonable(analysis.get("categories") or {}),
     )
 
 
@@ -517,7 +511,7 @@ async def _analyze_transactions(service: Any, transactions: list[dict[str, Any]]
         raise ServiceUnavailable(
             "Transaction intelligence failed", detail={"error": repr(exc)}
         ) from exc
-    data = to_dict(result)
+    data = to_mapping(result)
     merged: dict[str, Any] = {}
     for key in ("overrides", "ews_overrides", "transactions", "categories", "summary"):
         value = data.get(key)

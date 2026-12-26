@@ -8,7 +8,8 @@ from typing import Any, Mapping
 
 from fastapi import APIRouter, Request, Response
 
-from .._compat import demo_mode, get_logger, setting
+from ...core.config import get_settings
+from ...core.logging import get_logger
 
 router = APIRouter(tags=["health"])
 
@@ -65,12 +66,12 @@ async def _evaluate(app: Any, timeout: float) -> dict[str, dict[str, Any]]:
 async def health(request: Request) -> dict[str, Any]:
     """Liveness: the process is up and serving requests."""
 
-    settings = getattr(request.app.state, "settings", None)
+    settings = getattr(request.app.state, "settings", None) or get_settings()
     return {
         "status": "ok",
-        "service": str(setting(settings, "app_name", default="Early Signal")),
-        "version": str(setting(settings, "api_version", default="2.0.0")),
-        "demo_mode": demo_mode(settings),
+        "service": settings.app_name,
+        "version": settings.app_version,
+        "demo_mode": settings.demo_mode,
     }
 
 
@@ -78,8 +79,8 @@ async def health(request: Request) -> dict[str, Any]:
 async def ready(request: Request, response: Response) -> dict[str, Any]:
     """Deep readiness across PG, Cassandra, Redis, Kafka and the EWS bundle."""
 
-    settings = getattr(request.app.state, "settings", None)
-    timeout = float(setting(settings, "readiness_timeout_seconds", default=2.0) or 2.0)
+    settings = getattr(request.app.state, "settings", None) or get_settings()
+    timeout = settings.readiness_timeout_seconds
     checks = await _evaluate(request.app, timeout)
 
     if not checks:  # nothing initialised yet (e.g. fresh worker boot)

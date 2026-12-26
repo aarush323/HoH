@@ -36,7 +36,6 @@ import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from starlette.websockets import WebSocketDisconnect  # noqa: E402
 
-from src.api._compat import ApiSettings  # noqa: E402
 from src.api.auth import (  # noqa: E402
     DEV_PASSWORD,
     create_access_token,
@@ -49,6 +48,7 @@ from src.api.deps import get_interventions_repo  # noqa: E402
 from src.api.errors import ServiceUnavailable  # noqa: E402
 from src.api.main import create_app  # noqa: E402
 from src.api.sse import SSEHub, SSEHubFull, format_sse  # noqa: E402
+from src.core.config import Settings  # noqa: E402
 
 UTC_WEEK = "2026-01-05"
 
@@ -58,8 +58,9 @@ UTC_WEEK = "2026-01-05"
 # ---------------------------------------------------------------------------
 
 
-def make_settings(**overrides: Any) -> ApiSettings:
+def make_settings(**overrides: Any) -> Settings:
     base: dict[str, Any] = dict(
+        environment="test",
         demo_mode=True,
         seed_demo_users=True,
         jwt_secret="unit-test-secret-value-please-ignore",
@@ -69,15 +70,15 @@ def make_settings(**overrides: Any) -> ApiSettings:
         cors_origins="http://console.earlysignal.test,http://localhost:5173",
         startup_timeout_seconds=0.05,
         readiness_timeout_seconds=0.25,
-        sse_heartbeat_seconds=0.02,
+        sse_keepalive_seconds=0.02,
         sse_max_clients=16,
-        reports_dir=str(ROOT / "reports"),
+        ews_report_path=str(ROOT / "reports" / "metrics.json"),
     )
     base.update(overrides)
-    return ApiSettings(**base)
+    return Settings(_env_file=None, **base)
 
 
-def token_for(role: str, settings: ApiSettings, *, user_id: str | None = None) -> str:
+def token_for(role: str, settings: Settings, *, user_id: str | None = None) -> str:
     subject = user_id or str(
         uuid.uuid5(uuid.NAMESPACE_DNS, f"{role.lower()}@earlysignal.local")
     )
@@ -86,7 +87,7 @@ def token_for(role: str, settings: ApiSettings, *, user_id: str | None = None) -
     )
 
 
-def auth(role: str = "ANALYST", *, settings: ApiSettings | None = None, user_id: str | None = None) -> dict[str, str]:
+def auth(role: str = "ANALYST", *, settings: Settings | None = None, user_id: str | None = None) -> dict[str, str]:
     resolved = settings or make_settings()
     return {"Authorization": f"Bearer {token_for(role, resolved, user_id=user_id)}"}
 
@@ -646,7 +647,7 @@ INTERVENTIONS = [
 class Harness:
     """One hermetic app + all fakes, wired through the real DI seams."""
 
-    def __init__(self, *, settings: ApiSettings | None = None, interventions: list[dict[str, Any]] | None = None) -> None:
+    def __init__(self, *, settings: Settings | None = None, interventions: list[dict[str, Any]] | None = None) -> None:
         self.settings = settings or make_settings()
         self.interventions = FakeInterventionsRepo(interventions or INTERVENTIONS)
         self.users = FakeUsersRepo()

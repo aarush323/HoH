@@ -23,6 +23,11 @@ __all__ = [
     "StressType",
     "InterventionMethod",
     "Role",
+    "ROLE_LEVELS",
+    "role_value",
+    "role_level",
+    "status_value",
+    "intervention_statuses",
     # Supporting closed vocabularies used by the same contracts
     "Severity",
     "ProductType",
@@ -392,6 +397,38 @@ class VoiceRole(str, Enum):
 
     AGENT = "agent"
     CUSTOMER = "customer"
+
+
+#: Ordered RBAC hierarchy (higher number grants everything below it).
+ROLE_LEVELS: dict[str, int] = {
+    Role.ANALYST.value: 1,
+    Role.APPROVER.value: 2,
+    Role.ADMIN.value: 3,
+}
+
+
+def role_value(role: object) -> str:
+    """Canonical uppercase role label for enum members or raw strings."""
+    if role is None:
+        return ""
+    return str(getattr(role, "value", role)).strip().upper()
+
+
+def role_level(role: object) -> int:
+    """Numeric RBAC rank; unknown roles rank ``0``."""
+    return ROLE_LEVELS.get(role_value(role), 0)
+
+
+def status_value(status: object) -> str:
+    """Canonical uppercase intervention status label."""
+    if status is None:
+        return ""
+    return str(getattr(status, "value", status)).strip().upper()
+
+
+def intervention_statuses() -> tuple[str, ...]:
+    """Valid intervention status labels in canonical order."""
+    return tuple(member.value for member in InterventionStatus)
 
 
 #: Canonical product vocabulary, in dataset order.

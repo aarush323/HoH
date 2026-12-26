@@ -8,13 +8,11 @@ from typing import Any, AsyncIterator
 from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 
-from .._compat import (
-    current_correlation_id,
-    get_logger,
-    jsonify,
-    optional_attr,
-    role_level,
-)
+from ...core.logging import get_correlation_id, get_logger
+from ...core.utils import jsonable
+from ...domain.enums import role_level
+from ...domain.events import TOPIC_TELEMETRY_RAW, kafka_headers
+from ...domain.schemas import TelemetryRecord46
 from ..auth import Principal, decode_token, principal_from_claims, require_role
 from ..deps import (
     get_app_settings,
@@ -23,7 +21,7 @@ from ..deps import (
     get_sse_hub,
 )
 from ..errors import Forbidden, ServiceUnavailable, Unauthorized, UnprocessableEntity
-from ..events import TELEMETRY_TOPIC, build_headers, publish_json, telemetry_event
+from ..events import publish_json, telemetry_event
 from ..schemas import IngestAcceptedResponse, ReplayRequest, ReplayResponse
 from ..sse import SSEHubFull
 
@@ -31,60 +29,22 @@ router = APIRouter(tags=["ingest"])
 
 _log = get_logger("src.api.ingest")
 
-_IDENTITY_FIELDS = ("customer_id", "cust_id")
-_TIME_FIELDS = ("observation_week", "week", "observation_date")
-
 
 def _validate_telemetry(record: dict[str, Any]) -> dict[str, Any]:
     """Validate a payload against the canonical ``TelemetryRecord46`` contract."""
 
-    model = optional_attr("src.domain.schemas", "TelemetryRecord46")
-    if model is not None:
-        try:
-            instance = model(**record)
-        except Exception as exc:  # pydantic.ValidationError or TypeError
-            errors = getattr(exc, "errors", None)
-            detail = (
-                jsonify(errors()) if callable(errors) else {"errors": [{"msg": str(exc)}]}
-            )
-            raise UnprocessableEntity(
-                "TelemetryRecord46 validation failed",
-                detail=detail if isinstance(detail, dict) else {"errors": detail},
-            ) from exc
-        dumper = getattr(instance, "model_dump", None) or getattr(instance, "dict", None)
-        if callable(dumper):
-            payload = dumper(mode="json") if _accepts_mode(dumper) else dumper()
-            return dict(payload)
-        return dict(record)
-
-    # Local fallback contract: identity + observation week are mandatory.
-    if not any(record.get(field) not in (None, "") for field in _IDENTITY_FIELDS):
-        raise UnprocessableEntity(
-            "TelemetryRecord46 validation failed",
-            detail={"errors": [{"loc": ["customer_id"], "msg": "field required"}]},
-        )
-    if not any(record.get(field) not in (None, "") for field in _TIME_FIELDS):
-        raise UnprocessableEntity(
-            "TelemetryRecord46 validation failed",
-            detail={"errors": [{"loc": ["observation_week"], "msg": "field required"}]},
-        )
-    cleaned: dict[str, Any] = {}
-    for key, value in record.items():
-        if value is None:
-            continue
-        if isinstance(value, float) and (value != value):
-            cleaned[key] = None
-            continue
-        cleaned[key] = value
-    return cleaned
-
-
-def _accepts_mode(dumper: Any) -> bool:  # pragma: no cover - pydantic version detail
     try:
-        dumper(mode="json")
-        return True
-    except TypeError:
-        return False
+        instance = TelemetryRecord46.model_validate(record)
+    except Exception as exc:  # pydantic.ValidationError or TypeError
+        errors = getattr(exc, "errors", None)
+        detail = (
+            jsonable(errors()) if callable(errors) else {"errors": [{"msg": str(exc)}]}
+        )
+        raise UnprocessableEntity(
+            "TelemetryRecord46 validation failed",
+            detail=detail if isinstance(detail, dict) else {"errors": detail},
+        ) from exc
+    return instance.model_dump(mode="json")
 
 
 def _extract_record(payload: dict[str, Any]) -> dict[str, Any]:
@@ -96,11 +56,8 @@ def _extract_record(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _customer_id(record: dict[str, Any]) -> str:
-    for field in _IDENTITY_FIELDS:
-        value = record.get(field)
-        if value not in (None, ""):
-            return str(value)
-    return ""
+    value = record.get("customer_id")
+    return str(value) if value not in (None, "") else ""
 
 
 @router.post("/api/ingest", status_code=202, response_model=IngestAcceptedResponse)
@@ -120,29 +77,29 @@ async def ingest(
             detail={"errors": [{"loc": ["customer_id"], "msg": "field required"}]},
         )
 
-    correlation_id = current_correlation_id()
-    if correlation_id in ("", "-"):
+    correlation_id = get_correlation_id()
+    if not correlation_id or correlation_id == "-":
         correlation_id = str(uuid.uuid4())
 
     event = telemetry_event(record, correlation_id=correlation_id)
     await publish_json(
         producer,
-        TELEMETRY_TOPIC,
+        TOPIC_TELEMETRY_RAW,
         event,
         key=customer_id,
-        headers=build_headers("telemetry", correlation_id),
+        headers=kafka_headers(event),
     )
     _log.info(
         "telemetry_ingested",
         customer_id=customer_id,
-        event_id=event["event_id"],
+        event_id=str(event.event_id),
         actor=principal.user_id,
     )
     return IngestAcceptedResponse(
-        event_id=str(event["event_id"]),
+        event_id=str(event.event_id),
         correlation_id=correlation_id,
         customer_id=customer_id,
-        topic=TELEMETRY_TOPIC,
+        topic=TOPIC_TELEMETRY_RAW,
     )
 
 

@@ -105,15 +105,33 @@ class KafkaEnvelope(BaseModel):
     EVENT_TYPE: ClassVar[str] = "unknown"
 
     event_id: UUID = Field(default_factory=uuid4)
-    correlation_id: UUID = Field(default_factory=uuid4)
+    correlation_id: str = Field(
+        default_factory=lambda: str(uuid4()),
+        min_length=1,
+        max_length=128,
+        description="Opaque trace token from the originating request or worker.",
+    )
 
-    @field_validator("correlation_id", "event_id", mode="before")
+    @field_validator("event_id", mode="before")
     @classmethod
-    def _normalise_uuid(cls, value: Any) -> Any:
+    def _normalise_event_id(cls, value: Any) -> Any:
         """Accept UUID objects or canonical UUID strings; reject anything else."""
         if isinstance(value, str):
             UUID(value)  # raises ValueError with a clear message
         return value
+
+    @field_validator("correlation_id", mode="before")
+    @classmethod
+    def _normalise_correlation_id(cls, value: Any) -> Any:
+        """Preserve opaque trace tokens; canonicalize UUIDs to strings."""
+        if isinstance(value, UUID):
+            return str(value)
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                raise ValueError("correlation_id must not be empty")
+            return text
+        raise ValueError("correlation_id must be a string or UUID")
 
     @property
     def event_type(self) -> str:

@@ -182,6 +182,33 @@ def test_legacy_streaming_dependency_shim_does_not_exist() -> None:
     assert not (SRC / "streaming" / "_deps.py").exists()
 
 
+def test_api_compat_shim_and_legacy_symbols_do_not_exist() -> None:
+    assert not (SRC / "api" / "_compat.py").exists()
+    forbidden = (
+        "src.api._compat",
+        "ApiSettings",
+        "jsonify",
+        "first_attr",
+        "import_optional",
+        "is_awaitable",
+        "maybe_await",
+        "TELEMETRY_TOPIC",
+        "INTERVENTIONS_TOPIC",
+        "build_headers",
+        "reports_dir",
+        "sse_heartbeat_seconds",
+        "ws_token_ttl_seconds",
+        "api_version",
+    )
+    violations: list[str] = []
+    for path in sorted((SRC / "api").rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        for token in forbidden:
+            if token in text:
+                violations.append(f"{path.relative_to(ROOT)} contains {token}")
+    assert not violations, "\n".join(violations)
+
+
 def test_runtime_code_has_no_duplicate_event_or_metric_shims() -> None:
     forbidden = (
         "StreamingSettings",

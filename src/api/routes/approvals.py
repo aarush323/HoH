@@ -18,17 +18,14 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
 
-from .._compat import (
-    current_correlation_id,
-    intervention_statuses,
-    jsonify,
-    status_value,
-    to_dict,
-)
+from ...core.logging import get_correlation_id
+from ...core.utils import await_maybe, jsonable, to_mapping, to_records
+from ...domain.enums import intervention_statuses, status_value
+from ...domain.events import TOPIC_INTERVENTIONS, kafka_headers
 from ..auth import Principal, require_role
 from ..deps import get_audit_repo, get_interventions_repo
 from ..errors import Conflict, NotFound, ServiceUnavailable, UnprocessableEntity
-from ..events import INTERVENTIONS_TOPIC, build_headers, intervention_event, publish_best_effort
+from ..events import intervention_event, publish_best_effort
 from ..schemas import (
     ApprovalActionResponse,
     ApprovalListResponse,
@@ -77,7 +74,7 @@ async def _get_intervention(repo: Any, intervention_id: int) -> dict[str, Any]:
             "Intervention lookup failed",
             detail={"intervention_id": intervention_id, "error": repr(exc)},
         ) from exc
-    row = to_dict(result)
+    row = to_mapping(result)
     if not row:
         raise NotFound("Intervention not found", detail={"intervention_id": intervention_id})
     return row
@@ -124,7 +121,7 @@ async def _transition(
         ) from exc
     if result is None or result is False:
         return None
-    row = to_dict(result)
+    row = to_mapping(result)
     return row or None
 
 
@@ -137,7 +134,6 @@ async def _resume_graph(
     if not thread_id:
         return False, "no_checkpoint_thread"
 
-    from .._compat import import_optional, is_awaitable
     from ..deps import get_graph
 
     try:
@@ -148,11 +144,13 @@ async def _resume_graph(
         return False, "graph_unavailable"
 
     payload: Any = {"resume": decision}
-    types_module = import_optional("langgraph.types")
-    command_cls = getattr(types_module, "Command", None) if types_module else None
-    if command_cls is not None:
+    try:
+        from langgraph.types import Command
+    except ImportError:
+        Command = None  # type: ignore[assignment,misc]
+    if Command is not None:
         try:
-            payload = command_cls(resume=decision)
+            payload = Command(resume=decision)
         except Exception:  # noqa: BLE001 - older langgraph signature
             payload = {"resume": decision}
 
@@ -165,8 +163,7 @@ async def _resume_graph(
             result = method(payload, config=config) if name in {"ainvoke", "invoke"} else method(
                 str(thread_id), decision
             )
-            if is_awaitable(result):
-                await result
+            await await_maybe(result)
             return True, None
         except Exception as exc:  # noqa: BLE001 - checkpoint errors are reported
             return False, f"{exc.__class__.__name__}: {exc}"
@@ -193,18 +190,18 @@ async def _emit_intervention(
     except ServiceUnavailable as exc:
         return False, str(exc.message)
 
-    correlation_id = current_correlation_id()
-    if correlation_id in {"", "-"}:
+    correlation_id = get_correlation_id()
+    if not correlation_id or correlation_id == "-":
         correlation_id = actor_id
     event = intervention_event(
         row, status=status, correlation_id=correlation_id, actor_id=actor_id
     )
     return await publish_best_effort(
         producer,
-        INTERVENTIONS_TOPIC,
+        TOPIC_INTERVENTIONS,
         event,
         key=str(row.get("customer_id") or ""),
-        headers=build_headers("intervention", correlation_id),
+        headers=kafka_headers(event),
     )
 
 
@@ -226,7 +223,7 @@ def _action_response(
         resumed=resumed,
         resume_error=resume_error,
         dispatched=dispatched,
-        intervention=jsonify(row),
+        intervention=jsonable(row),
     )
 
 
@@ -269,7 +266,7 @@ async def list_approvals(
         counts, _ = await call_method(repo, _COUNT_METHODS)
         summary = {
             status_value(key): int(value)
-            for key, value in to_dict(counts).items()
+            for key, value in to_mapping(counts).items()
             if _is_int(value)
         }
     except Exception:  # noqa: BLE001 - summary is optional context
@@ -290,8 +287,6 @@ def _is_int(value: Any) -> bool:
 
 
 def _page(result: Any, *, limit: int, offset: int) -> tuple[list[dict[str, Any]], int]:
-    from .._compat import to_records
-
     if isinstance(result, tuple) and len(result) == 2:
         return to_records(result[0]), int(result[1] or 0)
     if isinstance(result, dict):
@@ -494,7 +489,7 @@ async def audit_log(
         counts, _ = await call_method(interventions_repo, _COUNT_METHODS)
         outcomes["status_counts"] = {
             status_value(key): int(value)
-            for key, value in to_dict(counts).items()
+            for key, value in to_mapping(counts).items()
             if _is_int(value)
         }
     except Exception:  # noqa: BLE001 - outcomes are additive context

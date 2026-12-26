@@ -13,7 +13,8 @@ import json
 import math
 import uuid
 from contextlib import suppress
-from datetime import date, datetime, timezone
+from dataclasses import asdict, is_dataclass
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from typing import Any, Callable, Mapping
@@ -29,6 +30,7 @@ __all__ = [
     "jsonable",
     "json_dumps",
     "to_mapping",
+    "to_records",
     "pick",
     "coerce_int",
     "coerce_float",
@@ -126,14 +128,25 @@ def jsonable(value: Any) -> Any:
         return jsonable(value.value)
     if isinstance(value, Decimal):
         return jsonable(float(value))
-    if isinstance(value, (datetime, date)):
+    if isinstance(value, (datetime, date, time)):
         return value.isoformat()
+    if isinstance(value, timedelta):
+        return value.total_seconds()
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("utf-8", "replace")
+    if isinstance(value, (uuid.UUID,)):
+        return str(value)
     if isinstance(value, Mapping):
         return {str(k): jsonable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
         return [jsonable(v) for v in value]
     if hasattr(value, "model_dump"):
-        return jsonable(value.model_dump())
+        with suppress(Exception):
+            return jsonable(value.model_dump(mode="json"))
+        with suppress(Exception):
+            return jsonable(value.model_dump())
+    if is_dataclass(value) and not isinstance(value, type):
+        return jsonable(asdict(value))
     if hasattr(value, "item"):  # numpy scalars
         with suppress(Exception):
             return jsonable(value.item())
@@ -153,23 +166,42 @@ def to_mapping(value: Any) -> dict[str, Any]:
         return {}
     if isinstance(value, Mapping):
         return dict(value)
-    if hasattr(value, "model_dump"):
-        with suppress(Exception):
-            dumped = value.model_dump()
-            if isinstance(dumped, Mapping):
-                return dict(dumped)
-    if hasattr(value, "dict"):
-        with suppress(Exception):
-            dumped = value.dict()  # type: ignore[attr-defined]
-            if isinstance(dumped, Mapping):
-                return dict(dumped)
+    for attr in ("model_dump", "dict", "_asdict"):
+        dumper = getattr(value, attr, None)
+        if callable(dumper):
+            with suppress(Exception):
+                dumped = dumper()
+                if isinstance(dumped, Mapping):
+                    return dict(dumped)
+    if is_dataclass(value) and not isinstance(value, type):
+        return asdict(value)
     if hasattr(value, "__dict__"):
         return {
             key: val
             for key, val in vars(value).items()
-            if not key.startswith("_")
+            if not key.startswith("_") and not callable(val)
         }
-    return {"value": value}
+    return {}
+
+
+def to_records(value: Any) -> list[dict[str, Any]]:
+    """Normalise a DataFrame / list / single object into JSON-safe records."""
+    if value is None:
+        return []
+    if (
+        value.__class__.__name__ == "DataFrame"
+        and hasattr(value, "to_dict")
+        and hasattr(value, "columns")
+    ):
+        with suppress(Exception):
+            return [jsonable(record) for record in value.to_dict("records")]
+        return []
+    if isinstance(value, Mapping):
+        return [jsonable(dict(value))]
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [jsonable(to_mapping(item)) for item in value]
+    record = to_mapping(value)
+    return [jsonable(record)] if record else []
 
 
 def pick(mapping: Mapping[str, Any], *names: str, default: Any = None) -> Any:

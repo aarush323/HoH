@@ -17,13 +17,12 @@ import inspect
 import time
 from typing import Any, Iterable, Mapping
 
-from ._compat import (
-    first_attr,
-    get_logger,
-    is_awaitable,
-    jsonify,
-    maybe_await,
-    to_dict,
+from ..core.logging import get_logger
+from ..core.utils import (
+    await_maybe,
+    jsonable,
+    pick,
+    to_mapping,
     to_records,
 )
 from .errors import ServiceUnavailable
@@ -69,7 +68,7 @@ async def call_method(target: Any, names: Iterable[str], /, **available: Any) ->
         if not callable(method):
             continue
         result = call_supported(method, **available)
-        return await maybe_await(result), name
+        return await await_maybe(result), name
     raise ServiceUnavailable(
         "Required collaborator method is missing",
         detail={"expected_one_of": list(names), "target": type(target).__name__},
@@ -130,50 +129,59 @@ async def fetch_score_traces(
 def normalise_score(result: Any) -> dict[str, Any]:
     """Stable JSON view of a ``ScoreResult`` (model / dict / dataclass)."""
 
-    data = to_dict(result)
+    data = to_mapping(result)
     attribution = data.get("attribution")
-    attribution_dict = to_dict(attribution) if attribution is not None else {}
+    attribution_dict = to_mapping(attribution) if attribution is not None else {}
 
-    risk_score = first_attr(
+    risk_score = pick(
         data,
-        ("risk_score", "calibrated_probability", "calibrated_prob", "probability", "risk"),
-        None,
+        "risk_score",
+        "calibrated_probability",
+        "calibrated_prob",
+        "probability",
+        "risk",
     )
-    tier = first_attr(data, ("risk_tier", "tier", "new_tier"), None)
+    tier = pick(data, "risk_tier", "tier", "new_tier")
 
-    factors = first_attr(
+    factors = pick(
         data,
-        ("top_factors", "top_drivers", "drivers", "shap", "factors"),
-        attribution_dict.get("factors") if attribution_dict else None,
+        "top_factors",
+        "top_drivers",
+        "drivers",
+        "shap",
+        "factors",
+        default=attribution_dict.get("factors") if attribution_dict else None,
     )
-    attention = first_attr(
+    attention = pick(
         data,
-        ("attention_weights", "attention", "attention_by_week"),
-        attribution_dict.get("attention_weights") if attribution_dict else None,
+        "attention_weights",
+        "attention",
+        "attention_by_week",
+        default=attribution_dict.get("attention_weights") if attribution_dict else None,
     )
 
     normalized = {
         "risk_score": _as_float(risk_score),
         "risk_tier": _as_str(tier),
-        "lgb_prob": _as_float(first_attr(data, ("lgb_prob", "lgb_probability"), None)),
-        "gru_prob": _as_float(first_attr(data, ("gru_prob", "gru_probability"), None)),
-        "model_version": _as_str(first_attr(data, ("model_version", "version"), None)),
-        "top_factors": jsonify(list(factors or [])),
-        "attention_weights": jsonify(list(attention or [])),
-        "fired_rules": jsonify(list(first_attr(data, ("fired_rules", "rules"), []) or [])),
-        "stages": jsonify(first_attr(data, ("stages", "trace", "stage_trace"), []) or []),
+        "lgb_prob": _as_float(pick(data, "lgb_prob", "lgb_probability")),
+        "gru_prob": _as_float(pick(data, "gru_prob", "gru_probability")),
+        "model_version": _as_str(pick(data, "model_version", "version")),
+        "top_factors": jsonable(list(factors or [])),
+        "attention_weights": jsonable(list(attention or [])),
+        "fired_rules": jsonable(list(pick(data, "fired_rules", "rules", default=[]) or [])),
+        "stages": jsonable(pick(data, "stages", "trace", "stage_trace", default=[]) or []),
         "latency_ms": _as_float(
-            first_attr(data, ("total_ms", "latency_ms", "scoring_latency_ms", "elapsed_ms"), None)
+            pick(data, "total_ms", "latency_ms", "scoring_latency_ms", "elapsed_ms")
         ),
-        "observation_week": _as_str(first_attr(data, ("observation_week", "week"), None)),
-        "customer_id": _as_str(first_attr(data, ("customer_id",), None)),
+        "observation_week": _as_str(pick(data, "observation_week", "week")),
+        "customer_id": _as_str(pick(data, "customer_id")),
     }
     # Keep any extra attribution keys (counterfactual deltas etc.) reachable.
     if attribution_dict:
-        normalized["attribution"] = jsonify(attribution_dict)
+        normalized["attribution"] = jsonable(attribution_dict)
     for key, value in data.items():
         if key not in normalized and key not in {"attribution"}:
-            normalized.setdefault(key, jsonify(value))
+            normalized.setdefault(key, jsonable(value))
     return normalized
 
 
@@ -265,8 +273,7 @@ async def score_with_overrides(
             continue
         try:
             result = call_supported(method, **available)
-            if is_awaitable(result):
-                result = await result
+            result = await await_maybe(result)
             return normalise_score(result)
         except TypeError as exc:  # signature mismatch, try the next spelling
             last_error = exc

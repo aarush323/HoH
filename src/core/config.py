@@ -30,10 +30,11 @@ from src.domain.events import (
     TOPIC_TELEMETRY_RAW,
 )
 
-__all__ = ["Settings", "get_settings", "settings", "DEV_JWT_SECRET"]
+__all__ = ["Settings", "get_settings", "settings", "DEV_JWT_SECRET", "DEFAULT_REDIS_SSE_CHANNEL"]
 
 #: Development-only placeholder. Never valid in production (enforced below).
 DEV_JWT_SECRET = "dev-only-insecure-jwt-secret-change-me"
+DEFAULT_REDIS_SSE_CHANNEL = "sse:live"
 
 _DEFAULT_CORS_ORIGINS = [
     "http://localhost:3000",
@@ -75,7 +76,9 @@ class Settings(BaseSettings):
     docs_enabled: bool = True
     cors_origins: list[str] = Field(default_factory=lambda: list(_DEFAULT_CORS_ORIGINS))
     cors_allow_credentials: bool = True
-    sse_keepalive_seconds: int = Field(default=15, ge=5, le=120)
+    startup_timeout_seconds: float = Field(default=5.0, gt=0, le=120)
+    readiness_timeout_seconds: float = Field(default=2.0, gt=0, le=120)
+    sse_keepalive_seconds: float = Field(default=15.0, gt=0, le=120)
     sse_max_clients: int = Field(default=500, ge=1)
 
     # ------------------------------------------------------ rate limiting
@@ -141,7 +144,7 @@ class Settings(BaseSettings):
     redis_url: str = "redis://redis:6379/0"
     redis_cache_ttl_seconds: int = Field(default=300, ge=1)
     redis_socket_timeout_seconds: int = Field(default=5, ge=1)
-    redis_sse_channel: str = Field(default="sse:live", max_length=64)
+    redis_sse_channel: str = Field(default=DEFAULT_REDIS_SSE_CHANNEL, max_length=64)
     redis_idempotency_ttl_seconds: int = Field(default=86_400, ge=60)
     redis_max_connections: int = Field(default=50, ge=1)
 
@@ -225,6 +228,11 @@ class Settings(BaseSettings):
                 return json.loads(raw)
             return [item.strip() for item in raw.split(",") if item.strip()]
         return value
+
+    @field_validator("cors_origins", mode="after")
+    @classmethod
+    def _normalise_cors_origins(cls, value: list[str]) -> list[str]:
+        return [origin.strip().rstrip("/") for origin in value if origin.strip()]
 
     @field_validator("kafka_bootstrap_servers", "redis_url", "postgres_host")
     @classmethod

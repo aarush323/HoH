@@ -15,13 +15,16 @@ from __future__ import annotations
 import asyncio
 import csv
 import datetime as dt
-import os
+import importlib
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
-from ._compat import get_logger, is_awaitable, setting
+from ..core.config import Settings, get_settings
+from ..core.logging import get_logger
+from ..core.utils import await_maybe
+from ..domain.events import TOPIC_TELEMETRY_RAW, TelemetryEvent, kafka_headers
 from .errors import ServiceUnavailable
-from .events import TELEMETRY_TOPIC, build_headers, telemetry_event
+from .events import telemetry_event
 
 __all__ = ["ReplayController"]
 
@@ -31,7 +34,7 @@ _log = get_logger("src.api.replay")
 class ReplayController:
     """Start/stop a single replay task and expose its live state."""
 
-    def __init__(self, settings: Any | None = None) -> None:
+    def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings
         self._task: asyncio.Task | None = None
         self._running = False
@@ -139,10 +142,9 @@ class ReplayController:
         Returns ``False`` when the script is absent so the CSV fallback runs.
         """
 
-        from ._compat import import_optional
-
-        module = import_optional("scripts.replay_producer")
-        if module is None:
+        try:
+            module = importlib.import_module("scripts.replay_producer")
+        except ImportError:
             return False
 
         build_parser = getattr(module, "build_parser", None)
@@ -153,9 +155,7 @@ class ReplayController:
             args.limit = int(limit)
             if customer_ids:
                 args.customers = ",".join(str(cid) for cid in customer_ids)
-            result = replay_fn(args)
-            if is_awaitable(result):
-                result = await result
+            result = await await_maybe(replay_fn(args))
             self._processed = int(limit)
             self._detail = f"external replay exit={result}"
             return True
@@ -171,18 +171,15 @@ class ReplayController:
                     result = candidate()
                 except TypeError:
                     continue
-            if is_awaitable(result):
-                result = await result
+            result = await await_maybe(result)
             self._processed = int(limit)
             self._detail = f"external replay exit={result}"
             return True
         return False
 
     def _dataset_path(self) -> Path:
-        configured = setting(
-            self.settings, "replay_dataset_path", "replay_csv_path", default=None
-        )
-        path = Path(configured or os.environ.get("REPLAY_DATASET_PATH") or "pipeline/pre_delinquency_dataset.csv")
+        settings = self.settings or get_settings()
+        path = Path(settings.replay_csv_path)
         if not path.is_absolute():
             path = Path.cwd() / path
         return path
@@ -239,13 +236,13 @@ class ReplayController:
         return record
 
     @staticmethod
-    async def _publish(producer: Any, event: Mapping[str, Any], customer_id: str) -> None:
+    async def _publish(producer: Any, event: TelemetryEvent, customer_id: str) -> None:
         from .events import publish_json
 
         await publish_json(
             producer,
-            TELEMETRY_TOPIC,
+            TOPIC_TELEMETRY_RAW,
             event,
             key=customer_id,
-            headers=build_headers("telemetry", str(event.get("correlation_id") or "replay")),
+            headers=kafka_headers(event),
         )

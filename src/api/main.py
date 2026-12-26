@@ -13,6 +13,7 @@ integration tests inject fakes with no Postgres/Cassandra/Kafka, and
 from __future__ import annotations
 
 import asyncio
+import importlib
 import inspect
 import time
 import uuid
@@ -24,16 +25,13 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from ._compat import (
-    cors_origins,
-    demo_mode,
+from ..core.config import Settings, get_settings
+from ..core.logging import (
+    bind_correlation_id_token,
     get_logger,
-    get_settings,
-    import_optional,
-    is_awaitable,
-    setting,
-    set_correlation_id,
+    reset_correlation_id,
 )
+from ..core.utils import await_maybe
 from .deps import build_collaborator
 from .errors import ServiceUnavailable, install_exception_handlers
 from .routes import API_ROUTERS, WS_ROUTERS
@@ -79,8 +77,15 @@ _PUBLIC_NAMES: dict[str, str] = {
 }
 
 
-def _init_postgres() -> Any:
-    module = import_optional("src.storage.postgres.engine")
+def _postgres_engine() -> Any | None:
+    try:
+        return importlib.import_module("src.storage.postgres.engine")
+    except ImportError:
+        return None
+
+
+def _init_postgres(_settings: Settings) -> Any:
+    module = _postgres_engine()
     if module is None:
         raise ServiceUnavailable("src.storage.postgres.engine is not available")
     getter = getattr(module, "get_async_engine", None)
@@ -92,7 +97,7 @@ def _init_postgres() -> Any:
 EWS_ARTIFACTS: tuple[str, ...] = ("bundle.joblib", "lgb_model.txt", "seq_model.pt")
 
 
-def _init_ews() -> dict[str, Any]:
+def _init_ews(settings: Settings) -> dict[str, Any]:
     """Verify the EWS bundle exists (the tensors load lazily on first score).
 
     Loading LightGBM/Torch inside the boot window would add seconds to every
@@ -100,8 +105,7 @@ def _init_ews() -> dict[str, Any]:
     ``what-if``/score request loads it once and maps failures to 503.
     """
 
-    settings = get_settings()
-    artifact_dir = Path(str(setting(settings, "ews_artifact_dir", default="artifacts")))
+    artifact_dir = Path(settings.ews_artifact_dir)
     if not artifact_dir.is_absolute():
         artifact_dir = Path.cwd() / artifact_dir
     missing = [name for name in EWS_ARTIFACTS if not (artifact_dir / name).exists()]
@@ -114,27 +118,25 @@ def _init_ews() -> dict[str, Any]:
         "ok": True,
         "detail": "artifacts present; bundle loads on first score",
         "artifact_dir": str(artifact_dir),
-        "version": str(setting(settings, "ews_model_version", default="ews-v2.0.0")),
+        "version": settings.ews_model_version,
     }
 
 
-async def _init_kafka() -> Any:
+async def _init_kafka(_settings: Settings) -> Any:
     producer = build_collaborator("kafka_producer")
     starter = getattr(producer, "start", None)
     if callable(starter):
-        result = starter()
-        if is_awaitable(result):
-            await result
+        await await_maybe(starter())
     return producer
 
 
-_INITIALISERS: dict[str, Callable[[], Any]] = {
+_INITIALISERS: dict[str, Callable[[Settings], Any]] = {
     "postgres": _init_postgres,
-    "cassandra": lambda: build_collaborator("cassandra"),
-    "redis_client": lambda: build_collaborator("redis_client"),
+    "cassandra": lambda _settings: build_collaborator("cassandra"),
+    "redis_client": lambda _settings: build_collaborator("redis_client"),
     "kafka_producer": _init_kafka,
     "ews_bundle": _init_ews,
-    "langgraph": lambda: build_collaborator("graph"),
+    "langgraph": lambda _settings: build_collaborator("graph"),
 }
 
 
@@ -144,7 +146,7 @@ def _register_checks(app: FastAPI) -> None:
     checks: dict[str, Callable[[], Any]] = getattr(app.state, "readiness_checks", {}) or {}
     app.state.readiness_checks = checks
 
-    engine_module = import_optional("src.storage.postgres.engine")
+    engine_module = _postgres_engine()
     ping_sync = getattr(engine_module, "ping_sync", None)
     if callable(ping_sync):
         async def _pg() -> Any:
@@ -201,7 +203,7 @@ def _register_checks(app: FastAPI) -> None:
 
 async def _startup(app: FastAPI) -> None:
     settings = app.state.settings
-    timeout = float(setting(settings, "startup_timeout_seconds", default=5.0) or 5.0)
+    timeout = settings.startup_timeout_seconds
     status: dict[str, Any] = {}
     app.state.service_status = status
 
@@ -210,10 +212,10 @@ async def _startup(app: FastAPI) -> None:
         public = _PUBLIC_NAMES[name]
         try:
             if inspect.iscoroutinefunction(initialiser):
-                value = await asyncio.wait_for(initialiser(), timeout=timeout)
+                value = await asyncio.wait_for(initialiser(settings), timeout=timeout)
             else:
                 value = await asyncio.wait_for(
-                    asyncio.to_thread(initialiser), timeout=timeout
+                    asyncio.to_thread(initialiser, settings), timeout=timeout
                 )
         except ServiceUnavailable as exc:
             status[public] = {"ok": False, "detail": exc.message}
@@ -248,11 +250,9 @@ async def _startup(app: FastAPI) -> None:
 
         hub = SSEHub(
             redis_client=getattr(app.state, "redis_client", None),
-            channel=str(setting(settings, "redis_sse_channel", default="sse:live") or "sse:live"),
-            heartbeat_seconds=float(
-                setting(settings, "sse_heartbeat_seconds", "sse_keepalive_seconds", default=15.0) or 15.0
-            ),
-            max_clients=int(setting(settings, "sse_max_clients", default=500) or 500),
+            channel=settings.redis_sse_channel,
+            heartbeat_seconds=settings.sse_keepalive_seconds,
+            max_clients=settings.sse_max_clients,
         )
         await hub.start()
         app.state.sse_hub = hub
@@ -308,16 +308,14 @@ async def _shutdown(app: FastAPI) -> None:
                 closers.append(("cassandra", method))
                 break
 
-    engine_module = import_optional("src.storage.postgres.engine")
+    engine_module = _postgres_engine()
     dispose = getattr(engine_module, "dispose_all", None)
     if callable(dispose):
         closers.append(("postgres", dispose))
 
     for name, closer in closers:
         try:
-            result = closer()
-            if is_awaitable(result):
-                await asyncio.wait_for(result, timeout=5.0)
+            await asyncio.wait_for(await_maybe(closer()), timeout=5.0)
         except Exception as exc:  # noqa: BLE001 - shutdown is best effort
             _log.warning("api_shutdown_error", service=name, error=repr(exc))
 
@@ -334,7 +332,7 @@ async def _correlation_middleware(
 ) -> Any:
     incoming = request.headers.get("x-correlation-id") or request.headers.get("x-request-id")
     correlation_id = (incoming or str(uuid.uuid4())).strip()[:128] or str(uuid.uuid4())
-    set_correlation_id(correlation_id)
+    _, correlation_token = bind_correlation_id_token(correlation_id, canonicalize=False)
     request.state.correlation_id = correlation_id
 
     started = time.perf_counter()
@@ -354,6 +352,7 @@ async def _correlation_middleware(
                 method=request.method,
                 path=template,
             )
+        reset_correlation_id(correlation_token)
 
     response.headers["X-Correlation-ID"] = correlation_id
     if not is_metrics:
@@ -377,7 +376,7 @@ async def _correlation_middleware(
 
 
 def create_app(
-    settings: Any | None = None,
+    settings: Settings | None = None,
     *,
     initialize_services: bool = True,
     state: dict[str, Any] | None = None,
@@ -402,11 +401,11 @@ def create_app(
                 await _shutdown(application)
 
     app = FastAPI(
-        title=str(setting(app_settings, "app_name", default="Early Signal")),
-        version=str(setting(app_settings, "api_version", "app_version", default="2.0.0")),
+        title=app_settings.app_name,
+        version=app_settings.app_version,
         description="Pre-Delinquency Early Warning & Agentic Intervention API",
         lifespan=lifespan,
-        docs_url="/api/docs" if setting(app_settings, "docs_enabled", default=True) else None,
+        docs_url="/api/docs" if app_settings.docs_enabled else None,
         redoc_url=None,
         openapi_url="/api/openapi.json",
     )
@@ -417,7 +416,7 @@ def create_app(
     for key, value in (state or {}).items():
         setattr(app.state, key, value)
 
-    origins = cors_origins(app_settings)
+    origins = app_settings.cors_origins
     allow_all = "*" in origins
     app.add_middleware(
         CORSMiddleware,
@@ -441,11 +440,11 @@ def create_app(
     async def _index() -> JSONResponse:
         return JSONResponse(
             {
-                "service": str(setting(app_settings, "app_name", default="Early Signal")),
-                "version": str(setting(app_settings, "api_version", "app_version", default="2.0.0")),
+                "service": app_settings.app_name,
+                "version": app_settings.app_version,
                 "docs": "/api/docs",
                 "health": "/api/health",
-                "demo_mode": demo_mode(app_settings),
+                "demo_mode": app_settings.demo_mode,
             }
         )
 

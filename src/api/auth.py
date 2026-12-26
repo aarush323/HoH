@@ -26,18 +26,9 @@ import jwt
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from ._compat import (
-    call_first_method,
-    demo_mode,
-    get_settings,
-    maybe_await,
-    now_utc,
-    role_level,
-    role_value,
-    seed_demo_users,
-    setting,
-    to_dict,
-)
+from ..core.config import Settings, get_settings
+from ..core.utils import await_maybe, to_mapping, utcnow
+from ..domain.enums import role_level, role_value
 from .errors import Forbidden, Unauthorized
 
 __all__ = [
@@ -191,23 +182,13 @@ _REFRESH = "refresh"
 _WS = "ws"
 
 
-def _secret(settings: Any) -> tuple[str, str]:
-    secret = setting(
-        settings,
-        "jwt_secret",
-        "jwt_secret_key",
-        "secret_key",
-        default="dev-insecure-jwt-secret-change-me",
-    )
-    algorithm = str(setting(settings, "jwt_algorithm", default="HS256") or "HS256").upper()
-    if algorithm != "HS256":  # HS256-only contract (LLD §8); ignore stray config
-        algorithm = "HS256"
-    return str(secret), algorithm
+def _secret(settings: Settings) -> tuple[str, str]:
+    return settings.jwt_secret, "HS256"
 
 
-def _encode(claims: dict[str, Any], *, settings: Any | None, ttl_seconds: int) -> str:
+def _encode(claims: dict[str, Any], *, settings: Settings | None, ttl_seconds: int) -> str:
     secret, algorithm = _secret(settings or get_settings())
-    issued = now_utc()
+    issued = utcnow()
     payload = {
         **claims,
         "jti": uuid.uuid4().hex,
@@ -219,24 +200,16 @@ def _encode(claims: dict[str, Any], *, settings: Any | None, ttl_seconds: int) -
     return jwt.encode(payload, secret, algorithm=algorithm)
 
 
-def _minutes(settings: Any, name: str, default: int) -> int:
-    raw = setting(settings, name, default=default)
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return default
-
-
 def create_access_token(
     subject: str,
     email: str,
     role: Any,
     *,
-    settings: Any | None = None,
+    settings: Settings | None = None,
     expires_minutes: int | None = None,
 ) -> str:
     resolved = settings or get_settings()
-    minutes = expires_minutes if expires_minutes is not None else _minutes(resolved, "jwt_expire_minutes", 60)
+    minutes = expires_minutes if expires_minutes is not None else resolved.jwt_expire_minutes
     return _encode(
         {"sub": str(subject), "email": email, "role": role_value(role), "token_type": _ACCESS},
         settings=resolved,
@@ -249,21 +222,15 @@ def create_refresh_token(
     email: str,
     role: Any,
     *,
-    settings: Any | None = None,
+    settings: Settings | None = None,
     expires_minutes: int | None = None,
 ) -> str:
     resolved = settings or get_settings()
-    if expires_minutes is not None:
-        minutes = expires_minutes
-    else:
-        days = setting(resolved, "jwt_refresh_expire_days", default=None)
-        if days is not None:
-            try:
-                minutes = int(days) * 60 * 24
-            except (TypeError, ValueError):
-                minutes = 60 * 24 * 7
-        else:
-            minutes = _minutes(resolved, "jwt_refresh_expire_minutes", 60 * 24 * 7)
+    minutes = (
+        expires_minutes
+        if expires_minutes is not None
+        else resolved.jwt_refresh_expire_days * 60 * 24
+    )
     return _encode(
         {"sub": str(subject), "email": email, "role": role_value(role), "token_type": _REFRESH},
         settings=resolved,
@@ -276,20 +243,13 @@ def create_ws_token(
     subject: str,
     role: Any,
     *,
-    settings: Any | None = None,
+    settings: Settings | None = None,
     ttl_seconds: int | None = None,
 ) -> str:
     """Mint a short-lived, session-scoped token for the voice WebSocket."""
 
     resolved = settings or get_settings()
-    if ttl_seconds is not None:
-        ttl = ttl_seconds
-    else:
-        ttl = _minutes(
-            resolved,
-            "ws_token_expire_seconds",
-            _minutes(resolved, "ws_token_ttl_seconds", 300),
-        )
+    ttl = ttl_seconds if ttl_seconds is not None else resolved.ws_token_expire_seconds
     return _encode(
         {
             "sub": str(subject),
@@ -305,7 +265,7 @@ def create_ws_token(
 def decode_token(
     token: str,
     *,
-    settings: Any | None = None,
+    settings: Settings | None = None,
     expected_type: str | None = None,
     session_id: str | None = None,
 ) -> dict[str, Any]:
@@ -381,21 +341,19 @@ async def _lookup_user(users_repo: Any, email: str) -> dict[str, Any] | None:
     if users_repo is None:
         return None
 
-    found, result = call_first_method(
-        users_repo,
-        ("get_by_email", "find_by_email", "get_user_by_email", "lookup_by_email"),
-        email=email,
-    )
-    if not found:
-        found, result = call_first_method(
-            users_repo,
-            ("get_by_email", "find_by_email", "get_user_by_email", "lookup_by_email"),
-            email,
-        )
-    if not found:
+    lookup = None
+    for name in ("get_by_email", "find_by_email", "get_user_by_email", "lookup_by_email"):
+        candidate = getattr(users_repo, name, None)
+        if callable(candidate):
+            lookup = candidate
+            break
+    if lookup is None:
         return None
-    user = await maybe_await(result)
-    return to_dict(user) or None
+    try:
+        result = lookup(email=email)
+    except TypeError:
+        result = lookup(email)
+    return to_mapping(await await_maybe(result)) or None
 
 
 async def authenticate(
@@ -403,7 +361,7 @@ async def authenticate(
     password: str,
     *,
     users_repo: Any | None = None,
-    settings: Any | None = None,
+    settings: Settings | None = None,
 ) -> dict[str, Any]:
     """Authenticate a user, tolerating an unavailable/mocked users repository.
 
@@ -430,7 +388,7 @@ async def authenticate(
 
     # Documented dev accounts (scripts/migrate.py seeds). Never available in
     # production: SEED_DEMO_USERS/DEMO_MODE are both forced false there.
-    if demo_mode(resolved) or seed_demo_users(resolved):
+    if resolved.demo_mode or resolved.seed_demo_users:
         seed = dev_seed_user(normalised)
         if seed is not None and hmac.compare_digest(password, DEV_PASSWORD):
             return seed
@@ -450,7 +408,7 @@ async def _repo_authenticate(users_repo: Any | None, email: str, password: str) 
             result = verifier(email=email, password=password)
         except TypeError:
             result = verifier(email, password)
-        user = to_dict(await maybe_await(result))
+        user = to_mapping(await await_maybe(result))
         return user or None
 
     user = await _lookup_user(users_repo, email)
@@ -467,8 +425,9 @@ async def _repo_authenticate(users_repo: Any | None, email: str, password: str) 
 bearer_scheme = HTTPBearer(auto_error=False, scheme_name="BearerJWT")
 
 
-def settings_from_app(request: Any) -> Any:
-    return getattr(request.app.state, "settings", None) or get_settings()
+def settings_from_app(request: Any) -> Settings:
+    settings = getattr(request.app.state, "settings", None)
+    return settings if isinstance(settings, Settings) else get_settings()
 
 
 def _token_from_credentials(
@@ -503,11 +462,7 @@ async def get_current_principal(
 
 
 def require_role(minimum: Any) -> Callable[..., Awaitable[Principal]]:
-    """Build a dependency enforcing the RBAC hierarchy (ANALYST<APPROVER<ADMIN).
-
-    Accepts a ``src.domain.enums.Role`` member or a plain string so the API does
-    not depend on the enum class being importable yet.
-    """
+    """Build a dependency enforcing the RBAC hierarchy (ANALYST<APPROVER<ADMIN)."""
 
     minimum_level = role_level(minimum)
     if minimum_level <= 0:

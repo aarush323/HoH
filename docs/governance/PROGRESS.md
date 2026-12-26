@@ -56,12 +56,38 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
 - Verification: targeted Kafka/architecture/policy tests (106) and full suite
   (261) passed.
 
+### Batch 004 — Canonical API contracts on core/domain (`API-001`)
+- Removed `src/api/_compat.py`; the API tier now depends directly on
+  `src.core.config.Settings`, `src.core.logging`, `src.core.metrics`,
+  `src.core.utils`, and `src.domain.enums`/`events`.
+- Extended `Settings` with API-owned fields (`startup_timeout_seconds`,
+  `readiness_timeout_seconds`, `sse_keepalive_seconds`, `sse_max_clients`,
+  canonical `redis_sse_channel`/`ews_report_path` usage). `create_app` injects
+  the resolved settings into lifespan collaborators, readiness probes, SSE hub,
+  auth, and routes.
+- Moved intervention/telemetry event construction onto strict domain envelopes
+  (`TelemetryEvent`/`InterventionEvent`) and canonical topic/header helpers in
+  `src.domain.events`; ingest validates `TelemetryRecord46` directly and
+  approval/replay/ingest emit canonical headers.
+- Migrated all API modules (`main`, `deps`, `auth`, `errors`, `sse`, `scoring`,
+  `adapters`, `replay`, and routes `auth`, `ingest`, `health`, `dashboard`,
+  `approvals`, `customers`, `voice`) to core JSON/mapping/async helpers, domain
+  role/status/compliance/voice constants, and scoped correlation reset.
+- Replaced broad optional imports in migrated API owners with narrow
+  `ImportError` paths; API HTTP correlation ids remain opaque while workers
+  canonicalize UUIDs.
+- Migrated `tests/integration/test_api_contracts.py` from `ApiSettings` to
+  canonical `Settings`; added architecture guards failing if
+  `src/api/_compat.py` or legacy API compat symbols return.
+- Verification: API contract + architecture tests (52) and full suite (262)
+  passed.
+
 ## Next batches (see `TASK_POOL.md`)
 
-1. Collapse duplicate API configuration (`ApiSettings` / `_compat`) onto core Settings
-   through a compatibility-safe migration.
-2. Simplify API adapters and route contracts by removing speculative reflection and
-   sync/async auto-detection once canonical async repos are directly typed.
-3. Reconcile `.env.example`, `docker-compose.yml`, and core Settings field names,
-   including the new worker settings.
-4. Continue across remaining categories (state/data flow, auth, frontend design tokens).
+1. Remove speculative API reflection and sync/async auto-detection in
+   adapters/routes once canonical collaborator contracts are typed
+   (`API-002`/`API-003`).
+2. Reconcile `.env.example`, `docker-compose.yml`, and core Settings field names,
+   including the new worker and API settings (`CFG-001`).
+3. Continue across remaining categories (reliability, observability, storage,
+   frontend design tokens, tests).

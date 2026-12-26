@@ -8,7 +8,7 @@ Priority: P0 highest architectural entropy, P1 next, P2 polish.
 | VOICE-001 | P0 | Boundaries | Break voice package cycle, lazy exports, canonical VoiceStage/outcome/turn bounds | done |
 | STR-001 | P0 | Boundaries | Break streaming wiring <-> worker cycle; separate composition from adapters | done |
 | STR-002 | P0 | Config/events | Consolidate duplicated topics/events/logging/metrics/settings in `_deps` onto core/domain | done |
-| API-001 | P0 | Config | Replace `ApiSettings`/`_compat` duplicates with core Settings and typed accessors; migrate tests | pending |
+| API-001 | P0 | Config | Replace `ApiSettings`/`_compat` duplicates with core Settings and typed accessors; migrate tests | done |
 | API-002 | P0 | Data access | Remove sync/async auto-detection and speculative repo method probing in adapters/routes | pending |
 | API-003 | P0 | Contracts | Canonicalize scoring/route method signatures and response normalizers | pending |
 | ARCH-001 | P0 | Enforcement | Add AST architecture tests: layer directions, no cycles, forbidden legacy dirs | done |

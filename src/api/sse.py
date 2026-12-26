@@ -21,11 +21,13 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Mapping
 
-from ._compat import get_logger, is_awaitable, jsonify
+from ..core.config import DEFAULT_REDIS_SSE_CHANNEL
+from ..core.logging import get_logger
+from ..core.utils import await_maybe, jsonable
 
 __all__ = ["SSE_CHANNEL", "SSEClient", "SSEHub", "SSEHubFull", "format_sse"]
 
-SSE_CHANNEL = "sse:live"
+SSE_CHANNEL = DEFAULT_REDIS_SSE_CHANNEL
 
 _log = get_logger("src.api.sse")
 
@@ -53,7 +55,7 @@ def format_sse(payload: Any, event: str | None = None) -> str:
     if isinstance(payload, (str, bytes, bytearray)):
         text = payload.decode("utf-8", "replace") if isinstance(payload, (bytes, bytearray)) else payload
     else:
-        text = json.dumps(jsonify(payload), separators=(",", ":"), default=str)
+        text = json.dumps(jsonable(payload), separators=(",", ":"), default=str)
     lines = [f"event: {event}"] if event else []
     lines.extend(f"data: {line}" for line in text.splitlines() or [""])
     return "\n".join(lines) + "\n\n"
@@ -82,7 +84,7 @@ def _extract_payload(message: Any) -> Any | None:
             return json.loads(text)
         except json.JSONDecodeError:
             return text
-    return jsonify(data) if data is not None else None
+    return jsonable(data) if data is not None else None
 
 
 class SSEHub:
@@ -159,10 +161,8 @@ class SSEHub:
                     await asyncio.sleep(backoff)
                     continue
 
-                pubsub = self._redis.pubsub()
-                if is_awaitable(pubsub):
-                    pubsub = await pubsub
-                await self._maybe(pubsub.subscribe(self.channel))
+                pubsub = await await_maybe(self._redis.pubsub())
+                await await_maybe(pubsub.subscribe(self.channel))
                 await self._consume(pubsub)
                 if self._stopping:
                     return
@@ -191,7 +191,7 @@ class SSEHub:
             return
 
         while not self._stopping:
-            message = await self._maybe(
+            message = await await_maybe(
                 get_message(ignore_subscribe_messages=True, timeout=1.0)
             )
             if message is None:
@@ -200,12 +200,6 @@ class SSEHub:
             payload = _extract_payload(message)
             if payload is not None:
                 self.broadcast(payload)
-
-    @staticmethod
-    async def _maybe(value: Any) -> Any:
-        if is_awaitable(value):
-            return await value
-        return value
 
     # -- client registry ---------------------------------------------------
     def register(self, meta: Mapping[str, Any] | None = None) -> SSEClient:
@@ -264,7 +258,7 @@ class SSEHub:
             publish = getattr(self._redis, "publish", None)
             if publish is None:
                 return False
-            await self._maybe(publish(self.channel, json.dumps(jsonify(payload), default=str)))
+            await await_maybe(publish(self.channel, json.dumps(jsonable(payload), default=str)))
             return True
         except Exception as exc:  # noqa: BLE001
             _log.warning("sse_redis_publish_error", error=repr(exc))

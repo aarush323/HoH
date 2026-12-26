@@ -29,7 +29,8 @@ import inspect
 import uuid
 from typing import Any, Callable, Mapping
 
-from ._compat import get_logger, to_dict
+from ..core.logging import get_logger
+from ..core.utils import to_mapping
 from .errors import ServiceUnavailable
 
 __all__ = [
@@ -73,7 +74,7 @@ def _import(module_path: str) -> Any:
 
 
 def _row(value: Any) -> dict[str, Any] | None:
-    data = to_dict(value)
+    data = to_mapping(value)
     return data or None
 
 

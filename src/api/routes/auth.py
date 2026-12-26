@@ -6,7 +6,9 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 
-from .._compat import maybe_await, role_level, role_value, setting, to_dict
+from ...core.config import Settings
+from ...core.utils import await_maybe, to_mapping
+from ...domain.enums import ROLE_LEVELS, role_level, role_value
 from ..auth import (
     authenticate,
     create_access_token,
@@ -40,14 +42,14 @@ _PERMISSIONS: dict[str, list[str]] = {
 def permissions_for(role: Any) -> list[str]:
     level = role_level(role)
     granted: list[str] = []
-    for name, level_for_name in (("ANALYST", 1), ("APPROVER", 2), ("ADMIN", 3)):
-        if level >= level_for_name:
+    for name, required_level in ROLE_LEVELS.items():
+        if level >= required_level:
             granted.extend(_PERMISSIONS[name])
     return granted
 
 
 def _user_out(user: dict[str, Any]) -> UserOut:
-    data = to_dict(user)
+    data = to_mapping(user)
     return UserOut(
         id=str(data.get("id") or data.get("user_id") or data.get("email") or "unknown"),
         email=str(data.get("email") or ""),
@@ -57,11 +59,11 @@ def _user_out(user: dict[str, Any]) -> UserOut:
     )
 
 
-def _token_pair(user: dict[str, Any], settings: Any) -> dict[str, Any]:
+def _token_pair(user: dict[str, Any], settings: Settings) -> dict[str, Any]:
     user_id = str(user.get("id") or user.get("user_id") or user.get("email"))
     email = str(user.get("email") or "")
     role = role_value(user.get("role") or "ANALYST")
-    minutes = int(setting(settings, "jwt_expire_minutes", default=60) or 60)
+    minutes = settings.jwt_expire_minutes
     return {
         "access_token": create_access_token(user_id, email, role, settings=settings),
         "refresh_token": create_refresh_token(user_id, email, role, settings=settings),
@@ -105,7 +107,7 @@ async def refresh(
     lookup = getattr(users_repo, "get_by_id", None) or getattr(users_repo, "get", None)
     if callable(lookup):
         try:
-            stored = to_dict(await maybe_await(lookup(principal.user_id)))
+            stored = to_mapping(await await_maybe(lookup(principal.user_id)))
         except Exception:  # role change / deletion mid-session
             stored = {}
         if stored:
@@ -130,7 +132,7 @@ async def me(
     lookup = getattr(users_repo, "get_by_id", None) or getattr(users_repo, "get", None)
     if callable(lookup):
         try:
-            stored = to_dict(await maybe_await(lookup(principal.user_id)))
+            stored = to_mapping(await await_maybe(lookup(principal.user_id)))
         except Exception:
             stored = {}
         if stored:

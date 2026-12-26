@@ -18,21 +18,16 @@ from __future__ import annotations
 
 import asyncio
 import calendar
+import importlib
 import json
 from datetime import date
 from typing import Any, Mapping
 
 from fastapi import APIRouter, Depends, Query, Request, WebSocket, WebSocketDisconnect
 
-from .._compat import (
-    get_logger,
-    import_optional,
-    is_awaitable,
-    jsonify,
-    setting,
-    status_value,
-    to_dict,
-)
+from ...core.logging import get_logger
+from ...core.utils import await_maybe, jsonable, to_mapping
+from ...domain.enums import DEFAULT_MAX_VOICE_TURNS, status_value
 from ..auth import Principal, create_ws_token, decode_token, principal_from_claims, require_role
 from ..deps import (
     get_app_settings,
@@ -50,8 +45,6 @@ router = APIRouter(prefix="/api/voice", tags=["voice"])
 ws_router = APIRouter(tags=["voice"])
 
 _log = get_logger("src.api.voice")
-
-DEFAULT_MAX_TURNS = 6
 
 
 def _resolve_collaborator(websocket: WebSocket, name: str) -> Any:
@@ -87,7 +80,7 @@ async def _load_intervention(repo: Any, intervention_id: int) -> dict[str, Any]:
             "Intervention lookup failed",
             detail={"intervention_id": intervention_id, "error": repr(exc)},
         ) from exc
-    row = to_dict(result)
+    row = to_mapping(result)
     if not row:
         raise NotFound("Intervention not found", detail={"intervention_id": intervention_id})
     return row
@@ -133,7 +126,7 @@ async def _transition(
         ) from exc
     if result is None or result is False:
         return None
-    return to_dict(result) or None
+    return to_mapping(result) or None
 
 
 @router.post("/sessions", status_code=201, response_model=VoiceSessionResponse)
@@ -191,21 +184,13 @@ async def create_voice_session(
             "Voice session could not be persisted", detail={"error": repr(exc)}
         ) from exc
 
-    row = to_dict(created)
+    row = to_mapping(created)
     session_id = str(row.get("session_id") or row.get("id") or "")
     if not session_id:
         await _release_claim(interventions_repo, body.intervention_id, principal)
         raise ServiceUnavailable("Voice repository returned no session_id")
 
-    ttl = int(
-        setting(
-            settings,
-            "ws_token_expire_seconds",
-            "ws_token_ttl_seconds",
-            default=300,
-        )
-        or 300
-    )
+    ttl = int(settings.ws_token_expire_seconds)
     ws_token = create_ws_token(
         session_id,
         principal.user_id,
@@ -228,7 +213,7 @@ async def create_voice_session(
         ws_token=ws_token,
         expires_in=ttl,
         ws_path=f"/ws/voice/{session_id}",
-        max_turns=int(row.get("max_turns") or body.max_turns or DEFAULT_MAX_TURNS),
+        max_turns=int(row.get("max_turns") or body.max_turns or DEFAULT_MAX_VOICE_TURNS),
         started_at=row.get("started_at"),
     )
 
@@ -271,7 +256,7 @@ async def end_voice_session(
             detail={"session_id": session_id, "error": repr(exc)},
         ) from exc
 
-    row = to_dict(ended)
+    row = to_mapping(ended)
     if not row:
         raise NotFound("Voice session not found", detail={"session_id": session_id})
 
@@ -329,8 +314,7 @@ class _VoiceSessionBridge:
                 continue
             try:
                 result = method(*args) if args else method()
-                if is_awaitable(result):
-                    await result
+                await await_maybe(result)
             except Exception as exc:  # noqa: BLE001 - one bad turn must not kill the call
                 _log.warning("voice_bridge_call_failed", method=name, error=repr(exc))
             return True
@@ -344,9 +328,7 @@ class _VoiceSessionBridge:
 
         dispatcher = getattr(self.session, "handle_message", None)
         if callable(dispatcher):
-            result = dispatcher(raw)
-            if is_awaitable(result):
-                await result
+            await await_maybe(dispatcher(raw))
             return
 
         if isinstance(raw, (bytes, bytearray)):
@@ -380,8 +362,7 @@ class _VoiceSessionBridge:
                     result = end(reason=reason)
                 except TypeError:
                     result = end()
-                if is_awaitable(result):
-                    result = await result
+                result = await await_maybe(result)
                 if isinstance(result, Mapping):
                     return dict(result)
             except Exception as exc:  # noqa: BLE001
@@ -421,8 +402,12 @@ def _build_context(
 ) -> Any:
     """Build the ``CallContext`` the voice engine needs (LLD §7.3)."""
 
-    module = import_optional("src.voice.state_machine")
-    if module is None or not hasattr(module, "CallContext"):
+    try:
+        module = importlib.import_module("src.voice.state_machine")
+    except ImportError as exc:
+        raise ServiceUnavailable("src.voice.state_machine is not available") from exc
+    context_cls = getattr(module, "CallContext", None)
+    if context_cls is None:
         raise ServiceUnavailable("src.voice.state_machine is not available")
 
     method = str(
@@ -441,7 +426,7 @@ def _build_context(
 
     intervention_id = intervention.get("id") or session_row.get("intervention_id")
 
-    return module.CallContext(
+    return context_cls(
         customer_name=str(customer.get("full_name") or "there"),
         offer_method=method,
         offer_detail=detail,
@@ -497,16 +482,14 @@ async def voice_websocket(
     session_row: dict[str, Any] = {}
     intervention: dict[str, Any] = {}
     customer: dict[str, Any] = {}
-    max_turns = int(setting(settings, "voice_max_turns", default=DEFAULT_MAX_TURNS) or DEFAULT_MAX_TURNS)
+    max_turns = int(settings.voice_max_turns or DEFAULT_MAX_VOICE_TURNS)
 
     if voice_repo is not None:
         getter = getattr(voice_repo, "get_session", None) or getattr(voice_repo, "get", None)
         if callable(getter):
             try:
-                row = getter(session_id)
-                if is_awaitable(row):
-                    row = await row
-                session_row = to_dict(row)
+                row = await await_maybe(getter(session_id))
+                session_row = to_mapping(row)
             except Exception:  # noqa: BLE001 - lookup failure is not an auth failure
                 session_row = {}
             if not session_row:
@@ -527,10 +510,8 @@ async def voice_websocket(
     customers_repo = _resolve_collaborator(websocket, "customers_repo")
     if customer_id and customers_repo is not None:
         try:
-            fetched = customers_repo.get(customer_id=customer_id)
-            if is_awaitable(fetched):
-                fetched = await fetched
-            customer = to_dict(fetched)
+            fetched = await await_maybe(customers_repo.get(customer_id=customer_id))
+            customer = to_mapping(fetched)
         except Exception:  # noqa: BLE001
             customer = {}
 
@@ -569,7 +550,7 @@ async def voice_websocket(
                 event = _send_json_event(payload)
                 if event.get("type") == "call_ended":
                     call_ended_sent = True
-                await websocket.send_json(jsonify(event))
+                await websocket.send_json(jsonable(event))
         except Exception:  # noqa: BLE001 - client vanished mid-stream
             closed = True
 
@@ -629,7 +610,7 @@ async def voice_websocket(
     finally:
         summary = await bridge.finish(reason="hangup" if bridge.ended else "disconnect")
         if not call_ended_sent and bridge.ended and not closed:
-            await _send({"type": "call_ended", **jsonify(summary)})
+            await _send({"type": "call_ended", **jsonable(summary)})
         closed = True
         await _persist_session(state, session_id, summary, principal)
         if WS_VOICE_SESSIONS is not None:  # pragma: no cover - metric only
@@ -666,7 +647,7 @@ async def _persist_session(
             ("end_session", "complete_session", "finish_session", "update_session"),
             **payload,
         )
-        row = to_dict(ended)
+        row = to_mapping(ended)
     except Exception as exc:  # noqa: BLE001
         _log.warning("voice_session_persist_failed", session_id=session_id, error=repr(exc))
         return

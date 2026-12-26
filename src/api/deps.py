@@ -17,11 +17,12 @@ instead of failing to boot.
 
 from __future__ import annotations
 
+import importlib
 from typing import Any, Callable
 
 from fastapi import Request
 
-from ._compat import get_settings, import_optional, setting
+from ..core.config import Settings, get_settings
 from .adapters import build_default
 from .errors import ServiceUnavailable
 
@@ -92,19 +93,27 @@ _HINTS: dict[str, str] = {
 }
 
 
-def get_app_settings(request: Request) -> Any:
+def get_app_settings(request: Request) -> Settings:
     """Settings bound to the running app (falls back to process settings)."""
 
-    return getattr(request.app.state, "settings", None) or get_settings()
+    settings = getattr(request.app.state, "settings", None)
+    return settings if isinstance(settings, Settings) else get_settings()
 
 
 def _hint(name: str) -> str:
     return _HINTS.get(name, name)
 
 
+def _import_module(module_path: str) -> Any | None:
+    try:
+        return importlib.import_module(module_path)
+    except ImportError:
+        return None
+
+
 def _build_from_module(name: str) -> Any:
     module_path, attrs = MODULE_PROVIDERS[name]
-    module = import_optional(module_path)
+    module = _import_module(module_path)
     if module is None:
         raise ServiceUnavailable(
             f"{_hint(name)} is not available",
@@ -133,7 +142,7 @@ def _build_from_module(name: str) -> Any:
 
 
 def _build_kafka_producer() -> Any:
-    module = import_optional("src.streaming.kafka_base")
+    module = _import_module("src.streaming.kafka_base")
     if module is None:
         raise ServiceUnavailable(
             "Kafka producer is not available",
@@ -264,7 +273,7 @@ def get_redis_client(request: Request) -> Any:
         return getattr(state, "redis_client")
     if getattr(state, "redis_client_unavailable", False):
         return None
-    module = import_optional("src.storage.redis.client")
+    module = _import_module("src.storage.redis.client")
     client = None
     if module is not None:
         for attr in ("get_redis", "get_client", "get_instance", "RedisClient"):
@@ -293,11 +302,9 @@ def get_sse_hub(request: Request) -> Any:
     settings = get_app_settings(request)
     hub = SSEHub(
         redis_client=get_redis_client(request),
-        channel=str(setting(settings, "redis_sse_channel", default="sse:live") or "sse:live"),
-        heartbeat_seconds=float(
-            setting(settings, "sse_heartbeat_seconds", "sse_keepalive_seconds", default=15.0) or 15.0
-        ),
-        max_clients=int(setting(settings, "sse_max_clients", default=500) or 500),
+        channel=settings.redis_sse_channel,
+        heartbeat_seconds=settings.sse_keepalive_seconds,
+        max_clients=settings.sse_max_clients,
     )
     state.sse_hub = hub
     return hub
@@ -321,7 +328,7 @@ def get_voice_session_factory(request: Any) -> Callable[..., Any] | None:
     factory = getattr(request.app.state, "voice_session_factory", None)
     if factory is not None:
         return factory
-    module = import_optional("src.voice.session")
+    module = _import_module("src.voice.session")
     if module is None:
         return None
     return getattr(module, "VoiceSession", None)
