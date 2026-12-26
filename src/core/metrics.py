@@ -32,6 +32,9 @@ __all__ = [
     "LLM_CALLS_TOTAL",
     "LLM_CALL_DURATION_SECONDS",
     "LLM_FALLBACKS_TOTAL",
+    "CIRCUIT_BREAKER_STATE",
+    "CIRCUIT_BREAKER_TRANSITIONS_TOTAL",
+    "CIRCUIT_BREAKER_REJECTIONS_TOTAL",
     "VOICE_SESSIONS_ACTIVE",
     "VOICE_TURNS_TOTAL",
     "VOICE_TURN_ASR_SECONDS",
@@ -52,6 +55,14 @@ __all__ = [
     "API_ERRORS_TOTAL",
     "API_REQUEST_DURATION_SECONDS",
     "AGENT_CASES_TOTAL",
+    "AGENT_WORKFLOW_RUNS_TOTAL",
+    "AGENT_WORKFLOW_RUN_DURATION_SECONDS",
+    "AGENT_WORKFLOW_NODE_DURATION_SECONDS",
+    "AGENT_WORKFLOW_NODE_FAILURES_TOTAL",
+    "INFERENCE_REQUESTS_TOTAL",
+    "INFERENCE_DURATION_SECONDS",
+    "INFERENCE_STAGE_DURATION_SECONDS",
+    "INFERENCE_IN_FLIGHT",
     "DISPATCH_OUTCOMES_TOTAL",
     "POLICY_DECISIONS_TOTAL",
     "INTERVENTIONS_TOTAL",
@@ -62,6 +73,8 @@ __all__ = [
     "record_retry",
     "record_llm_call",
     "record_llm_fallback",
+    "record_circuit_transition",
+    "record_circuit_rejection",
     "voice_session_started",
     "voice_session_finished",
     "observe_voice_turn",
@@ -80,6 +93,13 @@ __all__ = [
     "observe_api_request",
     "record_api_error",
     "record_agent_case",
+    "record_agent_workflow_run",
+    "observe_agent_workflow_node",
+    "record_agent_workflow_node_failure",
+    "record_inference_call",
+    "observe_inference_stage",
+    "inference_in_flight_inc",
+    "inference_in_flight_dec",
     "record_dispatch_outcome",
     "record_policy_decision",
     "record_intervention_transition",
@@ -197,6 +217,40 @@ def record_llm_fallback(*, provider: str, reason: str) -> None:
     """Record a provider failover (e.g. ``groq`` -> ``rate_limit``)."""
     label = _PROVIDER_TO_LABEL.get(provider.lower(), provider.lower())
     LLM_FALLBACKS_TOTAL.labels(provider=label, reason=reason[:120]).inc()
+
+
+# ---------------------------------------------------------------------------
+# Circuit breakers
+# ---------------------------------------------------------------------------
+CIRCUIT_BREAKER_STATE = Gauge(
+    f"{PREFIX}_circuit_breaker_state",
+    "Circuit breaker state (0=closed, 1=open, 2=half_open).",
+    labelnames=("breaker",),
+)
+
+CIRCUIT_BREAKER_TRANSITIONS_TOTAL = Counter(
+    f"{PREFIX}_circuit_breaker_transitions_total",
+    "Circuit breaker state transitions.",
+    labelnames=("breaker", "to_state"),
+)
+
+CIRCUIT_BREAKER_REJECTIONS_TOTAL = Counter(
+    f"{PREFIX}_circuit_breaker_rejections_total",
+    "Calls rejected fast because the circuit breaker was open.",
+    labelnames=("breaker",),
+)
+
+
+def record_circuit_transition(*, breaker: str, to_state: str) -> None:
+    """Record a breaker transition and publish its current numeric state."""
+    labels = (breaker[:120],)
+    CIRCUIT_BREAKER_TRANSITIONS_TOTAL.labels(breaker=labels[0], to_state=to_state).inc()
+    CIRCUIT_BREAKER_STATE.labels(breaker=labels[0]).set({"closed": 0, "open": 1, "half_open": 2}.get(to_state, 0))
+
+
+def record_circuit_rejection(*, breaker: str) -> None:
+    """Count one fail-fast rejection from an open or probe-saturated breaker."""
+    CIRCUIT_BREAKER_REJECTIONS_TOTAL.labels(breaker=breaker[:120]).inc()
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +411,57 @@ AGENT_CASES_TOTAL = Counter(
     labelnames=("outcome", "tier"),
 )
 
+AGENT_WORKFLOW_RUNS_TOTAL = Counter(
+    f"{PREFIX}_agent_workflow_runs_total",
+    "LangGraph workflow runs by operation and outcome.",
+    labelnames=("workflow", "operation", "outcome"),
+)
+
+AGENT_WORKFLOW_RUN_DURATION_SECONDS = Histogram(
+    f"{PREFIX}_agent_workflow_run_duration_seconds",
+    "LangGraph workflow run latency.",
+    labelnames=("workflow", "operation", "outcome"),
+    buckets=(0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0, 60.0),
+)
+
+AGENT_WORKFLOW_NODE_DURATION_SECONDS = Histogram(
+    f"{PREFIX}_agent_workflow_node_duration_seconds",
+    "LangGraph node latency.",
+    labelnames=("workflow", "node", "outcome"),
+    buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 12.0),
+)
+
+AGENT_WORKFLOW_NODE_FAILURES_TOTAL = Counter(
+    f"{PREFIX}_agent_workflow_node_failures_total",
+    "LangGraph node failures by error type.",
+    labelnames=("workflow", "node", "error_type"),
+)
+
+INFERENCE_REQUESTS_TOTAL = Counter(
+    f"{PREFIX}_inference_requests_total",
+    "EWS inference requests by operation and outcome.",
+    labelnames=("operation", "outcome"),
+)
+
+INFERENCE_DURATION_SECONDS = Histogram(
+    f"{PREFIX}_inference_duration_seconds",
+    "EWS inference latency per operation.",
+    labelnames=("operation",),
+    buckets=(0.002, 0.005, 0.01, 0.02, 0.03, 0.05, 0.08, 0.1, 0.2, 0.5, 1.0, 5.0),
+)
+
+INFERENCE_STAGE_DURATION_SECONDS = Histogram(
+    f"{PREFIX}_inference_stage_duration_seconds",
+    "EWS scoring stage duration for the 11-stage pipeline.",
+    labelnames=("stage",),
+    buckets=(0.0005, 0.001, 0.0025, 0.005, 0.01, 0.02, 0.04, 0.08, 0.15, 0.3, 1.0),
+)
+
+INFERENCE_IN_FLIGHT = Gauge(
+    f"{PREFIX}_inference_in_flight",
+    "EWS scoring operations currently executing.",
+)
+
 DISPATCH_OUTCOMES_TOTAL = Counter(
     f"{PREFIX}_dispatch_outcomes_total",
     "Dispatch worker outcomes by disposition and channel.",
@@ -447,6 +552,58 @@ def record_api_error(*, status: int | str) -> None:
 def record_agent_case(*, outcome: str, tier: str) -> None:
     """Count one agentic case outcome."""
     AGENT_CASES_TOTAL.labels(outcome=outcome, tier=tier).inc()
+
+
+def record_agent_workflow_run(
+    *, workflow: str, operation: str, outcome: str, seconds: float
+) -> None:
+    """Record one workflow run duration and outcome."""
+    AGENT_WORKFLOW_RUNS_TOTAL.labels(
+        workflow=workflow, operation=operation, outcome=outcome
+    ).inc()
+    AGENT_WORKFLOW_RUN_DURATION_SECONDS.labels(
+        workflow=workflow, operation=operation, outcome=outcome
+    ).observe(max(seconds, 0.0))
+
+
+def observe_agent_workflow_node(
+    *, workflow: str, node: str, outcome: str, seconds: float
+) -> None:
+    """Record one workflow node duration and outcome."""
+    AGENT_WORKFLOW_NODE_DURATION_SECONDS.labels(
+        workflow=workflow, node=node, outcome=outcome
+    ).observe(max(seconds, 0.0))
+
+
+def record_agent_workflow_node_failure(
+    *, workflow: str, node: str, error_type: str
+) -> None:
+    """Count one workflow node failure."""
+    AGENT_WORKFLOW_NODE_FAILURES_TOTAL.labels(
+        workflow=workflow, node=node, error_type=error_type[:120]
+    ).inc()
+
+
+def record_inference_call(*, operation: str, outcome: str, seconds: float) -> None:
+    """Record one inference request latency and outcome."""
+    INFERENCE_REQUESTS_TOTAL.labels(operation=operation, outcome=outcome).inc()
+    INFERENCE_DURATION_SECONDS.labels(operation=operation).observe(max(seconds, 0.0))
+
+
+def observe_inference_stage(*, stage: str, seconds: float) -> None:
+    """Record one of the 11 scoring stage durations."""
+    INFERENCE_STAGE_DURATION_SECONDS.labels(stage=stage).observe(max(seconds, 0.0))
+
+
+def inference_in_flight_inc() -> None:
+    INFERENCE_IN_FLIGHT.inc()
+
+
+def inference_in_flight_dec() -> None:
+    try:
+        INFERENCE_IN_FLIGHT.dec()
+    except ValueError:  # pragma: no cover - gauge cannot go below 0
+        INFERENCE_IN_FLIGHT.set(0)
 
 
 def record_dispatch_outcome(*, outcome: str, channel: str) -> None:

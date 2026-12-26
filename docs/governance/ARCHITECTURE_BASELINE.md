@@ -284,3 +284,37 @@ Known violations at baseline:
   API Kafka readiness wiring, and Settings defaults; Kafka worker and hardening
   suites cover backoff/recovery/reconnect, liveness/readiness, and failed-start
   cleanup; full backend suite `363 passed`.
+
+
+## Batch 023 external resilience, AIOps/MLOps bounds, and mesh boundary (`RES-002`, `CONN-001`, `AIOPS-001`, `MLO-001`, `OPS-005`)
+
+- `src/core/resilience.py` owns thread-safe `CLOSED/OPEN/HALF_OPEN` circuit
+  breakers (bounded half-open probes, fail-fast `CircuitOpenError`, jittered
+  backoff, retryable HTTP status helper, process registry) with Prometheus
+  state/transition/rejection metrics and ten validated Settings/env/Compose knobs.
+- LLM providers use per-provider breakers and fail over immediately with
+  `reason="circuit_open"`; WhatsApp/Resend/SMTP enforce timeouts, bounded
+  transient-only retries, non-retryable 4xx handling, deterministic dispatch
+  idempotency (Resend `Idempotency-Key`), and breaker-open `FAILED` results;
+  ASR shares a process breaker per API base with structured `circuit_open`
+  errors.
+- LangGraph `AgenticCaseWorkflow` enforces `AGENT_WORKFLOW_TIMEOUT_SECONDS` and
+  raises `WorkflowTimeoutError`; all eight nodes plus runs emit duration/outcome/
+  failure metrics while preserving deterministic policy hard-stops and HITL
+  `interrupt()` resume semantics.
+- `ScorerService` bounds CPU inference with a `BoundedSemaphore` + acquire
+  timeout (`InferenceOverloadedError` mapped to API `503`) and emits request,
+  11-stage latency, and in-flight metrics while preserving warmup/fast paths and
+  parity.
+- Docs explicitly bound the service mesh: single-host private Compose bridge,
+  hardened Nginx sole public listener, loopback internal ports, separate
+  liveness/readiness, and no Istio/Envoy sidecars in-repo; Kafka/PostgreSQL/
+  Redis production contracts (idempotent `acks=all`, manual commits/replication/
+  retention, pool pre-ping/timeouts, Redis AOF/timeouts) are documented for
+  multi-host scaling.
+- Guards/tests: architecture suite (`32 passed`) covers settings defaults,
+  breaker/connector/workflow/inference integration tokens, docs/ADR alignment,
+  and mesh-boundary text; `test_resilience.py` exercises breaker transitions,
+  LLM failover, connector retries/idempotency, SMTP retry, shared ASR breaker,
+  workflow deadlines/node metrics, and inference overload/metrics; full backend
+  suite `378 passed`.

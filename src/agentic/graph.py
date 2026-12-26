@@ -32,7 +32,9 @@ Postgres repo to these methods):
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Callable, Optional
@@ -49,9 +51,27 @@ from src.agentic.state import CaseState, initial_state
 from src.agentic.tools import AgenticToolkit
 from src.core.config import get_settings
 from src.core.logging import get_logger
+from src.core.metrics import (
+    observe_agent_workflow_node,
+    record_agent_workflow_node_failure,
+    record_agent_workflow_run,
+)
 from src.core.utils import await_maybe
 
 logger = get_logger(__name__)
+
+WORKFLOW_NAME = "agent_case"
+
+
+class WorkflowTimeoutError(TimeoutError):
+    """Raised when a LangGraph workflow invocation exceeds its deadline."""
+
+    def __init__(self, operation: str, timeout_seconds: float) -> None:
+        self.operation = operation
+        self.timeout_seconds = timeout_seconds
+        super().__init__(
+            f"agent workflow {operation} exceeded {timeout_seconds:.1f}s timeout"
+        )
 
 try:  # AsyncPostgresSaver is production-only; guarded so tests never need it.
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -539,6 +559,56 @@ def _make_record_rejection_node(deps: WorkflowDeps):
 # ---------------------------------------------------------------------------
 # Graph assembly
 # ---------------------------------------------------------------------------
+def _instrument_node(name: str, node_fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap a graph node with duration/outcome metrics and failure logs."""
+
+    async def wrapped(state: dict[str, Any]) -> dict[str, Any]:
+        started = time.perf_counter()
+        try:
+            result = await node_fn(state)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            elapsed = time.perf_counter() - started
+            if exc.__class__.__name__ in {"GraphInterrupt", "GraphBubbleUp"}:
+                observe_agent_workflow_node(
+                    workflow=WORKFLOW_NAME,
+                    node=name,
+                    outcome="interrupted",
+                    seconds=elapsed,
+                )
+                raise
+            observe_agent_workflow_node(
+                workflow=WORKFLOW_NAME,
+                node=name,
+                outcome="error",
+                seconds=elapsed,
+            )
+            record_agent_workflow_node_failure(
+                workflow=WORKFLOW_NAME,
+                node=name,
+                error_type=exc.__class__.__name__,
+            )
+            logger.warning(
+                "agent_workflow_node_failed",
+                workflow=WORKFLOW_NAME,
+                node=name,
+                error_type=exc.__class__.__name__,
+                error=str(exc),
+            )
+            raise
+        observe_agent_workflow_node(
+            workflow=WORKFLOW_NAME,
+            node=name,
+            outcome="ok",
+            seconds=time.perf_counter() - started,
+        )
+        return result
+
+    wrapped.__name__ = f"instrumented_{name}"
+    return wrapped
+
+
 def build_graph(
     deps: WorkflowDeps,
     checkpointer: Any = None,
@@ -557,14 +627,26 @@ def build_graph(
     dispatch = _make_dispatch_handoff_node(deps)
     reject = _make_record_rejection_node(deps)
 
-    graph.add_node("policy_gate_node", policy_gate)
-    graph.add_node("persist_hard_stop_node", persist_hard_stop)
-    graph.add_node("strategist_agent_node", strategist)
-    graph.add_node("draft_outreach_node", draft)
-    graph.add_node("persist_pending_approval_node", persist_pending)
-    graph.add_node("hitl_approval_node", hitl)
-    graph.add_node("dispatch_handoff_node", dispatch)
-    graph.add_node("record_rejection_node", reject)
+    graph.add_node("policy_gate_node", _instrument_node("policy_gate_node", policy_gate))
+    graph.add_node(
+        "persist_hard_stop_node",
+        _instrument_node("persist_hard_stop_node", persist_hard_stop),
+    )
+    graph.add_node(
+        "strategist_agent_node", _instrument_node("strategist_agent_node", strategist)
+    )
+    graph.add_node("draft_outreach_node", _instrument_node("draft_outreach_node", draft))
+    graph.add_node(
+        "persist_pending_approval_node",
+        _instrument_node("persist_pending_approval_node", persist_pending),
+    )
+    graph.add_node("hitl_approval_node", _instrument_node("hitl_approval_node", hitl))
+    graph.add_node(
+        "dispatch_handoff_node", _instrument_node("dispatch_handoff_node", dispatch)
+    )
+    graph.add_node(
+        "record_rejection_node", _instrument_node("record_rejection_node", reject)
+    )
 
     def route_after_policy(state: dict[str, Any]) -> str:
         if state.get("error"):
@@ -632,11 +714,20 @@ class AgenticCaseWorkflow:
         deps: Optional[WorkflowDeps] = None,
         checkpointer: Any = None,
         dsn: Optional[str] = None,
+        timeout_seconds: Optional[float] = None,
         **dep_kwargs: Any,
     ) -> None:
         self.deps = deps or WorkflowDeps(**dep_kwargs)
         self._provided_checkpointer = checkpointer
         self._dsn = dsn
+        default_timeout = getattr(
+            get_settings(), "agent_workflow_timeout_seconds", 45.0
+        )
+        self.timeout_seconds = float(
+            timeout_seconds if timeout_seconds is not None else default_timeout
+        )
+        if self.timeout_seconds <= 0:
+            raise ValueError("workflow timeout_seconds must be > 0")
         self._checkpointer_cm: Any = None
         self._graph: Any = None
 
@@ -675,23 +766,93 @@ class AgenticCaseWorkflow:
             f"case:{payload['customer_id']}:{payload.get('observation_week', '')}"
         )
 
+    async def _invoke_bounded(
+        self,
+        *,
+        operation: str,
+        payload_or_command: Any,
+        thread_id: str,
+    ) -> dict[str, Any]:
+        started = time.perf_counter()
+        try:
+            graph = await self.ensure_graph()
+            final = await asyncio.wait_for(
+                graph.ainvoke(
+                    payload_or_command, config=self._config(thread_id)
+                ),
+                timeout=self.timeout_seconds,
+            )
+        except TimeoutError as exc:
+            elapsed = time.perf_counter() - started
+            record_agent_workflow_run(
+                workflow=WORKFLOW_NAME,
+                operation=operation,
+                outcome="timeout",
+                seconds=elapsed,
+            )
+            logger.error(
+                "agent_workflow_timeout",
+                workflow=WORKFLOW_NAME,
+                operation=operation,
+                thread_id=thread_id,
+                timeout_s=self.timeout_seconds,
+                elapsed_s=round(elapsed, 3),
+            )
+            raise WorkflowTimeoutError(operation, self.timeout_seconds) from exc
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            elapsed = time.perf_counter() - started
+            record_agent_workflow_run(
+                workflow=WORKFLOW_NAME,
+                operation=operation,
+                outcome="error",
+                seconds=elapsed,
+            )
+            logger.warning(
+                "agent_workflow_failed",
+                workflow=WORKFLOW_NAME,
+                operation=operation,
+                thread_id=thread_id,
+                error_type=exc.__class__.__name__,
+                error=str(exc),
+            )
+            raise
+        else:
+            elapsed = time.perf_counter() - started
+            record_agent_workflow_run(
+                workflow=WORKFLOW_NAME,
+                operation=operation,
+                outcome="ok",
+                seconds=elapsed,
+            )
+            logger.info(
+                "agent_workflow_completed",
+                workflow=WORKFLOW_NAME,
+                operation=operation,
+                thread_id=thread_id,
+                duration_ms=round(elapsed * 1000, 2),
+            )
+        final.pop("__interrupt__", None)
+        return dict(final)
+
     async def run_case(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Run a new (or crash-recovered) case through policy -> strategy ->
         draft -> HITL interrupt. Returns the final persisted state."""
         thread_id = self.thread_id_for(payload)
         state = initial_state(payload, thread_id)
-        graph = await self.ensure_graph()
-        final = await graph.ainvoke(state, config=self._config(thread_id))
-        final.pop("__interrupt__", None)
-        return dict(final)
+        return await self._invoke_bounded(
+            operation="run",
+            payload_or_command=state,
+            thread_id=thread_id,
+        )
 
     async def resume_case(
         self, graph_thread_id: str, decision_payload: dict[str, Any]
     ) -> dict[str, Any]:
         """Resume a paused case: Command(resume={"decision": "APPROVED"|"REJECTED", ...})."""
-        graph = await self.ensure_graph()
-        final = await graph.ainvoke(
-            Command(resume=decision_payload), config=self._config(graph_thread_id)
+        return await self._invoke_bounded(
+            operation="resume",
+            payload_or_command=Command(resume=decision_payload),
+            thread_id=graph_thread_id,
         )
-        final.pop("__interrupt__", None)
-        return dict(final)

@@ -1196,3 +1196,204 @@ def test_batch_022_fault_tolerant_workers_and_hardened_runtime() -> None:
     assert settings.kafka_poll_error_backoff_ms == 500
     assert settings.kafka_poll_error_max_backoff_ms == 10_000
     assert settings.kafka_consumer_reconnect_failures == 5
+
+
+# ---------------------------------------------------------------------------
+# Batch 023: circuit breaking, connector bounds, workflow/inference limits,
+#             and explicit service-mesh boundary
+# ---------------------------------------------------------------------------
+def test_batch_023_resilience_mlops_aiops_and_mesh_boundary() -> None:
+    settings = Settings(_env_file=None)
+    assert settings.circuit_breaker_failure_threshold == 5
+    assert settings.circuit_breaker_recovery_timeout_seconds == 30.0
+    assert settings.circuit_breaker_half_open_max_calls == 1
+    assert settings.connector_timeout_seconds == 15.0
+    assert settings.connector_max_retries == 2
+    assert settings.connector_backoff_base_seconds == 0.25
+    assert settings.connector_backoff_max_seconds == 2.0
+    assert settings.agent_workflow_timeout_seconds == 45.0
+    assert settings.ews_inference_max_concurrency == 8
+    assert settings.ews_inference_acquire_timeout_seconds == 5.0
+
+    env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    for env_key in (
+        "CIRCUIT_BREAKER_FAILURE_THRESHOLD",
+        "CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS",
+        "CIRCUIT_BREAKER_HALF_OPEN_MAX_CALLS",
+        "CONNECTOR_TIMEOUT_SECONDS",
+        "CONNECTOR_MAX_RETRIES",
+        "CONNECTOR_BACKOFF_BASE_SECONDS",
+        "CONNECTOR_BACKOFF_MAX_SECONDS",
+        "AGENT_WORKFLOW_TIMEOUT_SECONDS",
+        "EWS_INFERENCE_MAX_CONCURRENCY",
+        "EWS_INFERENCE_ACQUIRE_TIMEOUT_SECONDS",
+    ):
+        assert env_key in env_example, env_key
+        assert env_key in compose, env_key
+
+    resilience = (SRC / "core" / "resilience.py").read_text(encoding="utf-8")
+    for token in (
+        "class CircuitBreaker",
+        "class CircuitOpenError",
+        "def before_call",
+        "def record_success",
+        "def record_failure",
+        "def compute_backoff",
+        "def is_retryable_http_status",
+        "def get_circuit_breaker",
+        "def reset_circuit_breakers",
+        "CLOSED",
+        "OPEN",
+        "HALF_OPEN",
+    ):
+        assert token in resilience, token
+
+    metrics = (SRC / "core" / "metrics.py").read_text(encoding="utf-8")
+    for token in (
+        "CIRCUIT_BREAKER_STATE",
+        "CIRCUIT_BREAKER_TRANSITIONS_TOTAL",
+        "CIRCUIT_BREAKER_REJECTIONS_TOTAL",
+        "AGENT_WORKFLOW_RUNS_TOTAL",
+        "AGENT_WORKFLOW_NODE_DURATION_SECONDS",
+        "AGENT_WORKFLOW_NODE_FAILURES_TOTAL",
+        "INFERENCE_REQUESTS_TOTAL",
+        "INFERENCE_DURATION_SECONDS",
+        "INFERENCE_STAGE_DURATION_SECONDS",
+        "INFERENCE_IN_FLIGHT",
+    ):
+        assert token in metrics, token
+
+    llm = (SRC / "agentic" / "llm_gateway.py").read_text(encoding="utf-8")
+    for token in (
+        "CircuitBreaker",
+        "CircuitOpenError",
+        "def _breaker_for",
+        'reason = "circuit_open"',
+        "breaker.before_call()",
+        "breaker.record_failure()",
+        "breaker.record_success()",
+    ):
+        assert token in llm, token
+
+    whatsapp = (SRC / "agentic" / "executors" / "whatsapp.py").read_text(encoding="utf-8")
+    for token in (
+        "CircuitOpenError",
+        "compute_backoff",
+        "is_retryable_http_status",
+        "asyncio.wait_for",
+        "self.circuit_breaker.before_call()",
+        "Twilio circuit breaker open",
+        "self.circuit_breaker.record_failure()",
+        "self.circuit_breaker.record_success()",
+    ):
+        assert token in whatsapp, token
+
+    email = (SRC / "agentic" / "executors" / "email.py").read_text(encoding="utf-8")
+    for token in (
+        "CircuitOpenError",
+        "compute_backoff",
+        "is_retryable_http_status",
+        "asyncio.wait_for",
+        "Idempotency-Key",
+        "self.circuit_breaker.before_call()",
+        "Resend circuit breaker open",
+        "SMTP circuit breaker open",
+        "self.circuit_breaker.record_failure()",
+        "self.circuit_breaker.record_success()",
+    ):
+        assert token in email, token
+
+    asr = (SRC / "voice" / "asr.py").read_text(encoding="utf-8")
+    for token in (
+        "get_circuit_breaker",
+        "CircuitOpenError",
+        "def _breaker",
+        '"circuit_open"',
+        "breaker.record_failure()",
+        "breaker.record_success()",
+    ):
+        assert token in asr, token
+
+    graph = (SRC / "agentic" / "graph.py").read_text(encoding="utf-8")
+    for token in (
+        "class WorkflowTimeoutError",
+        "def _instrument_node",
+        "def _invoke_bounded",
+        "asyncio.wait_for",
+        "observe_agent_workflow_node",
+        "record_agent_workflow_node_failure",
+        "record_agent_workflow_run",
+        "agent_workflow_timeout_seconds",
+        '"GraphInterrupt", "GraphBubbleUp"',
+    ):
+        assert token in graph, token
+
+    service = (SRC / "ml" / "service.py").read_text(encoding="utf-8")
+    for token in (
+        "class InferenceOverloadedError",
+        "threading.BoundedSemaphore",
+        "self._inference_slots.acquire",
+        "record_inference_call",
+        "observe_inference_stage",
+        "inference_in_flight_inc",
+        "inference_in_flight_dec",
+        "ews_inference_max_concurrency",
+        "ews_inference_acquire_timeout_seconds",
+    ):
+        assert token in service, token
+
+    hld = (ROOT / "docs" / "HLD.md").read_text(encoding="utf-8")
+    for token in (
+        "External dependency circuit breaking",
+        "Service-mesh boundary",
+        "Istio/Envoy",
+        "AGENT_WORKFLOW_TIMEOUT_SECONDS",
+        "EWS_INFERENCE_MAX_CONCURRENCY",
+        "CONNECTOR_TIMEOUT_SECONDS",
+    ):
+        assert token in hld, token
+
+    lld = (ROOT / "docs" / "LLD.md").read_text(encoding="utf-8")
+    for token in (
+        "Bounded, observable serving",
+        "Per-provider circuit breaker",
+        "Deadline & AIOps instrumentation",
+        "External circuit breaking",
+        "Service-mesh boundary",
+        "Istio/Envoy",
+    ):
+        assert token in lld, token
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for token in (
+        "Circuit breakers at external boundaries",
+        "Bounded connector delivery",
+        "AIOps workflow bounds",
+        "Bounded MLOps inference",
+        "Service-mesh boundary",
+        "Istio/Envoy",
+    ):
+        assert token in readme, token
+
+    loadline = (ROOT / "docs" / "LOADLINE.md").read_text(encoding="utf-8")
+    assert "Resilience boundary" in loadline
+    assert "Istio/Envoy" in loadline
+
+    adr = (
+        ROOT
+        / "docs"
+        / "governance"
+        / "adr"
+        / "0024-resilience-mlops-aiops-and-mesh-boundary.md"
+    )
+    assert adr.exists()
+    adr_text = adr.read_text(encoding="utf-8")
+    for token in (
+        "CircuitBreaker",
+        "WorkflowTimeoutError",
+        "InferenceOverloadedError",
+        "service-mesh",
+        "sidecar mesh",
+    ):
+        assert token in adr_text, token

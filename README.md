@@ -29,7 +29,12 @@ Container services: `kafka`, `cassandra`, `postgres`, `redis`, `migrator` (one-s
 - **Separate liveness and readiness** — worker `HealthServer` serves `/health`/`/healthz` (liveness) and `/ready`/`/readyz` (`503` while degraded/starting/stopping); API `/api/ready` always includes Kafka even after a boot-time producer failure and retries producer start lazily.
 - **Atomic initialization** — Kafka producer start and Cassandra cluster/statement preparation clean up failed candidates so retries do not leak clients; metrics track poll failures and reconnects.
 - **Durable Redis** — AOF (`appendonly yes`, `appendfsync everysec`) with `maxmemory-policy noeviction` so idempotency, rate-limit, replay-dedup, and SSE state keys are never silently evicted.
+- **Circuit breakers at external boundaries** — shared thread-safe `CLOSED → OPEN → HALF_OPEN` breakers protect LLM providers, Twilio/Resend/SMTP connectors, and Groq Whisper ASR; fail-fast rejections and state transitions are exported as Prometheus metrics and configurable via `CIRCUIT_BREAKER_*` settings.
+- **Bounded connector delivery** — WhatsApp, Resend, and SMTP calls enforce timeouts, bounded jittered retries only on transient timeouts/408/425/429/5xx, immediate failure on 4xx, and deterministic dispatch idempotency (including Resend `Idempotency-Key`).
+- **AIOps workflow bounds** — LangGraph case runs have a per-run deadline (`AGENT_WORKFLOW_TIMEOUT_SECONDS`), instrumented node/run duration and failure metrics, and structured timeout errors while preserving deterministic policy gates and `interrupt()` HITL semantics.
+- **Bounded MLOps inference** — EWS scoring runs through a concurrency semaphore (`EWS_INFERENCE_MAX_CONCURRENCY` / `EWS_INFERENCE_ACQUIRE_TIMEOUT_SECONDS`) with fail-fast overload errors, request/stage latency histograms, and an in-flight gauge; model warmup and fast paths remain intact.
 - **Hardened containers** — per-service CPU/memory limits, JSON log rotation (`10m`, 3 files), and a non-root unprivileged Nginx edge (`nginx-unprivileged:1.27-alpine`, UID/GID 101, internal port `8080`, `cap_drop: ALL`, `no-new-privileges`); only the frontend edge is published publicly.
+- **Service-mesh boundary** — this Compose deployment is a single-host private bridge network with the hardened Nginx edge as the only public listener and loopback-only service ports; there is no Istio/Envoy sidecar mesh in-repo. Multi-host/Kubernetes deployments should map the same health/readiness, metrics, retry, and circuit-breaker contracts onto their service mesh/L7 load balancer rather than relying on in-network trust.
 
 ## Stack
 
@@ -102,4 +107,4 @@ cd frontend && npm test && npm run build
 - **Zero fake data** — every KPI, chart, and stream row comes from real storage/ML/SSE/WebSocket data.
 - **Edge-native voice** — audio stays in browser AudioWorklets and memory; no temp WAV files or server-side audio devices.
 - **Single source of truth** — domain enums, event topics, schemas, and configuration live in `src/domain` and `src/core`.
-- **Fault tolerance by construction** — transient Kafka/broker failures degrade readiness without failing liveness, owned consumers reconnect with bounded backoff, failed client initialization is atomic, and container/runtime limits plus log rotation prevent noisy-neighbor and disk-fill outages.
+- **Fault tolerance by construction** — transient Kafka/broker failures degrade readiness without failing liveness, owned consumers reconnect with bounded backoff, failed client initialization is atomic, external providers fail fast through circuit breakers, bounded inference and workflow deadlines prevent overload collapse, and container/runtime limits plus log rotation prevent noisy-neighbor and disk-fill outages.

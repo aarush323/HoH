@@ -19,6 +19,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import json
+import threading
 import time
 from datetime import date, datetime
 from pathlib import Path
@@ -30,6 +31,12 @@ import pandas as pd
 import torch
 
 from src.core.config import get_settings
+from src.core.metrics import (
+    inference_in_flight_dec,
+    inference_in_flight_inc,
+    observe_inference_stage,
+    record_inference_call,
+)
 from src.domain.enums import (InterventionMethod, RiskTier, ScoringStage,
                               Severity, StageStatus)
 from src.domain.schemas import Attribution, FiredRule, ScoreResult, StageTrace
@@ -76,6 +83,10 @@ _STAGE_STATUS = {
 }
 
 
+class InferenceOverloadedError(RuntimeError):
+    """Raised when bounded EWS inference concurrency cannot be acquired."""
+
+
 class ScorerService:
     """Loads the EWS artifact bundle once and scores customer-weeks.
 
@@ -96,12 +107,32 @@ class ScorerService:
 
     def __init__(self, artifact_dir: str | Path | None = None,
                  history_loader: Callable | Any | None = None,
-                 demo_mode: bool | None = None):
+                 demo_mode: bool | None = None,
+                 max_concurrency: int | None = None,
+                 acquire_timeout_seconds: float | None = None):
+        settings = get_settings()
         self.artifact_dir = Path(artifact_dir) if artifact_dir else Path(C.ARTIFACT_DIR)
         self.history_loader = history_loader
         self.demo_mode = (demo_mode if demo_mode is not None
-                          else get_settings().demo_mode)
+                          else settings.demo_mode)
         self._metrics_cache: dict | None = None
+        self._inference_max_concurrency = int(
+            max_concurrency
+            if max_concurrency is not None
+            else settings.ews_inference_max_concurrency
+        )
+        if self._inference_max_concurrency < 1:
+            raise ValueError("max_concurrency must be >= 1")
+        self._inference_acquire_timeout_seconds = float(
+            acquire_timeout_seconds
+            if acquire_timeout_seconds is not None
+            else settings.ews_inference_acquire_timeout_seconds
+        )
+        if self._inference_acquire_timeout_seconds <= 0:
+            raise ValueError("acquire_timeout_seconds must be > 0")
+        self._inference_slots = threading.BoundedSemaphore(
+            self._inference_max_concurrency
+        )
 
         required = [C.BUNDLE_FILE, C.LGB_FILE, C.SEQ_FILE]
         missing = [f for f in required if not (self.artifact_dir / f).exists()]
@@ -290,6 +321,58 @@ class ScorerService:
     def score_raw(self, hist_df: pd.DataFrame, overrides: dict[str, float] | None = None,
                   explain_seq: bool = True, customer_id: str | None = None,
                   observation_week: date | None = None) -> dict:
+        """Bounded, instrumented wrapper around the deterministic EWS pipeline.
+
+        Bounded concurrency prevents parallel API/worker threads from
+        oversubscribing CPU inference; metrics capture total latency, outcome,
+        in-flight gauge and all 11 per-stage durations.
+        """
+        if self._load_error:
+            raise RuntimeError(self._load_error)
+        started = time.perf_counter()
+        acquired = self._inference_slots.acquire(
+            timeout=self._inference_acquire_timeout_seconds
+        )
+        if not acquired:
+            record_inference_call(
+                operation="score",
+                outcome="overloaded",
+                seconds=time.perf_counter() - started,
+            )
+            raise InferenceOverloadedError(
+                "EWS inference overloaded: no scoring slot within "
+                f"{self._inference_acquire_timeout_seconds:.1f}s "
+                f"(max_concurrency={self._inference_max_concurrency})"
+            )
+        inference_in_flight_inc()
+        try:
+            payload = self._score_raw_impl(
+                hist_df,
+                overrides=overrides,
+                explain_seq=explain_seq,
+                customer_id=customer_id,
+                observation_week=observation_week,
+            )
+        except Exception:
+            record_inference_call(
+                operation="score",
+                outcome="error",
+                seconds=time.perf_counter() - started,
+            )
+            raise
+        finally:
+            inference_in_flight_dec()
+            self._inference_slots.release()
+        record_inference_call(
+            operation="score",
+            outcome="ok",
+            seconds=time.perf_counter() - started,
+        )
+        return payload
+
+    def _score_raw_impl(self, hist_df: pd.DataFrame, overrides: dict[str, float] | None = None,
+                        explain_seq: bool = True, customer_id: str | None = None,
+                        observation_week: date | None = None) -> dict:
         """Full pipeline over a causal history window; returns the rich result
         dict (everything the API/UI needs) plus the validated ``ScoreResult``
         under ``"result"``."""
@@ -306,8 +389,12 @@ class ScorerService:
         def step(stage: ScoringStage, what: str, data: dict, status: str = "ok"):
             nonlocal clock
             now = time.perf_counter()
+            elapsed = now - clock
+            observe_inference_stage(
+                stage=str(stage.value), seconds=elapsed
+            )
             steps.append({"stage": stage, "what": what, "status": status,
-                          "ms": round((now - clock) * 1000, 3), "data": data})
+                          "ms": round(elapsed * 1000, 3), "data": data})
             clock = now
 
         # 1-2. Ingest / history window ------------------------------------
@@ -554,6 +641,26 @@ class ScorerService:
     # ------------------------------------------------- counterfactual relief
     def simulate_relief(self, hist_df: pd.DataFrame,
                         method: InterventionMethod | str) -> dict:
+        """Instrumented counterfactual relief wrapper."""
+        started = time.perf_counter()
+        try:
+            result = self._simulate_relief_impl(hist_df, method)
+        except Exception:
+            record_inference_call(
+                operation="simulate_relief",
+                outcome="error",
+                seconds=time.perf_counter() - started,
+            )
+            raise
+        record_inference_call(
+            operation="simulate_relief",
+            outcome="ok",
+            seconds=time.perf_counter() - started,
+        )
+        return result
+
+    def _simulate_relief_impl(self, hist_df: pd.DataFrame,
+                              method: InterventionMethod | str) -> dict:
         """Deterministic what-if: apply one relief intervention to the last week
         and re-score (explain_seq=False for speed). Exact LLD §5.1 mappings."""
         m = method.value if isinstance(method, InterventionMethod) else str(method)

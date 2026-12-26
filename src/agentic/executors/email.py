@@ -24,6 +24,12 @@ from src.agentic.executors.base import (
 )
 from src.core.config import get_settings
 from src.core.logging import get_logger
+from src.core.resilience import (
+    CircuitBreaker,
+    CircuitOpenError,
+    compute_backoff,
+    is_retryable_http_status,
+)
 
 logger = get_logger(__name__)
 
@@ -34,11 +40,15 @@ SmtpTransport = Callable[[str, int, str, str, str, str, str, str], Awaitable[Non
 
 
 async def _httpx_transport(
-    url: str, headers: dict[str, str], payload: dict[str, Any]
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    *,
+    timeout: float = 15.0,
 ) -> tuple[int, Any]:
     import httpx  # optional at runtime
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.post(url, headers=headers, json=payload)
         try:
             body = resp.json()
@@ -58,6 +68,7 @@ async def _smtplib_transport(
     body: str,
     *,
     use_tls: bool = True,
+    timeout: float = 15.0,
 ) -> None:
     def _send() -> str:
         msg = EmailMessage()
@@ -65,7 +76,7 @@ async def _smtplib_transport(
         msg["To"] = recipient
         msg["Subject"] = subject
         msg.set_content(body)
-        with smtplib.SMTP(host, port, timeout=15) as server:
+        with smtplib.SMTP(host, port, timeout=timeout) as server:
             if use_tls and username and password:
                 server.starttls()
             if username and password:
@@ -92,6 +103,11 @@ class EmailExecutor:
         from_address: Optional[str] = None,
         http_transport: Optional[HttpTransport] = None,
         smtp_transport: Optional[SmtpTransport] = None,
+        timeout_seconds: Optional[float] = None,
+        max_retries: Optional[int] = None,
+        backoff_base_seconds: Optional[float] = None,
+        backoff_max_seconds: Optional[float] = None,
+        circuit_breaker: Optional[CircuitBreaker] = None,
     ) -> None:
         settings = get_settings()
         self.resend_api_key = (
@@ -114,9 +130,37 @@ class EmailExecutor:
             self.from_address = settings.resend_from_email
         else:
             self.from_address = settings.smtp_from_email
-        self._http_transport: HttpTransport = http_transport or _httpx_transport
+        self.timeout_seconds = float(
+            timeout_seconds
+            if timeout_seconds is not None
+            else settings.connector_timeout_seconds
+        )
+        self.max_retries = int(
+            max_retries if max_retries is not None else settings.connector_max_retries
+        )
+        self.backoff_base_seconds = float(
+            backoff_base_seconds
+            if backoff_base_seconds is not None
+            else settings.connector_backoff_base_seconds
+        )
+        self.backoff_max_seconds = float(
+            backoff_max_seconds
+            if backoff_max_seconds is not None
+            else settings.connector_backoff_max_seconds
+        )
+        self.circuit_breaker = circuit_breaker or CircuitBreaker(
+            "connector:email",
+            failure_threshold=settings.circuit_breaker_failure_threshold,
+            recovery_timeout_seconds=settings.circuit_breaker_recovery_timeout_seconds,
+            half_open_max_calls=settings.circuit_breaker_half_open_max_calls,
+        )
+        self._http_transport: HttpTransport = http_transport or partial(
+            _httpx_transport, timeout=self.timeout_seconds
+        )
         self._smtp_transport: SmtpTransport = smtp_transport or partial(
-            _smtplib_transport, use_tls=self.smtp_use_tls
+            _smtplib_transport,
+            use_tls=self.smtp_use_tls,
+            timeout=self.timeout_seconds,
         )
 
     @property
@@ -156,61 +200,200 @@ class EmailExecutor:
     async def _send_resend(
         self, key: str, recipient: str, subject: str, message: str
     ) -> ExecutionResult:
-        try:
-            status_code, payload = await self._http_transport(
-                RESEND_API_URL,
-                {"Authorization": f"Bearer {self.resend_api_key}"},
-                {"from": self.from_address, "to": [recipient], "subject": subject, "text": message},
-            )
-        except Exception as exc:
-            logger.warning("email_resend_dispatch_failed", error=str(exc))
+        headers = {
+            "Authorization": f"Bearer {self.resend_api_key}",
+            "Idempotency-Key": key,
+        }
+        last_error = "Resend transport error: request failed"
+        last_detail: dict[str, Any] = {}
+        for attempt in range(self.max_retries + 1):
+            try:
+                self.circuit_breaker.before_call()
+            except CircuitOpenError as exc:
+                return ExecutionResult(
+                    executed=False,
+                    status="FAILED",
+                    error=f"Resend circuit breaker open: {exc}",
+                    idempotency_key=key,
+                )
+            try:
+                status_code, payload = await asyncio.wait_for(
+                    self._http_transport(
+                        RESEND_API_URL,
+                        headers,
+                        {
+                            "from": self.from_address,
+                            "to": [recipient],
+                            "subject": subject,
+                            "text": message,
+                        },
+                    ),
+                    timeout=self.timeout_seconds,
+                )
+            except asyncio.CancelledError:
+                self.circuit_breaker.release_probe()
+                raise
+            except Exception as exc:
+                self.circuit_breaker.record_failure()
+                if isinstance(exc, TimeoutError):
+                    last_error = (
+                        f"Resend transport error: timed out after {self.timeout_seconds}s"
+                    )
+                else:
+                    last_error = f"Resend transport error: {exc}"
+                logger.warning(
+                    "email_resend_dispatch_failed",
+                    error=str(exc),
+                    attempt=attempt + 1,
+                    max_attempts=self.max_retries + 1,
+                )
+                if attempt < self.max_retries:
+                    if self.circuit_breaker.state != "open":
+                        await asyncio.sleep(
+                            compute_backoff(
+                                attempt,
+                                self.backoff_base_seconds,
+                                self.backoff_max_seconds,
+                            )
+                        )
+                continue
+
+            detail = payload if isinstance(payload, dict) else {}
+            if 200 <= status_code < 300:
+                self.circuit_breaker.record_success()
+                return ExecutionResult(
+                    executed=True,
+                    provider_message_id=(
+                        str(payload.get("id")) if isinstance(payload, dict) else None
+                    ),
+                    status="EXECUTED",
+                    idempotency_key=key,
+                    detail=detail,
+                )
+            last_detail = detail
+            last_error = f"Resend rejected send: HTTP {status_code}"
+            if is_retryable_http_status(status_code):
+                self.circuit_breaker.record_failure()
+                logger.warning(
+                    "email_resend_dispatch_failed",
+                    status_code=status_code,
+                    attempt=attempt + 1,
+                    max_attempts=self.max_retries + 1,
+                )
+                if attempt < self.max_retries:
+                    if self.circuit_breaker.state != "open":
+                        await asyncio.sleep(
+                            compute_backoff(
+                                attempt,
+                                self.backoff_base_seconds,
+                                self.backoff_max_seconds,
+                            )
+                        )
+                continue
+            self.circuit_breaker.record_success()
             return ExecutionResult(
                 executed=False,
                 status="FAILED",
-                error=f"Resend transport error: {exc}",
+                error=last_error,
                 idempotency_key=key,
-            )
-        if 200 <= status_code < 300:
-            return ExecutionResult(
-                executed=True,
-                provider_message_id=str(payload.get("id")) if isinstance(payload, dict) else None,
-                status="EXECUTED",
-                idempotency_key=key,
-                detail=payload if isinstance(payload, dict) else {},
+                detail=detail,
             )
         return ExecutionResult(
             executed=False,
             status="FAILED",
-            error=f"Resend rejected send: HTTP {status_code}",
+            error=last_error,
             idempotency_key=key,
-            detail=payload if isinstance(payload, dict) else {},
+            detail=last_detail,
         )
 
     async def _send_smtp(
         self, key: str, recipient: str, subject: str, message: str
     ) -> ExecutionResult:
-        try:
-            await self._smtp_transport(
-                self.smtp_host,
-                self.smtp_port,
-                self.smtp_username or "",
-                self.smtp_password or "",
-                self.from_address,
-                recipient,
-                subject,
-                message,
-            )
-        except Exception as exc:
-            logger.warning("email_smtp_dispatch_failed", error=str(exc))
+        last_error = "SMTP error: request failed"
+        for attempt in range(self.max_retries + 1):
+            try:
+                self.circuit_breaker.before_call()
+            except CircuitOpenError as exc:
+                return ExecutionResult(
+                    executed=False,
+                    status="FAILED",
+                    error=f"SMTP circuit breaker open: {exc}",
+                    idempotency_key=key,
+                )
+            try:
+                await asyncio.wait_for(
+                    self._smtp_transport(
+                        self.smtp_host,
+                        self.smtp_port,
+                        self.smtp_username or "",
+                        self.smtp_password or "",
+                        self.from_address,
+                        recipient,
+                        subject,
+                        message,
+                    ),
+                    timeout=self.timeout_seconds,
+                )
+            except asyncio.CancelledError:
+                self.circuit_breaker.release_probe()
+                raise
+            except Exception as exc:
+                if isinstance(exc, smtplib.SMTPRecipientsRefused) or isinstance(
+                    exc, smtplib.SMTPAuthenticationError
+                ):
+                    self.circuit_breaker.record_success()
+                    logger.warning("email_smtp_dispatch_failed", error=str(exc))
+                    return ExecutionResult(
+                        executed=False,
+                        status="FAILED",
+                        error=f"SMTP error: {exc}",
+                        idempotency_key=key,
+                    )
+                response_retryable = True
+                if isinstance(exc, smtplib.SMTPResponseException):
+                    response_retryable = 400 <= int(exc.smtp_code) < 500
+                if not response_retryable:
+                    self.circuit_breaker.record_success()
+                    logger.warning("email_smtp_dispatch_failed", error=str(exc))
+                    return ExecutionResult(
+                        executed=False,
+                        status="FAILED",
+                        error=f"SMTP error: {exc}",
+                        idempotency_key=key,
+                    )
+                self.circuit_breaker.record_failure()
+                if isinstance(exc, TimeoutError):
+                    last_error = (
+                        f"SMTP error: timed out after {self.timeout_seconds}s"
+                    )
+                else:
+                    last_error = f"SMTP error: {exc}"
+                logger.warning(
+                    "email_smtp_dispatch_failed",
+                    error=str(exc),
+                    attempt=attempt + 1,
+                    max_attempts=self.max_retries + 1,
+                )
+                if attempt < self.max_retries:
+                    if self.circuit_breaker.state != "open":
+                        await asyncio.sleep(
+                            compute_backoff(
+                                attempt,
+                                self.backoff_base_seconds,
+                                self.backoff_max_seconds,
+                            )
+                        )
+                continue
+            self.circuit_breaker.record_success()
             return ExecutionResult(
-                executed=False,
-                status="FAILED",
-                error=f"SMTP error: {exc}",
+                executed=True,
+                provider_message_id=None,
+                status="EXECUTED",
                 idempotency_key=key,
             )
         return ExecutionResult(
-            executed=True,
-            provider_message_id=None,
-            status="EXECUTED",
+            executed=False,
+            status="FAILED",
+            error=last_error,
             idempotency_key=key,
         )

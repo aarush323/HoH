@@ -29,6 +29,11 @@ from typing import Any, Awaitable, Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.core.config import get_settings
+from src.core.resilience import (
+    CircuitBreaker,
+    CircuitOpenError,
+    get_circuit_breaker,
+)
 
 __all__ = [
     "ASRConfig",
@@ -221,10 +226,20 @@ class GroqWhisperASR:
         *,
         transcribe_callable: TranscribeCallable | None = None,
         http_post: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
     ) -> None:
         self._config = config or ASRConfig()
         self._transcribe_callable = transcribe_callable
         self._http_post = http_post
+        self._circuit_breaker = circuit_breaker
+
+    def _breaker(self) -> CircuitBreaker:
+        if self._circuit_breaker is None:
+            self._circuit_breaker = get_circuit_breaker(
+                f"asr:{self._config.api_base.rstrip('/')}",
+                settings=get_settings(),
+            )
+        return self._circuit_breaker
 
     @property
     def config(self) -> ASRConfig:
@@ -258,7 +273,29 @@ class GroqWhisperASR:
             if not self._config.api_key:
                 return self._no_key_result()
 
-            raw = await self._request(pcm, rate)
+            breaker = self._breaker()
+            try:
+                breaker.before_call()
+            except CircuitOpenError as exc:
+                return TranscriptResult(
+                    engine="groq-whisper",
+                    duration_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                    error=ASRError(
+                        "circuit_open",
+                        str(exc),
+                        recoverable=True,
+                    ),
+                    raw={"circuit_open": True},
+                )
+            try:
+                raw = await self._request(pcm, rate)
+            except asyncio.CancelledError:
+                breaker.release_probe()
+                raise
+            except Exception:
+                breaker.record_failure()
+                raise
+            breaker.record_success()
             return self._coerce(raw, started, engine="groq-whisper")
         except asyncio.CancelledError:
             raise

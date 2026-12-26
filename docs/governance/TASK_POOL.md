@@ -34,3 +34,8 @@ Priority: P0 highest architectural entropy, P1 next, P2 polish.
 | OPS-003 | P2 | Deployment | Per-service CPU/memory limits and rotated JSON logs (`10m` x 3) across all Compose services | done |
 | OPS-004 | P2 | Deployment | Frontend on `nginx-unprivileged` UID/GID 101 internal port 8080, caps dropped, `no-new-privileges` | done |
 | RES-001 | P1 | Reliability | Kafka worker poll backoff/reconnect, degraded health vs readiness, atomic producer/Cassandra init, API Kafka readiness | done |
+| RES-002 | P1 | Reliability | Shared circuit breakers for LLM, connectors, and ASR with Prometheus state/transition/rejection metrics and failure isolation | done |
+| CONN-001 | P1 | Connectors | Bounded connector timeouts/retries on transient failures, immediate 4xx rejection, deterministic idempotency keys/Resend header, breaker-open results | done |
+| AIOPS-001 | P1 | Agentic | LangGraph per-run deadline (`WorkflowTimeoutError`), run/node duration and failure metrics preserving deterministic policy and HITL `interrupt()` | done |
+| MLO-001 | P1 | ML serving | Bounded EWS inference concurrency with overload `503`, request/stage latency histograms and in-flight gauge | done |
+| OPS-005 | P2 | Deployment | Document service-mesh boundary (single-host Compose edge, no sidecar mesh) and production Kafka/DB/Redis posture | done |
