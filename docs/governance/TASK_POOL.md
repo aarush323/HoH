@@ -1,0 +1,22 @@
+# Optimization Task Pool
+
+Priority: P0 highest architectural entropy, P1 next, P2 polish.
+
+| ID | Priority | Area | Task | Status |
+| --- | --- | --- | --- | --- |
+| GOV-001 | P0 | Governance | Baseline progress, ADRs, architecture map, task pool | done |
+| VOICE-001 | P0 | Boundaries | Break voice package cycle, lazy exports, canonical VoiceStage/outcome/turn bounds | done |
+| STR-001 | P0 | Boundaries | Break streaming wiring <-> worker cycle; separate composition from adapters | pending |
+| STR-002 | P0 | Config/events | Consolidate duplicated topics/events/logging/metrics/settings in `_deps` onto core/domain | pending |
+| API-001 | P0 | Config | Replace `ApiSettings`/`_compat` duplicates with core Settings and typed accessors; migrate tests | pending |
+| API-002 | P0 | Data access | Remove sync/async auto-detection and speculative repo method probing in adapters/routes | pending |
+| API-003 | P0 | Contracts | Canonicalize scoring/route method signatures and response normalizers | pending |
+| ARCH-001 | P0 | Enforcement | Add AST architecture tests: layer directions, no cycles, forbidden legacy dirs | pending |
+| CFG-001 | P1 | Config | Reconcile `.env.example`, `docker-compose.yml`, and core Settings field names | pending |
+| ERR-001 | P1 | Reliability | Replace broad `import_optional`/`except Exception` masking with explicit startup errors | pending |
+| OBS-001 | P1 | Observability | Ensure one correlation/logging/metrics path and structured context propagation | pending |
+| DB-001 | P1 | Storage | Verify repo async/session ownership and transaction boundaries; remove fallback paths | pending |
+| FE-001 | P1 | Frontend | Audit design tokens/components/state flow for duplicate styles, types, and fetch logic | pending |
+| TEST-001 | P1 | Testing | Canonical test fixtures for settings/app/worker composition | pending |
+| DOC-001 | P2 | Docs | Align docs/LLD deep-module target with final migrated structure | pending |
+| PEND-001 | blocked | Config | Remove legacy env aliases after confirming deployment callers | pending confirmation |

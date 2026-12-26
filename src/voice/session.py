@@ -24,7 +24,13 @@ from typing import Any, Awaitable, Callable, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import guardrails
+from src.domain.enums import DEFAULT_MAX_VOICE_TURNS, VoiceOutcome
+from .guardrails import (
+    TRANSFER_TEXT,
+    build_corrective_messages,
+    check_response,
+    render_prompt,
+)
 from .asr import GroqWhisperASR, TranscriptResult, quality_check
 from .protocol import (
     AgentAudioEndEvent,
@@ -60,16 +66,7 @@ DEFAULT_UNGROUNDED_REPLY = (
     "Would you like me to arrange a call?"
 )
 
-_OUTCOMES = frozenset(
-    {
-        "accepted_payment_holiday",
-        "accepted_restructuring",
-        "counsellor_requested",
-        "resolved",
-        "escalated",
-        "no_answer",
-    }
-)
+_OUTCOMES = frozenset(outcome.value for outcome in VoiceOutcome)
 
 
 class VoiceSessionConfig(BaseModel):
@@ -77,7 +74,7 @@ class VoiceSessionConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    max_turns: int = Field(default=6, ge=1, le=30)
+    max_turns: int = Field(default=DEFAULT_MAX_VOICE_TURNS, ge=1, le=20)
     silence_prompt: str = "Are you still there?"
     max_consecutive_unclear: int = 2
     opening_ttfa_budget_ms: float = 600.0
@@ -577,29 +574,29 @@ class VoiceSession:
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - the call must not die on a flaky LLM
-            return guardrails.TRANSFER_TEXT
+            return TRANSFER_TEXT
         return str(value or "").strip()
 
     async def _apply_guardrails(
         self, reply: str, decision: TurnDecision, turn: int
     ) -> tuple[str, TurnDecision]:
         allowed = self._approved_facts()
-        result = guardrails.check_response(reply, allowed_facts=allowed)
+        result = check_response(reply, allowed_facts=allowed)
         if result.ok:
             return reply, decision
 
         # One regeneration with a strict corrective prompt.
         self._guardrail_regenerations += 1
-        corrective = guardrails.build_corrective_messages(
+        corrective = build_corrective_messages(
             customer_name=self._context.customer_name,
             stage=self._machine.stage.value,
             approved_facts=allowed,
             violations=result.codes,
             previous_reply=reply,
         )
-        strict_prompt = guardrails.render_prompt(corrective)
+        strict_prompt = render_prompt(corrective)
         regenerated = await self._generate(strict_prompt, purpose="correct")
-        strict_result = guardrails.check_response(regenerated, allowed_facts=allowed)
+        strict_result = check_response(regenerated, allowed_facts=allowed)
         if strict_result.ok and regenerated:
             await self._emit_error(
                 "guardrail_regenerated",

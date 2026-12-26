@@ -26,7 +26,8 @@ from typing import Any, Awaitable, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from . import guardrails
+from src.domain.enums import DEFAULT_MAX_VOICE_TURNS, VoiceOutcome, VoiceStage
+from .guardrails import TRANSFER_TEXT, build_messages, render_prompt
 
 __all__ = [
     "Intent",
@@ -41,7 +42,6 @@ __all__ = [
     "VoiceStateMachine",
 ]
 
-MAX_TURNS_DEFAULT = 6
 
 #: Customer-facing phrasing for every routable intervention method.  Voice
 #: never speaks internal method slugs or raw channel templates.
@@ -59,13 +59,6 @@ def default_offer_detail(method: str | None) -> str:
 
     key = (method or "").strip().lower()
     return DEFAULT_OFFER_DETAILS.get(key, "a plan to help you manage your upcoming payment")
-
-
-class VoiceStage(str, Enum):
-    OPENING = "opening"
-    OFFER_PRESENTED = "offer_presented"
-    CLARIFICATION_OR_TIPS = "clarification_or_tips"
-    CLOSING = "closing"
 
 
 class Intent(str, Enum):
@@ -95,21 +88,12 @@ ESCALATING_INTENTS: frozenset[Intent] = frozenset(
 
 #: Outcome names dynamically reflect the intervention that was accepted.
 INTERVENTION_OUTCOMES: dict[str, str] = {
-    "payment_holiday": "accepted_payment_holiday",
-    "restructuring": "accepted_restructuring",
-    "financial_counseling": "counsellor_requested",
-    "financial_counselling": "counsellor_requested",
-    "rm_call": "resolved",
+    "payment_holiday": VoiceOutcome.ACCEPTED_PAYMENT_HOLIDAY.value,
+    "restructuring": VoiceOutcome.ACCEPTED_RESTRUCTURING.value,
+    "financial_counseling": VoiceOutcome.COUNSELLOR_REQUESTED.value,
+    "financial_counselling": VoiceOutcome.COUNSELLOR_REQUESTED.value,
+    "rm_call": VoiceOutcome.RESOLVED.value,
 }
-
-Outcome = Literal[
-    "accepted_payment_holiday",
-    "accepted_restructuring",
-    "counsellor_requested",
-    "resolved",
-    "escalated",
-    "no_answer",
-]
 
 
 class CallContext(BaseModel):
@@ -122,7 +106,7 @@ class CallContext(BaseModel):
     offer_detail: str = "a short payment holiday"
     offer_facts: tuple[str, ...] = ()
     payment_date: str | None = None
-    max_turns: int = MAX_TURNS_DEFAULT
+    max_turns: int = DEFAULT_MAX_VOICE_TURNS
     tone: str = "warm, unhurried, never pushy"
     language_hint: str | None = None
     intervention_id: str | None = None
@@ -609,13 +593,13 @@ class VoiceStateMachine:
         )
 
     def _question_prompt(self) -> str:
-        messages = guardrails.build_messages(
+        messages = build_messages(
             customer_name=self._context.customer_name,
             stage=self._stage.value,
             approved_facts=self.approved_facts(),
             history=self._history,
         )
-        return guardrails.render_prompt(messages)
+        return render_prompt(messages)
 
     # ------------------------------------------------------- guardrail / transfer
     def force_transfer(self, reason: str = "guardrail_violation") -> str:
@@ -625,8 +609,8 @@ class VoiceStateMachine:
         self._outcome = "escalated"
         self._escalate = True
         self._escalate_reason = reason
-        self.add_agent(guardrails.TRANSFER_TEXT)
-        return guardrails.TRANSFER_TEXT
+        self.add_agent(TRANSFER_TEXT)
+        return TRANSFER_TEXT
 
     # --------------------------------------------------------------------- closing
     def closing_line(self) -> str:
