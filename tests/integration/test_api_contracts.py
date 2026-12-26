@@ -107,8 +107,8 @@ class _AsyncLockedRepo:
 
 
 class FakeInterventionsRepo(_AsyncLockedRepo):
-    async def get(self, intervention_id: Any = None, id: Any = None, **_: Any) -> dict[str, Any] | None:
-        row = self.rows.get(int(intervention_id if intervention_id is not None else id))
+    async def get(self, intervention_id: int) -> dict[str, Any] | None:
+        row = self.rows.get(int(intervention_id))
         return dict(row) if row else None
 
     async def list_interventions(
@@ -118,7 +118,6 @@ class FakeInterventionsRepo(_AsyncLockedRepo):
         customer_id: str | None = None,
         limit: int = 50,
         offset: int = 0,
-        **_: Any,
     ) -> dict[str, Any]:
         rows = [
             row
@@ -135,47 +134,42 @@ class FakeInterventionsRepo(_AsyncLockedRepo):
             "summary": {key: int(value) for key, value in summary.items()},
         }
 
-    async def status_counts(self, **_: Any) -> dict[str, int]:
+    async def status_counts(self) -> dict[str, int]:
         return (await self.list_interventions(limit=1))["summary"]
 
     async def transition(
         self,
-        intervention_id: Any = None,
+        intervention_id: int,
         *,
-        from_status: Any = None,
-        from_statuses: Any = None,
-        allowed_from: Any = None,
-        allowed: Any = None,
-        to_status: str | None = None,
-        target_status: str | None = None,
-        new_status: str | None = None,
+        allowed: tuple[str, ...],
+        target_status: str,
         actor_id: Any = None,
         actor_role: str | None = None,
         updates: Mapping[str, Any] | None = None,
-        fields: Mapping[str, Any] | None = None,
-        **extra: Any,
+        rejection_reason: str | None = None,
+        last_error: str | None = None,
     ) -> dict[str, Any] | None:
-        identifier = int(intervention_id)
-        allowed_set = list(allowed or allowed_from or from_status or from_statuses or ())
-        target = to_status or target_status or new_status
+        allowed_set = list(allowed)
+        target = target_status
         # Widen the race window so concurrent approvals genuinely interleave.
         await asyncio.sleep(0)
         async with self._lock:
-            row = self.rows.get(identifier)
+            row = self.rows.get(intervention_id)
             if row is None or row["status"] not in allowed_set:
                 return None
             updated = dict(row)
             updated["status"] = target
-            for source in (fields, updates, extra):
-                for key, value in dict(source or {}).items():
-                    if key in {"commit", "role", "actor"}:
-                        continue
-                    updated[key] = value
+            for key, value in dict(updates or {}).items():
+                updated[key] = value
+            if rejection_reason is not None:
+                updated["rejection_reason"] = rejection_reason
+            if last_error is not None:
+                updated["last_error"] = last_error
             updated["approved_by"] = actor_id if target == "APPROVED" else updated.get("approved_by")
-            self.rows[identifier] = updated
+            self.rows[intervention_id] = updated
             self.transitions.append(
                 {
-                    "id": identifier,
+                    "id": intervention_id,
                     "from": allowed_set,
                     "to": target,
                     "actor_id": actor_id,
@@ -192,13 +186,10 @@ class FakeUsersRepo:
     def __init__(self, users: list[dict[str, Any]] | None = None) -> None:
         self.users = {str(user.get("email") or user.get("id")): dict(user) for user in users or []}
 
-    async def authenticate(self, email: str = "", password: str = "", **_: Any) -> dict[str, Any] | None:
+    async def authenticate(self, email: str, password: str) -> dict[str, Any] | None:
         return None
 
-    async def get_by_email(self, email: str = "", **_: Any) -> dict[str, Any] | None:
-        return self.users.get(email)
-
-    async def get_by_id(self, user_id: Any = None, **_: Any) -> dict[str, Any] | None:
+    async def get_by_id(self, user_id: Any) -> dict[str, Any] | None:
         return None
 
 
@@ -207,8 +198,8 @@ class FakeCustomersRepo:
         self.customers = {row["customer_id"]: dict(row) for row in customers}
         self.list_calls: list[dict[str, Any]] = []
 
-    async def get(self, customer_id: str | None = None, id: Any = None, **_: Any) -> dict[str, Any] | None:
-        row = self.customers.get(str(customer_id or id))
+    async def get(self, customer_id: str) -> dict[str, Any] | None:
+        row = self.customers.get(str(customer_id))
         return dict(row) if row else None
 
     async def list_watchlist(self, **filters: Any) -> dict[str, Any]:
@@ -223,7 +214,7 @@ class FakeCustomersRepo:
 
 
 class FakePredictionsRepo:
-    async def latest(self, customer_id: str | None = None, **_: Any) -> dict[str, Any] | None:
+    async def latest(self, customer_id: str, model_version: str | None = None) -> dict[str, Any] | None:
         return {
             "customer_id": customer_id,
             "observation_week": UTC_WEEK,
@@ -343,9 +334,9 @@ class FakeTxnIntelligence:
     def __init__(self) -> None:
         self.calls = 0
 
-    def analyze(self, txns: Any = None, transactions: Any = None, **_: Any) -> dict[str, Any]:
+    async def analyze_transactions(self, *, transactions: list[dict[str, Any]]) -> dict[str, Any]:
         self.calls += 1
-        rows = list(txns if txns is not None else transactions or [])
+        rows = list(transactions)
         return {
             "transactions": [
                 {**dict(row), "category": "discretionary", "classification_source": "rule"}
@@ -359,9 +350,6 @@ class FakeTxnIntelligence:
             "totals": {"txn_count": len(rows)},
         }
 
-    async def analyze_transactions(self, **kwargs: Any) -> dict[str, Any]:
-        return self.analyze(**kwargs)
-
 
 class FakeVoiceRepo:
     def __init__(self) -> None:
@@ -369,7 +357,11 @@ class FakeVoiceRepo:
         self.ended: list[dict[str, Any]] = []
 
     async def create_session(
-        self, *, customer_id=None, intervention_id=None, max_turns: int = 6, **_: Any
+        self,
+        *,
+        customer_id: str | None = None,
+        intervention_id: int | None = None,
+        max_turns: int = 6,
     ) -> dict[str, Any]:
         session_id = str(uuid.uuid4())
         row = {
@@ -382,14 +374,11 @@ class FakeVoiceRepo:
         self.sessions[session_id] = row
         return dict(row)
 
-    async def get(self, session_id: Any = None, **_: Any) -> dict[str, Any] | None:
+    async def get(self, session_id: Any) -> dict[str, Any] | None:
         row = self.sessions.get(str(session_id))
         return dict(row) if row else None
 
-    async def get_session(self, session_id: Any = None, **kwargs: Any) -> dict[str, Any] | None:
-        return await self.get(session_id=session_id, **kwargs)
-
-    async def end_session(self, session_id: Any = None, *, status: str = "COMPLETED", **fields: Any) -> dict[str, Any] | None:
+    async def end_session(self, session_id: Any, *, status: str = "COMPLETED", **fields: Any) -> dict[str, Any] | None:
         row = self.sessions.get(str(session_id))
         if row is None:
             return None
@@ -469,7 +458,7 @@ class FakeVoiceSession:
 
 
 class FakeDashboardRepo:
-    async def stats(self, **_: Any) -> dict[str, Any]:
+    async def stats(self) -> dict[str, Any]:
         return {
             "stats": {
                 "total_customers": 120,
@@ -482,7 +471,7 @@ class FakeDashboardRepo:
             "channel_mix": [{"channel": "voice", "count": 9}],
         }
 
-    async def shocks(self, **_: Any) -> dict[str, Any]:
+    async def shocks(self) -> dict[str, Any]:
         return {
             "shocks": [
                 {"geography_zone": "North", "shock_type": "income_shock", "customers": 6},
@@ -492,7 +481,7 @@ class FakeDashboardRepo:
             "total_shocked_customers": 10,
         }
 
-    async def trends(self, **_: Any) -> dict[str, Any]:
+    async def trends(self) -> dict[str, Any]:
         return {"trend": [{"week": UTC_WEEK, "high": 17}], "weeks": 12}
 
 
@@ -513,14 +502,18 @@ class FakeAuditRepo:
             for index in range(1, 8)
         ]
 
-    async def list_audit(self, *, limit: int = 50, offset: int = 0, **_: Any) -> dict[str, Any]:
+    async def list_audit(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        entity_type: str | None = None,
+        entity_id: str | None = None,
+    ) -> dict[str, Any]:
         return {
             "items": self.rows[offset : offset + limit],
             "total": len(self.rows),
         }
-
-    async def outcomes(self, **_: Any) -> dict[str, Any]:
-        return {"interventions": [{"status": "EXECUTED", "count": 3}]}
 
 
 class FakeProducer:

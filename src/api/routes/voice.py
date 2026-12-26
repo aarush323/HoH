@@ -39,7 +39,6 @@ from ..deps import (
 from ..errors import ApiError, Conflict, NotFound, ServiceUnavailable
 from ..metrics import WS_VOICE_SESSIONS
 from ..schemas import VoiceEndResponse, VoiceSessionCreate, VoiceSessionResponse
-from ..scoring import call_method
 
 router = APIRouter(prefix="/api/voice", tags=["voice"])
 ws_router = APIRouter(tags=["voice"])
@@ -67,12 +66,7 @@ def _resolve_collaborator(websocket: WebSocket, name: str) -> Any:
 
 async def _load_intervention(repo: Any, intervention_id: int) -> dict[str, Any]:
     try:
-        result, _ = await call_method(
-            repo,
-            ("get", "get_by_id", "fetch", "get_intervention"),
-            intervention_id=intervention_id,
-            id=intervention_id,
-        )
+        result = await repo.get(intervention_id)
     except ServiceUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -96,26 +90,13 @@ async def _transition(
 ) -> dict[str, Any] | None:
     """Atomic conditional transition; ``None`` == lost the race."""
 
-    available = {
-        "intervention_id": intervention_id,
-        "id": intervention_id,
-        "from_status": list(from_status),
-        "from_statuses": list(from_status),
-        "allowed_from": list(from_status),
-        "allowed": list(from_status),
-        "to_status": to_status,
-        "new_status": to_status,
-        "target_status": to_status,
-        "actor_id": principal.user_id,
-        "actor": principal.user_id,
-        "actor_role": principal.role,
-        "role": principal.role,
-    }
     try:
-        result, _ = await call_method(
-            repo,
-            ("transition", "atomic_transition", "transition_status", "update_status"),
-            **available,
+        result = await repo.transition(
+            intervention_id,
+            allowed=tuple(from_status),
+            target_status=to_status,
+            actor_id=principal.user_id,
+            actor_role=principal.role,
         )
     except ServiceUnavailable:
         raise
@@ -170,12 +151,9 @@ async def create_voice_session(
     ) or None
 
     try:
-        created, _ = await call_method(
-            voice_repo,
-            ("create_session", "create", "insert_session", "start_session"),
-            intervention_id=body.intervention_id,
+        created = await voice_repo.create_session(
             customer_id=customer_id,
-            status="ACTIVE",
+            intervention_id=body.intervention_id,
             max_turns=body.max_turns,
         )
     except Exception as exc:  # noqa: BLE001 - roll the claim back, then 503
@@ -242,12 +220,7 @@ async def end_voice_session(
     """Terminate an active call and settle the intervention to EXECUTED."""
 
     try:
-        ended, _ = await call_method(
-            voice_repo,
-            ("end_session", "complete_session", "finish_session", "update_session"),
-            session_id=session_id,
-            status="COMPLETED",
-        )
+        ended = await voice_repo.end_session(session_id=session_id, status="COMPLETED")
     except ServiceUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -485,17 +458,15 @@ async def voice_websocket(
     max_turns = int(settings.voice_max_turns or DEFAULT_MAX_VOICE_TURNS)
 
     if voice_repo is not None:
-        getter = getattr(voice_repo, "get_session", None) or getattr(voice_repo, "get", None)
-        if callable(getter):
-            try:
-                row = await await_maybe(getter(session_id))
-                session_row = to_mapping(row)
-            except Exception:  # noqa: BLE001 - lookup failure is not an auth failure
-                session_row = {}
-            if not session_row:
-                await websocket.close(code=4404)
-                return
-            max_turns = int(session_row.get("max_turns") or max_turns)
+        try:
+            row = await voice_repo.get(session_id)
+            session_row = to_mapping(row)
+        except Exception:  # noqa: BLE001 - lookup failure is not an auth failure
+            session_row = {}
+        if not session_row:
+            await websocket.close(code=4404)
+            return
+        max_turns = int(session_row.get("max_turns") or max_turns)
 
     intervention_id = session_row.get("intervention_id")
     interventions_repo = _resolve_collaborator(websocket, "interventions_repo")
@@ -510,7 +481,7 @@ async def voice_websocket(
     customers_repo = _resolve_collaborator(websocket, "customers_repo")
     if customer_id and customers_repo is not None:
         try:
-            fetched = await await_maybe(customers_repo.get(customer_id=customer_id))
+            fetched = await customers_repo.get(str(customer_id))
             customer = to_mapping(fetched)
         except Exception:  # noqa: BLE001
             customer = {}
@@ -628,7 +599,6 @@ async def _persist_session(
 
     latency = summary.get("avg_latency_ms") or {}
     payload = {
-        "session_id": session_id,
         "status": "COMPLETED" if summary else "CANCELLED",
         "outcome": summary.get("outcome"),
         "escalate": summary.get("escalate"),
@@ -642,11 +612,7 @@ async def _persist_session(
     payload = {key: value for key, value in payload.items() if value is not None}
 
     try:
-        ended, _ = await call_method(
-            voice_repo,
-            ("end_session", "complete_session", "finish_session", "update_session"),
-            **payload,
-        )
+        ended = await voice_repo.end_session(session_id=session_id, **payload)
         row = to_mapping(ended)
     except Exception as exc:  # noqa: BLE001
         _log.warning("voice_session_persist_failed", session_id=session_id, error=repr(exc))

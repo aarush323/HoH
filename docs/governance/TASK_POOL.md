@@ -9,7 +9,7 @@ Priority: P0 highest architectural entropy, P1 next, P2 polish.
 | STR-001 | P0 | Boundaries | Break streaming wiring <-> worker cycle; separate composition from adapters | done |
 | STR-002 | P0 | Config/events | Consolidate duplicated topics/events/logging/metrics/settings in `_deps` onto core/domain | done |
 | API-001 | P0 | Config | Replace `ApiSettings`/`_compat` duplicates with core Settings and typed accessors; migrate tests | done |
-| API-002 | P0 | Data access | Remove sync/async auto-detection and speculative repo method probing in adapters/routes | pending |
+| API-002 | P0 | Data access | Remove sync/async auto-detection and speculative repo method probing in adapters/routes | done |
 | API-003 | P0 | Contracts | Canonicalize scoring/route method signatures and response normalizers | pending |
 | ARCH-001 | P0 | Enforcement | Add AST architecture tests: layer directions, no cycles, forbidden legacy dirs | done |
 | CFG-001 | P1 | Config | Reconcile `.env.example`, `docker-compose.yml`, and core Settings field names | done |

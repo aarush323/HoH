@@ -13,25 +13,26 @@ from ...core.utils import to_mapping
 from ..auth import Principal, require_role
 from ..deps import get_app_settings, get_dashboard_repo
 from ..errors import NotFound, ServiceUnavailable
-from ..scoring import call_method
 
 router = APIRouter(prefix="/api", tags=["dashboard"])
 
 
-async def _dashboard_call(repo: Any, names: tuple[str, ...], **kwargs: Any) -> dict[str, Any]:
-    try:
-        data, _ = await call_method(repo, names, **kwargs)
-    except ServiceUnavailable as exc:
-        if exc.detail.get("expected_one_of"):
-            raise ServiceUnavailable(
-                "Dashboard repository does not implement the requested query",
-                detail={"expected": list(names)},
-            ) from exc
-        raise
+def _payload(data: Any) -> dict[str, Any]:
     payload = to_mapping(data)
     if not payload and isinstance(data, list):
         return {"items": data}
     return payload
+
+
+async def _query(repo: Any, method: str) -> Any:
+    try:
+        return await getattr(repo, method)()
+    except ServiceUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ServiceUnavailable(
+            "Dashboard query failed", detail={"query": method, "error": repr(exc)}
+        ) from exc
 
 
 @router.get("/dashboard/stats")
@@ -41,7 +42,7 @@ async def dashboard_stats(
 ) -> dict[str, Any]:
     """Portfolio KPIs computed entirely from Postgres (zero hardcoded constants)."""
 
-    return await _dashboard_call(repo, ("stats", "get_stats", "portfolio_stats", "kpis"))
+    return _payload(await _query(repo, "stats"))
 
 
 @router.get("/dashboard/shocks")
@@ -51,9 +52,7 @@ async def dashboard_shocks(
 ) -> dict[str, Any]:
     """Shock breakdown (``external_shock_flag`` / ``shock_type``) by zone."""
 
-    payload = await _dashboard_call(
-        repo, ("shocks", "get_shocks", "shock_breakdown", "shock_stats")
-    )
+    payload = _payload(await _query(repo, "shocks"))
     if "shocks" not in payload and "items" in payload:
         payload = {**payload, "shocks": payload["items"]}
     payload.setdefault("shocks", [])
@@ -68,7 +67,7 @@ async def dashboard_trends(
 ) -> dict[str, Any]:
     """Week-over-week risk/tier trend series for the Live Ops charts."""
 
-    return await _dashboard_call(repo, ("trends", "get_trends", "risk_trends", "weekly_trends"))
+    return _payload(await _query(repo, "trends"))
 
 
 def _metrics_path(settings: Settings) -> Path:

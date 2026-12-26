@@ -35,7 +35,7 @@ from ..schemas import (
     WhatIfRequest,
     WhatIfResponse,
 )
-from ..scoring import call_method, fetch_history, fetch_score_traces, score_with_overrides, timed
+from ..scoring import fetch_history, fetch_score_traces, score_with_overrides, timed
 
 router = APIRouter(prefix="/api/customers", tags=["customers"])
 
@@ -58,11 +58,6 @@ SORTABLE_COLUMNS = frozenset(
 _SORT_ALIASES = {"latest_risk_score": "risk_score"}
 
 COMPLIANCE_FLAGS: tuple[tuple[str, str], ...] = tuple(HARD_STOP_RULES.items())
-
-_CUSTOMER_GET_METHODS = ("get", "get_customer", "fetch", "get_by_id", "find")
-_WATCHLIST_METHODS = ("list_watchlist", "list_customers", "watchlist", "list", "fetch_watchlist")
-_PREDICTION_METHODS = ("latest", "get_latest", "latest_for_customer", "get_latest_for_customer", "fetch_latest")
-
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -94,7 +89,7 @@ def _compliance(customer: dict[str, Any]) -> dict[str, Any]:
 
 async def _get_customer(repo: Any, customer_id: str) -> dict[str, Any]:
     try:
-        result, _ = await call_method(repo, _CUSTOMER_GET_METHODS, customer_id=customer_id, id=customer_id)
+        result = await repo.get(customer_id)
     except ServiceUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001 - DB error surfaced honestly
@@ -111,10 +106,8 @@ async def _latest_prediction(repo: Any | None, customer_id: str) -> dict[str, An
     if repo is None:
         return None
     try:
-        result, _ = await call_method(repo, _PREDICTION_METHODS, customer_id=customer_id)
-    except ServiceUnavailable as exc:
-        if exc.detail.get("expected_one_of"):
-            return None
+        result = await repo.latest(customer_id)
+    except ServiceUnavailable:
         raise
     except Exception:  # noqa: BLE001 - prediction history is optional context
         return None
@@ -305,7 +298,7 @@ async def list_customers(
         "offset": offset,
     }
     try:
-        result, _ = await call_method(repo, _WATCHLIST_METHODS, **filters)
+        result = await repo.list_watchlist(**filters)
     except ServiceUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -406,9 +399,7 @@ async def customer_journey(
     interventions: list[dict[str, Any]] = []
     if interventions_repo is not None:
         try:
-            result, _ = await call_method(
-                interventions_repo,
-                ("list_interventions", "list_by_customer", "list"),
+            result = await interventions_repo.list_interventions(
                 customer_id=customer_id,
                 limit=100,
                 offset=0,
@@ -499,12 +490,7 @@ async def analyze_transactions(
 
 async def _analyze_transactions(service: Any, transactions: list[dict[str, Any]]) -> dict[str, Any]:
     try:
-        result, _ = await call_method(
-            service,
-            ("analyze", "analyze_transactions", "classify_and_aggregate", "aggregate"),
-            transactions=transactions,
-            txns=transactions,
-        )
+        result = await service.analyze_transactions(transactions=transactions)
     except ServiceUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001

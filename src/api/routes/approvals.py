@@ -33,17 +33,7 @@ from ..schemas import (
     AuditListResponse,
     RejectRequest,
 )
-from ..scoring import call_method
-
 router = APIRouter(prefix="/api", tags=["approvals"])
-
-_INTERVENTION_GET = ("get", "get_by_id", "fetch", "get_intervention")
-_INTERVENTION_LIST = ("list_interventions", "list", "list_by_status", "fetch_all")
-_COUNT_METHODS = ("status_counts", "get_status_counts", "summary", "counts")
-_TRANSITION_METHODS = ("transition", "atomic_transition", "transition_status", "update_status")
-_AUDIT_LIST = ("list_audit", "list_events", "list", "fetch")
-_AUDIT_OUTCOMES = ("outcomes", "get_outcomes", "outcome_summary")
-
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -64,9 +54,7 @@ def _validate_status_filter(status: str) -> str | None:
 
 async def _get_intervention(repo: Any, intervention_id: int) -> dict[str, Any]:
     try:
-        result, _ = await call_method(
-            repo, _INTERVENTION_GET, intervention_id=intervention_id, id=intervention_id
-        )
+        result = await repo.get(intervention_id)
     except ServiceUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -88,30 +76,22 @@ async def _transition(
     to_status: str,
     principal: Principal,
     updates: dict[str, Any] | None = None,
+    rejection_reason: str | None = None,
+    last_error: str | None = None,
 ) -> dict[str, Any] | None:
     """Apply one conditional state transition; ``None`` == lost the race."""
 
-    fields = dict(updates or {})
-    available = {
-        "intervention_id": intervention_id,
-        "id": intervention_id,
-        "from_status": list(from_status),
-        "from_statuses": list(from_status),
-        "allowed_from": list(from_status),
-        "allowed": list(from_status),
-        "to_status": to_status,
-        "new_status": to_status,
-        "target_status": to_status,
-        "actor_id": principal.user_id,
-        "actor": principal.user_id,
-        "actor_role": principal.role,
-        "role": principal.role,
-        "updates": fields,
-        "fields": fields,
-        **fields,
-    }
     try:
-        result, _ = await call_method(repo, _TRANSITION_METHODS, **available)
+        result = await repo.transition(
+            intervention_id,
+            allowed=tuple(from_status),
+            target_status=to_status,
+            actor_id=principal.user_id,
+            actor_role=principal.role,
+            updates=updates or None,
+            rejection_reason=rejection_reason,
+            last_error=last_error,
+        )
     except ServiceUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -245,11 +225,8 @@ async def list_approvals(
 
     status_filter = _validate_status_filter(status)
     try:
-        result, _ = await call_method(
-            repo,
-            _INTERVENTION_LIST,
+        result = await repo.list_interventions(
             status=status_filter,
-            statuses=[status_filter] if status_filter else None,
             customer_id=customer_id,
             limit=limit,
             offset=offset,
@@ -263,7 +240,7 @@ async def list_approvals(
 
     summary: dict[str, int] = {}
     try:
-        counts, _ = await call_method(repo, _COUNT_METHODS)
+        counts = await repo.status_counts()
         summary = {
             status_value(key): int(value)
             for key, value in to_mapping(counts).items()
@@ -384,7 +361,7 @@ async def reject(
         from_status=["PENDING_APPROVAL"],
         to_status="REJECTED",
         principal=principal,
-        updates={"rejection_reason": body.reason.strip()},
+        rejection_reason=body.reason.strip(),
     )
     if row is None:
         raise Conflict(
@@ -469,9 +446,7 @@ async def audit_log(
     """Append-only audit trail plus intervention/voice outcomes."""
 
     try:
-        result, _ = await call_method(
-            repo,
-            _AUDIT_LIST,
+        result = await repo.list_audit(
             limit=limit,
             offset=offset,
             entity_type=entity_type,
@@ -486,7 +461,7 @@ async def audit_log(
 
     outcomes: dict[str, Any] = {}
     try:
-        counts, _ = await call_method(interventions_repo, _COUNT_METHODS)
+        counts = await interventions_repo.status_counts()
         outcomes["status_counts"] = {
             status_value(key): int(value)
             for key, value in to_mapping(counts).items()

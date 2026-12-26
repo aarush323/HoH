@@ -336,3 +336,45 @@ def test_compose_backend_env_uses_only_canonical_settings_keys() -> None:
     assert not duplicates, f"duplicate compose env keys: {duplicates}"
     unexpected = sorted(set(keys) - _canonical_env_names())
     assert not unexpected, f"non-canonical compose env keys: {unexpected}"
+
+def test_api_data_access_has_no_sync_detection_or_route_alias_dispatch() -> None:
+    adapter_text = (SRC / "api" / "adapters.py").read_text(encoding="utf-8")
+    forbidden_adapter = (
+        "_NeedsAsyncSession",
+        "_ASYNC_HINTS",
+        "_is_async_mismatch",
+        "_sync_factory",
+        "_run_async",
+        "_run_sync",
+        "get_sync_session_factory",
+        "asyncio.to_thread",
+        "def get_customer",
+        "def list_by_customer",
+        "def get_session",
+        "def outcomes",
+    )
+    violations = [
+        f"src/api/adapters.py contains {token}"
+        for token in forbidden_adapter
+        if token in adapter_text
+    ]
+    forbidden_route = (
+        "call_method",
+        "expected_one_of",
+        "_CUSTOMER_GET_METHODS",
+        "_WATCHLIST_METHODS",
+        "_PREDICTION_METHODS",
+        "_INTERVENTION_GET",
+        "_INTERVENTION_LIST",
+        "_COUNT_METHODS",
+        "_TRANSITION_METHODS",
+        "_AUDIT_LIST",
+        "_AUDIT_OUTCOMES",
+        "_lookup_user",
+    )
+    for path in sorted((SRC / "api" / "routes").glob("*.py")):
+        route_text = path.read_text(encoding="utf-8")
+        for token in forbidden_route:
+            if token in route_text:
+                violations.append(f"{path.relative_to(ROOT)} contains {token}")
+    assert not violations, "\n".join(violations)

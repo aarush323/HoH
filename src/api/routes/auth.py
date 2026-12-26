@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 
 from ...core.config import Settings
-from ...core.utils import await_maybe, to_mapping
+from ...core.utils import to_mapping
 from ...domain.enums import ROLE_LEVELS, role_level, role_value
 from ..auth import (
     authenticate,
@@ -104,10 +104,9 @@ async def refresh(
         "role": principal.role,
         "is_active": True,
     }
-    lookup = getattr(users_repo, "get_by_id", None) or getattr(users_repo, "get", None)
-    if callable(lookup):
+    if users_repo is not None:
         try:
-            stored = to_mapping(await await_maybe(lookup(principal.user_id)))
+            stored = to_mapping(await users_repo.get_by_id(principal.user_id))
         except Exception:  # role change / deletion mid-session
             stored = {}
         if stored:
@@ -129,10 +128,9 @@ async def me(
         "role": principal.role,
         "is_active": True,
     }
-    lookup = getattr(users_repo, "get_by_id", None) or getattr(users_repo, "get", None)
-    if callable(lookup):
+    if users_repo is not None:
         try:
-            stored = to_mapping(await await_maybe(lookup(principal.user_id)))
+            stored = to_mapping(await users_repo.get_by_id(principal.user_id))
         except Exception:
             stored = {}
         if stored:

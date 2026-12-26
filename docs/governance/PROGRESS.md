@@ -106,10 +106,24 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
   MemorySaver fallback.
 - Verification: full suite `274 passed`; `git diff --check` clean.
 
+### Batch 006 — Canonical async API data access (`API-002`)
+- Made API Postgres adapters async-only: removed sync pool fallback, worker
+  thread execution, async/sync mismatch detection, and speculative repo method
+  probing.
+- Adapters own one async session/transaction scope, pass `commit=False` on
+  writes and commit only after successful operations; failed writes never commit.
+- Migrated routes/auth to direct canonical adapter methods and tightened
+  intervention transition, audit, dashboard, voice, users, customers, and
+  prediction contracts. Removed route-level method-alias dispatch and
+  `_lookup_user` probing.
+- Updated integration fakes to canonical signatures and added
+  `tests/unit/test_api_adapters.py` plus an architecture guard forbidding sync
+  fallback and route alias dispatch from returning.
+- Verification: full suite `280 passed`; `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
-1. Remove speculative API reflection and sync/async auto-detection in
-   adapters/routes once canonical collaborator contracts are typed
-   (`API-002`/`API-003`).
-2. Continue across remaining categories (reliability, observability, storage,
-   frontend design tokens, tests).
+1. Remove remaining speculative API reflection/probing in scoring, deps, graph,
+   approvals resume, and voice bridge (`API-003`).
+2. Continue across performance/latency hardening, reliability, observability,
+   storage, frontend design tokens, and tests.

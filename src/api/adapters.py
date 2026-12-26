@@ -1,21 +1,13 @@
 """API-side adapters binding the HTTP layer to the storage tier.
 
-The storage worker exposes *module-level* functions that take a SQLAlchemy
-session (``src.storage.postgres.repos.*``).  The API wants small collaborator
-objects it can inject/override, so each adapter here:
+The storage worker exposes *async* module-level functions that take a SQLAlchemy
+``AsyncSession`` (``src.storage.postgres.repos.*``).  The API wants small
+collaborator objects it can inject/override, so each adapter here:
 
-* owns its own unit-of-work,
-* calls the documented repo functions,
+* owns its own async session/transaction boundary,
+* calls the canonical repo functions directly,
 * converts ``RowMapping``/model results into plain dicts,
 * maps infrastructure failures to ``503`` and "row not found" to ``None``.
-
-Session style note (transitional): the repos currently issue **synchronous**
-``session.execute()`` calls (and guard their own ``await session.commit()``
-behind ``commit=``).  The adapters therefore execute repo calls against the
-**sync** pool inside a worker thread — never blocking the event loop — and pass
-``commit=False`` for writes so the adapter owns the transaction boundary.  If a
-repo is migrated to true async SQLAlchemy, the adapter detects the mismatch on
-first use and switches to the async pool automatically.
 
 Nothing here imports SQLAlchemy at module import time, so the gateway boots (and
 the contract tests run) with no database.
@@ -23,11 +15,10 @@ the contract tests run) with no database.
 
 from __future__ import annotations
 
-import asyncio
 import importlib
 import inspect
 import uuid
-from typing import Any, Callable, Mapping
+from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from ..core.config import get_settings
 from ..core.logging import get_logger
@@ -79,45 +70,16 @@ def _row(value: Any) -> dict[str, Any] | None:
     return data or None
 
 
-class _NeedsAsyncSession(RuntimeError):
-    """Raised when a repo turns out to be genuinely async-SQLAlchemy based."""
-
-
-_ASYNC_HINTS = (
-    "'coroutine' object has no attribute",
-    "can't be used in 'await' expression",
-    "was never awaited",
-    "object AsyncSession",
-)
-
-
-def _is_async_mismatch(exc: BaseException) -> bool:
-    message = str(exc)
-    return any(hint in message for hint in _ASYNC_HINTS)
-
-
 class _PostgresAdapter:
-    """Shared unit-of-work plumbing for the Postgres repos."""
+    """Shared async unit-of-work plumbing for the Postgres repos."""
 
     module_path: str = ""
     label: str = "repository"
 
     def __init__(self, session_factory: Callable[[], Any] | None = None) -> None:
         self._session_factory = session_factory
-        # "sync" | "async" | None (probe on first call)
-        self._mode: str | None = None
 
     # -- factories ---------------------------------------------------------
-    def _sync_factory(self) -> Callable[[], Any]:
-        try:
-            from src.storage.postgres.engine import get_sync_session_factory
-
-            return get_sync_session_factory()
-        except Exception as exc:  # noqa: BLE001
-            raise ServiceUnavailable(
-                "Postgres sync engine is not available", detail={"error": repr(exc)}
-            ) from exc
-
     def _async_factory(self) -> Callable[[], Any]:
         if self._session_factory is not None:
             return self._session_factory
@@ -141,56 +103,17 @@ class _PostgresAdapter:
         )
 
     # -- execution ---------------------------------------------------------
-    async def _run(self, operation: Callable[[Any], Any], *, write: bool = False) -> Any:
-        """Execute ``operation(session)`` on the pool style the repos need."""
+    async def _run(
+        self, operation: Callable[[Any], Awaitable[Any]], *, write: bool = False
+    ) -> Any:
+        """Execute ``operation(session)`` inside one async transaction scope."""
 
-        if self._mode == "async":
-            return await self._run_async(operation, write)
-        if self._mode == "sync":
-            return await asyncio.to_thread(self._run_sync, operation, write)
-        try:
-            result = await asyncio.to_thread(self._run_sync, operation, write)
-        except _NeedsAsyncSession:
-            _log.info("repo_uses_async_session", repo=self.label)
-            self._mode = "async"
-            return await self._run_async(operation, write)
-        self._mode = "sync"
-        return result
-
-    async def _run_async(self, operation: Callable[[Any], Any], write: bool) -> Any:
         factory = self._async_factory()
-        async with factory() as session:  # type: ignore[misc]
-            result = operation(session)
-            if inspect.isawaitable(result):
-                result = await result
+        async with factory() as session:
+            result = await operation(session)
             if write:
                 await session.commit()
             return result
-
-    def _run_sync(self, operation: Callable[[Any], Any], write: bool) -> Any:
-        factory = self._sync_factory()
-        session = factory()
-        try:
-            result = operation(session)
-            if inspect.isawaitable(result):
-                result = asyncio.run(_await(result))
-            if write:
-                session.commit()
-            return result
-        except (AttributeError, TypeError) as exc:
-            session.rollback()
-            if _is_async_mismatch(exc):
-                raise _NeedsAsyncSession(str(exc)) from exc
-            raise
-        except BaseException:
-            session.rollback()
-            raise
-        finally:
-            session.close()
-
-
-async def _await(awaitable: Any) -> Any:
-    return await awaitable
 
 
 # ---------------------------------------------------------------------------
@@ -202,7 +125,7 @@ class UsersAdapter(_PostgresAdapter):
     module_path = "src.storage.postgres.repos.users"
     label = "users repository"
 
-    async def get_by_email(self, email: str, **_: Any) -> dict[str, Any] | None:
+    async def get_by_email(self, email: str) -> dict[str, Any] | None:
         repo = self._repo()
         try:
             return _row(await self._run(lambda s: repo.get_by_email(s, email)))
@@ -211,7 +134,7 @@ class UsersAdapter(_PostgresAdapter):
         except Exception as exc:  # noqa: BLE001
             raise self._fail(exc) from exc
 
-    async def get_by_id(self, user_id: Any, **_: Any) -> dict[str, Any] | None:
+    async def get_by_id(self, user_id: Any) -> dict[str, Any] | None:
         identifier = as_uuid(user_id) or user_id
         repo = self._repo()
         try:
@@ -221,15 +144,12 @@ class UsersAdapter(_PostgresAdapter):
         except Exception as exc:  # noqa: BLE001
             raise self._fail(exc) from exc
 
-    async def authenticate(self, email: str, password: str, **_: Any) -> dict[str, Any] | None:
-        """Delegate credential verification to the repo (bcrypt/passlib)."""
+    async def authenticate(self, email: str, password: str) -> dict[str, Any] | None:
+        """Delegate credential verification to the canonical repo function."""
 
         repo = self._repo()
-        verifier = getattr(repo, "authenticate", None)
-        if not callable(verifier):
-            raise ServiceUnavailable("users repository has no authenticate()")
         try:
-            return _row(await self._run(lambda s: verifier(s, email, password)))
+            return _row(await self._run(lambda s: repo.authenticate(s, email, password)))
         except ServiceUnavailable:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -245,20 +165,14 @@ class CustomersAdapter(_PostgresAdapter):
     module_path = "src.storage.postgres.repos.customers"
     label = "customers repository"
 
-    async def get(
-        self, customer_id: str | None = None, id: Any = None, **_: Any
-    ) -> dict[str, Any] | None:
-        identifier = str(customer_id or id or "")
+    async def get(self, customer_id: str) -> dict[str, Any] | None:
         repo = self._repo()
         try:
-            return _row(await self._run(lambda s: repo.get(s, identifier)))
+            return _row(await self._run(lambda s: repo.get(s, str(customer_id))))
         except ServiceUnavailable:
             raise
         except Exception as exc:  # noqa: BLE001
             raise self._fail(exc) from exc
-
-    async def get_customer(self, customer_id: str, **_: Any) -> dict[str, Any] | None:
-        return await self.get(customer_id=customer_id)
 
     async def list_watchlist(
         self,
@@ -271,7 +185,6 @@ class CustomersAdapter(_PostgresAdapter):
         direction: str = "desc",
         limit: int = 50,
         offset: int = 0,
-        **_: Any,
     ) -> dict[str, Any]:
         repo = self._repo()
         try:
@@ -298,7 +211,7 @@ class CustomersAdapter(_PostgresAdapter):
             "total": int(data.get("total") or 0),
         }
 
-    async def get_compliance_flags(self, customer_id: str, **_: Any) -> dict[str, bool]:
+    async def get_compliance_flags(self, customer_id: str) -> dict[str, bool]:
         repo = self._repo()
         try:
             result = await self._run(lambda s: repo.get_compliance_flags(s, str(customer_id)))
@@ -314,7 +227,7 @@ class PredictionsAdapter(_PostgresAdapter):
     label = "predictions repository"
 
     async def latest(
-        self, customer_id: str | None = None, model_version: str | None = None, **_: Any
+        self, customer_id: str, model_version: str | None = None
     ) -> dict[str, Any] | None:
         repo = self._repo()
         try:
@@ -326,7 +239,7 @@ class PredictionsAdapter(_PostgresAdapter):
         except Exception as exc:  # noqa: BLE001
             raise self._fail(exc) from exc
 
-    async def history(self, customer_id: str, limit: int = 12, **_: Any) -> list[dict[str, Any]]:
+    async def history(self, customer_id: str, limit: int = 12) -> list[dict[str, Any]]:
         repo = self._repo()
         try:
             rows = await self._run(lambda s: repo.history(s, str(customer_id), limit=limit))
@@ -366,11 +279,9 @@ class InterventionsAdapter(_PostgresAdapter):
     module_path = "src.storage.postgres.repos.interventions"
     label = "interventions repository"
 
-    async def get(
-        self, intervention_id: Any = None, id: Any = None, **_: Any
-    ) -> dict[str, Any] | None:
+    async def get(self, intervention_id: int) -> dict[str, Any] | None:
         try:
-            identifier = int(intervention_id if intervention_id is not None else id)
+            identifier = int(intervention_id)
         except (TypeError, ValueError) as exc:
             raise ServiceUnavailable("Invalid intervention id", detail={"error": repr(exc)}) from exc
         repo = self._repo()
@@ -388,7 +299,6 @@ class InterventionsAdapter(_PostgresAdapter):
         customer_id: str | None = None,
         limit: int = 50,
         offset: int = 0,
-        **_: Any,
     ) -> dict[str, Any]:
         repo = self._repo()
         try:
@@ -408,53 +318,39 @@ class InterventionsAdapter(_PostgresAdapter):
             "summary": {str(k): int(v) for k, v in (data.get("summary") or {}).items()},
         }
 
-    async def list_by_customer(
-        self, customer_id: str, limit: int = 100, offset: int = 0, **_: Any
-    ) -> dict[str, Any]:
-        return await self.list_interventions(
-            customer_id=customer_id, limit=limit, offset=offset
-        )
-
-    async def status_counts(self, **_: Any) -> dict[str, int]:
+    async def status_counts(self) -> dict[str, int]:
         result = await self.list_interventions(limit=1, offset=0)
         return dict(result.get("summary") or {})
 
     async def transition(
         self,
-        intervention_id: Any = None,
+        intervention_id: int,
         *,
-        id: Any = None,
-        from_status: Any = None,
-        from_statuses: Any = None,
-        allowed_from: Any = None,
-        allowed: Any = None,
-        to_status: str | None = None,
-        new_status: str | None = None,
-        target_status: str | None = None,
+        allowed: Sequence[str],
+        target_status: str,
         actor_id: Any = None,
         actor_role: str | None = None,
         correlation_id: Any = None,
         updates: Mapping[str, Any] | None = None,
-        fields: Mapping[str, Any] | None = None,
         rejection_reason: str | None = None,
         last_error: str | None = None,
     ) -> dict[str, Any] | None:
         """Atomic conditional transition (``None`` == lost race)."""
 
         try:
-            identifier = int(intervention_id if intervention_id is not None else id)
+            identifier = int(intervention_id)
         except (TypeError, ValueError) as exc:
             raise ServiceUnavailable("Invalid intervention id", detail={"error": repr(exc)}) from exc
 
-        allowed_tuple = tuple(allowed or allowed_from or from_status or from_statuses or ())
-        target = target_status or to_status or new_status
+        allowed_tuple = tuple(allowed)
+        target = str(target_status or "")
         if not allowed_tuple or not target:
             raise ServiceUnavailable(
                 "Transition requires allowed-from statuses and a target status",
                 detail={"allowed": list(allowed_tuple), "target": target},
             )
 
-        merged: dict[str, Any] = {**dict(fields or {}), **dict(updates or {})}
+        merged = dict(updates or {})
         merged.pop("status", None)
         merged.pop("id", None)
         rejection = merged.pop("rejection_reason", rejection_reason)
@@ -473,7 +369,7 @@ class InterventionsAdapter(_PostgresAdapter):
                     s,
                     identifier,
                     allowed=allowed_tuple,
-                    target_status=str(target),
+                    target_status=target,
                     actor_id=as_uuid(actor_id),
                     actor_role=actor_role,
                     correlation_id=as_uuid(correlation_id),
@@ -502,7 +398,6 @@ class AuditAdapter(_PostgresAdapter):
         entity_id: str | None = None,
         limit: int = 50,
         offset: int = 0,
-        **_: Any,
     ) -> dict[str, Any]:
         repo = self._repo()
         try:
@@ -526,13 +421,10 @@ class AuditAdapter(_PostgresAdapter):
             "total": int(total) if total is not None else offset + len(items),
         }
 
-    async def list(self, **kwargs: Any) -> dict[str, Any]:
-        return await self.list_audit(**kwargs)
-
     async def _count(
         self, entity_type: str | None, entity_id: str | None
     ) -> int | None:
-        def _query(session: Any) -> int:
+        async def _query(session: Any) -> int:
             from sqlalchemy import func, select
 
             from src.storage.postgres.tables import audit_events
@@ -542,23 +434,13 @@ class AuditAdapter(_PostgresAdapter):
                 stmt = stmt.where(audit_events.c.entity_type == str(entity_type))
             if entity_id:
                 stmt = stmt.where(audit_events.c.entity_id == str(entity_id))
-            return int(session.execute(stmt).scalar_one())
+            result = await session.execute(stmt)
+            return int(result.scalar_one())
 
         try:
             return int(await self._run(_query))
         except Exception:  # noqa: BLE001 - total is advisory
             return None
-
-    async def outcomes(self, **_: Any) -> dict[str, Any]:
-        repo = self._repo()
-        outcome_fn = getattr(repo, "intervention_outcomes", None)
-        if not callable(outcome_fn):
-            return {}
-        try:
-            rows = await self._run(lambda s: outcome_fn(s))
-            return {"interventions": [dict(row) for row in rows or []]}
-        except Exception:  # noqa: BLE001
-            return {}
 
 
 # ---------------------------------------------------------------------------
@@ -574,8 +456,7 @@ class VoiceAdapter(_PostgresAdapter):
         self,
         *,
         customer_id: str | None = None,
-        intervention_id: Any = None,
-        status: str | None = None,
+        intervention_id: int | None = None,
         max_turns: int | None = None,
         session_id: Any = None,
     ) -> dict[str, Any]:
@@ -601,11 +482,8 @@ class VoiceAdapter(_PostgresAdapter):
             raise ServiceUnavailable("Voice session insert returned no row")
         return data
 
-    async def get(
-        self, session_id: Any = None, id: Any = None, **_: Any
-    ) -> dict[str, Any] | None:
-        raw = session_id if session_id is not None else id
-        identifier: Any = as_uuid(raw) or str(raw)
+    async def get(self, session_id: Any) -> dict[str, Any] | None:
+        identifier: Any = as_uuid(session_id) or str(session_id)
         repo = self._repo()
         try:
             return _row(await self._run(lambda s: repo.get(s, identifier)))
@@ -614,14 +492,10 @@ class VoiceAdapter(_PostgresAdapter):
         except Exception as exc:  # noqa: BLE001
             raise self._fail(exc) from exc
 
-    async def get_session(self, session_id: Any = None, **kwargs: Any) -> dict[str, Any] | None:
-        return await self.get(session_id=session_id, **kwargs)
-
     async def end_session(
         self,
-        session_id: Any = None,
+        session_id: Any,
         *,
-        id: Any = None,
         status: str = "COMPLETED",
         outcome: str | None = None,
         escalate: bool | None = None,
@@ -631,10 +505,8 @@ class VoiceAdapter(_PostgresAdapter):
         avg_llm_ms: float | None = None,
         avg_tts_ms: float | None = None,
         transcript: Any = None,
-        **_: Any,
     ) -> dict[str, Any] | None:
-        raw = session_id if session_id is not None else id
-        identifier: Any = as_uuid(raw) or str(raw)
+        identifier: Any = as_uuid(session_id) or str(session_id)
         repo = self._repo()
         try:
             row = await self._run(
@@ -670,21 +542,17 @@ class DashboardAdapter(_PostgresAdapter):
     module_path = "src.storage.postgres.repos.dashboard"
     label = "dashboard repository"
 
-    async def stats(self, **_: Any) -> dict[str, Any]:
+    async def stats(self) -> dict[str, Any]:
         repo = self._repo()
-        snapshot = getattr(repo, "full_snapshot", None)
         try:
-            if callable(snapshot):
-                result = await self._run(lambda s: snapshot(s))
-            else:
-                result = await self._run(lambda s: repo.portfolio_stats(s))
+            result = await self._run(lambda s: repo.full_snapshot(s))
         except ServiceUnavailable:
             raise
         except Exception as exc:  # noqa: BLE001
             raise self._fail(exc) from exc
         return {str(k): v for k, v in dict(result or {}).items()}
 
-    async def shocks(self, **_: Any) -> dict[str, Any]:
+    async def shocks(self) -> dict[str, Any]:
         repo = self._repo()
         try:
             rows = [
@@ -713,7 +581,7 @@ class DashboardAdapter(_PostgresAdapter):
             "total_shocked_customers": sum(by_zone.values()) if by_zone else None,
         }
 
-    async def trends(self, weeks: int = 12, **_: Any) -> dict[str, Any]:
+    async def trends(self, weeks: int = 12) -> dict[str, Any]:
         repo = self._repo()
         try:
             rows = [
@@ -733,27 +601,18 @@ class DashboardAdapter(_PostgresAdapter):
 
 
 class TxnIntelligenceAdapter:
-    """Bind the (sync) transaction-intelligence pipeline behind an async seam."""
+    """Bind the synchronous transaction-intelligence pipeline behind an async seam."""
 
-    def analyze(
-        self, txns: Any = None, transactions: Any = None, **_: Any
-    ) -> dict[str, Any]:
+    async def analyze_transactions(self, transactions: list[dict[str, Any]]) -> dict[str, Any]:
         module = _import("src.ml.txn_intelligence")
-        analyze = getattr(module, "analyze_transactions", None)
-        if not callable(analyze):
-            raise ServiceUnavailable("src.ml.txn_intelligence.analyze_transactions is missing")
-        payload = txns if txns is not None else transactions
         try:
-            return dict(analyze(payload) or {})
+            return dict(module.analyze_transactions(transactions) or {})
+        except ServiceUnavailable:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise ServiceUnavailable(
                 "Transaction analysis failed", detail={"error": repr(exc)}
             ) from exc
-
-    async def analyze_transactions(
-        self, txns: Any = None, transactions: Any = None, **kwargs: Any
-    ) -> dict[str, Any]:
-        return self.analyze(txns=txns, transactions=transactions, **kwargs)
 
 
 class GraphAdapter:

@@ -27,7 +27,7 @@ from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from ..core.config import Settings, get_settings
-from ..core.utils import await_maybe, to_mapping, utcnow
+from ..core.utils import to_mapping, utcnow
 from ..domain.enums import role_level, role_value
 from .errors import Forbidden, Unauthorized
 
@@ -337,25 +337,6 @@ def principal_from_claims(claims: Mapping[str, Any]) -> Principal:
 # ---------------------------------------------------------------------------
 
 
-async def _lookup_user(users_repo: Any, email: str) -> dict[str, Any] | None:
-    if users_repo is None:
-        return None
-
-    lookup = None
-    for name in ("get_by_email", "find_by_email", "get_user_by_email", "lookup_by_email"):
-        candidate = getattr(users_repo, name, None)
-        if callable(candidate):
-            lookup = candidate
-            break
-    if lookup is None:
-        return None
-    try:
-        result = lookup(email=email)
-    except TypeError:
-        result = lookup(email)
-    return to_mapping(await await_maybe(result)) or None
-
-
 async def authenticate(
     email: str,
     password: str,
@@ -401,21 +382,8 @@ async def _repo_authenticate(users_repo: Any | None, email: str, password: str) 
 
     if users_repo is None:
         return None
-
-    verifier = getattr(users_repo, "authenticate", None)
-    if callable(verifier):
-        try:
-            result = verifier(email=email, password=password)
-        except TypeError:
-            result = verifier(email, password)
-        user = to_mapping(await await_maybe(result))
-        return user or None
-
-    user = await _lookup_user(users_repo, email)
-    if not user:
-        return None
-    stored = user.get("password_hash") or user.get("hashed_password") or user.get("password")
-    return user if verify_password(password, stored) else None
+    user = to_mapping(await users_repo.authenticate(email=email, password=password))
+    return user or None
 
 
 # ---------------------------------------------------------------------------
