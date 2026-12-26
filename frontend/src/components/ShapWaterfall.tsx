@@ -4,6 +4,7 @@
  * extend right (risk color), reductions extend left (safe color).
  */
 
+import { humanizeToken } from '../api/domain';
 import type { Attribution } from '../api/types';
 
 export interface ShapWaterfallProps {
@@ -16,10 +17,6 @@ export interface ShapWaterfallProps {
 
 const defaultFormatValue = (v: number | null): string =>
   v == null ? '' : Math.abs(v) >= 1000 ? v.toLocaleString('en-IN', { maximumFractionDigits: 0 }) : v.toFixed(2);
-
-function prettyFeature(feature: string): string {
-  return feature.replaceAll('_', ' ');
-}
 
 export function ShapWaterfall({ factors, max = 8, formatValue = defaultFormatValue }: ShapWaterfallProps): React.JSX.Element {
   const sorted = [...factors].sort((a, b) => Math.abs(b.contribution) - Math.abs(a.contribution)).slice(0, max);
@@ -37,7 +34,7 @@ export function ShapWaterfall({ factors, max = 8, formatValue = defaultFormatVal
           <div className="factor" key={f.feature}>
             <div style={{ minWidth: 0 }}>
               <div className="factor-name" title={f.feature}>
-                {f.label ?? prettyFeature(f.feature)}
+                {f.label ?? humanizeToken(f.feature)}
               </div>
               <div className="factor-meta">
                 {formatValue(f.value)}

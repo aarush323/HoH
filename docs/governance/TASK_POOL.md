@@ -27,6 +27,6 @@ Priority: P0 highest architectural entropy, P1 next, P2 polish.
 | AUTH-001 | P1 | Auth | Canonical password module with legacy-compatible verify and async offload | done |
 | AGENT-001 | P1 | Agentic | Stateless toolkit and per-case history prefetch; remove domain What-If duplicates | done |
 | PERF-002 | P2 | API latency | Offload model-report and replay CSV blocking reads off the event loop | done |
-| FE-002 | P1 | Frontend | Voice token policy, decode race, Customer360 baseline, shared labels/formatting, dead assets | pending |
+| FE-002 | P1 | Frontend | Voice token policy, decode race, Customer360 baseline, shared labels/formatting, dead assets | done |
 | OPS-001 | P1 | Deployment | Restart policies, stop grace, worker healthchecks, env evaluation, LOADLINE alignment | pending |
 | PEND-001 | blocked | Config | Remove legacy env aliases after confirming deployment callers | pending confirmation |

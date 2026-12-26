@@ -5,6 +5,7 @@
 
 import { useState } from 'react';
 import { ChevronDown } from 'lucide-react';
+import { stageLabel } from '../api/domain';
 import type { StageTrace } from '../api/types';
 
 export interface StageTrailInspectorProps {
@@ -17,20 +18,6 @@ function formatMs(ms: number): string {
   if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
   return `${ms < 10 ? ms.toFixed(1) : Math.round(ms)} ms`;
 }
-
-const STAGE_LABELS: Record<string, string> = {
-  kafka_ingest: 'Kafka Ingest',
-  cassandra_seek: 'Cassandra 12w Seek',
-  causal_trends: 'Causal Trends',
-  rbi_rules: 'RBI Rules',
-  lgb_shap: 'LightGBM TreeSHAP',
-  seq_window: 'Seq Window',
-  attn_gru: 'AttnGRU',
-  meta_stacker: 'Meta-Stacker',
-  calibration: 'Platt Calibration',
-  policy_gate: 'Policy Gate',
-  langgraph_hitl: 'LangGraph HITL',
-};
 
 export function StageTrailInspector({ stages, totalMs }: StageTrailInspectorProps): React.JSX.Element {
   const [expanded, setExpanded] = useState<number | null>(null);
@@ -52,7 +39,7 @@ export function StageTrailInspector({ stages, totalMs }: StageTrailInspectorProp
       </div>
       <ol className="trail">
         {stages.map((stage, i) => {
-          const label = stage.label ?? STAGE_LABELS[stage.stage] ?? stage.stage;
+          const label = stage.label ?? stageLabel(stage.stage);
           const isOpen = expanded === i;
           return (
             <li className={`trail-step ${stage.ms > 0 ? 'done' : ''}`} key={`${stage.stage}-${i}`}>

@@ -432,6 +432,33 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
 - Verification: targeted suites `70 passed`; full backend suite `354 passed`;
   `git diff --check` clean.
 
+### Batch 020 — Frontend voice token handoff, playback race, canonical labels (`FE-002`)
+- Voice tokens no longer appear in page URLs: `voiceToken.ts` uses an in-memory
+  map plus sessionStorage; Voice Studio launch from Customer360/Approvals
+  navigates to plain `/voice/{sessionId}`. The WS handshake retains the
+  contract-required `?token=` query.
+- `useVoiceSocket` serializes TTS chunk decoding with a promise chain and
+  cancels stale in-flight decodes via a playback epoch, so barge-in can't be
+  undone by late decode and chunks stay ordered.
+- `Customer360` resets its baseline-score guard on cleanup so StrictMode's
+  simulated remount still runs the baseline score once.
+- Added canonical `humanizeToken`, `STAGE_LABELS`, and `stageLabel` in
+  `api/domain.ts` (aligned with backend `ScoringStage`); removed duplicate
+  stage maps and `replaceAll('_', ' ')` calls from pages/components.
+- Deleted unused `getHealth`/`ingestTelemetry` wrappers and
+  `TelemetryRecord`/`HealthResponse`/`IngestAcceptedResponse` types, plus
+  unused `hero.png`/`react.svg`/`vite.svg` assets.
+- Added focused Vitest coverage for playback ordering, barge-in cancellation,
+  canonical labels, and token fallback; added architecture guards forbidding
+  URL token fallbacks, duplicate label/humanization ownership, dead wrappers,
+  and dead assets (`ADR-0021`).
+- Independent review fixes: retained legacy stage-key aliases
+  (`cassandra_seek`, `lgb_shap`, `seq_window`) for old stored traces, added
+  `clearVoiceToken` on `call_ended` plus a reload/sessionStorage round-trip
+  test, and narrowed the query-param guard so it only bans token reads.
+- Verification: frontend Vitest `17 passed`, `tsc -b` pass, ESLint pass,
+  `vite build` pass; backend suite `356 passed`; `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
 1. Frontend voice token policy, `useVoiceSocket` decode race, Customer360 baseline, shared labels/formatting, dead assets.

@@ -219,3 +219,20 @@ Known violations at baseline:
 - Architecture guards enforce single password backend ownership, repo offloads,
   no toolkit history cache, single What-If contract ownership, and offloaded
   reads.
+
+
+## Batch 020 frontend voice and labels outcome (`FE-002`)
+
+- Voice tokens hand off through the memory+sessionStorage helper
+  (`realtime/voiceToken.ts`); launch pages navigate to `/voice/{sessionId}`
+  without query tokens. The WebSocket URL remains the sole required `?token=`
+  location.
+- `useVoiceSocket` serializes chunk decode/scheduling through a promise chain
+  and cancels stale decodes with a playback epoch on barge-in, `call_ended`, and
+  unmount. `Customer360` resets its baseline guard on cleanup for StrictMode.
+- `api/domain.ts` is the single owner of `humanizeToken`, `STAGE_LABELS`, and
+  `stageLabel`; stage IDs match backend `ScoringStage`. Dead endpoint
+  wrappers/types and unused assets are deleted.
+- Guards enforce no query-token fallback outside the WS URL, canonical
+  humanization/stage labels, StrictMode baseline reset, dead wrapper/type/asset
+  removal; Vitest covers playback ordering and barge-in cancellation.

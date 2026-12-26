@@ -176,6 +176,8 @@ export function useVoiceSocket(options: UseVoiceSocketOptions): UseVoiceSocketRe
   const gainRef = useRef<GainNode | null>(null);
   const sourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const nextStartRef = useRef(0);
+  const playbackEpochRef = useRef(0);
+  const audioChainRef = useRef<Promise<void>>(Promise.resolve());
   const startedAtRef = useRef<number | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const levelRef = useRef(0);
@@ -216,6 +218,8 @@ export function useVoiceSocket(options: UseVoiceSocketOptions): UseVoiceSocketRe
   }, []);
 
   const flushPlayback = useCallback((): void => {
+    playbackEpochRef.current += 1;
+    audioChainRef.current = Promise.resolve();
     for (const src of sourcesRef.current) {
       try {
         src.onended = null;
@@ -230,28 +234,38 @@ export function useVoiceSocket(options: UseVoiceSocketOptions): UseVoiceSocketRe
   }, []);
 
   const enqueueAudio = useCallback(
-    async (bytes: ArrayBuffer): Promise<void> => {
-      const ctx = await ensureCtx();
-      let buffer: AudioBuffer;
-      try {
-        buffer = await ctx.decodeAudioData(bytes.slice(0));
-      } catch {
-        // Not a container the browser knows — treat as raw PCM16 mono 16 kHz.
-        buffer = pcm16ToAudioBuffer(ctx, bytes);
-      }
-      const now = ctx.currentTime;
-      const start = Math.max(now + 0.02, nextStartRef.current);
-      const src = ctx.createBufferSource();
-      src.buffer = buffer;
-      src.connect(gainRef.current as GainNode);
-      src.onended = () => {
-        sourcesRef.current.delete(src);
-        if (sourcesRef.current.size === 0) setAgentSpeaking(false);
-      };
-      src.start(start);
-      sourcesRef.current.add(src);
-      nextStartRef.current = start + buffer.duration;
-      setAgentSpeaking(true);
+    (bytes: ArrayBuffer): Promise<void> => {
+      const epoch = playbackEpochRef.current;
+      const next = audioChainRef.current.then(async () => {
+        if (epoch !== playbackEpochRef.current) return;
+        const ctx = await ensureCtx();
+        if (epoch !== playbackEpochRef.current) return;
+        let buffer: AudioBuffer;
+        try {
+          buffer = await ctx.decodeAudioData(bytes.slice(0));
+        } catch {
+          // Not a container the browser knows — treat as raw PCM16 mono 16 kHz.
+          buffer = pcm16ToAudioBuffer(ctx, bytes);
+        }
+        if (epoch !== playbackEpochRef.current || ctxRef.current !== ctx || ctx.state === 'closed') return;
+        const now = ctx.currentTime;
+        const start = Math.max(now + 0.02, nextStartRef.current);
+        const src = ctx.createBufferSource();
+        src.buffer = buffer;
+        src.connect(gainRef.current as GainNode);
+        src.onended = () => {
+          sourcesRef.current.delete(src);
+          if (sourcesRef.current.size === 0) setAgentSpeaking(false);
+        };
+        src.start(start);
+        sourcesRef.current.add(src);
+        nextStartRef.current = start + buffer.duration;
+        setAgentSpeaking(true);
+      }).catch(() => {
+        /* decode/playback failure — skip this frame without breaking the chain */
+      });
+      audioChainRef.current = next;
+      return next;
     },
     [ensureCtx],
   );

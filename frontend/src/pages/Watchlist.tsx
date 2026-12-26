@@ -16,6 +16,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ChevronDown, ChevronUp, ArrowUpDown, IndianRupee, Search, ShieldCheck, Users, X } from 'lucide-react';
 import { asNumber, asString, isRecord, readKey } from '../api/normalize';
+import { humanizeToken } from '../api/domain';
 import type { Customer, ShockBreakdownRow } from '../api/types';
 import { useCustomers, useDashboardStats, useShocks } from '../api/hooks';
 import { formatInr, formatPct } from '../components/StatCard';
@@ -127,7 +128,7 @@ const SHOCK_LABELS: Record<string, string> = {
 };
 
 function shockLabel(key: string): string {
-  return SHOCK_LABELS[key] ?? key.replaceAll('_', ' ');
+  return SHOCK_LABELS[key] ?? humanizeToken(key);
 }
 
 /* --------------------------------------------------------------- sorting */

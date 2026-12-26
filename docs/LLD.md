@@ -532,7 +532,8 @@ Borrow `prathameshk421/delinquency-ews`'s high-trust visual discipline and eleva
    - Real status tabs (`Pending Approval`, `Approved`, `In Progress`, `Executed`, `Failed`, `Rejected`, `Hard-Stopped`, `All`) + dedicated **Audit Log** tab.
    - Split-pane or modal reviewer showing ML drivers, counterfactual risk reduction, editable outreach script, explicit confirmation step, disabled loading state, inline error banner (never silent fail!), Retry button on `FAILED`, and direct Launch Voice Studio button on approved voice cases.
 5. **Browser Voice Studio (`/voice/:sessionId`):**
-   - Mic permission check + live Canvas audio level waveform + VAD/Push-to-Talk toggle + **Barge-In** visual indicator + Mute / Hang Up controls.
+   - Voice launch hands off `ws_token` through memory+sessionStorage (`realtime/voiceToken.ts`), never URL query strings; only the contract-required WebSocket handshake carries `?token=`.
+   - Mic permission check + live Canvas audio level waveform + VAD/Push-to-Talk toggle + **Barge-In** visual indicator + Mute / Hang Up controls; playback decodes TTS chunks serially and cancels stale decodes on barge-in via a playback epoch.
    - Real-time scrolling dialogue transcript (with per-turn intent badges, stage progress stepper, and ASR/LLM/TTS latency pills in ms).
    - Built-in **Text-Turn input box** at bottom so operators/evaluators without a mic can drive the exact same voice agent state machine seamlessly.
    - Clean post-call summary card with real wall-clock duration, turns taken, outcome, escalation status, and working Back to `/approvals` link.

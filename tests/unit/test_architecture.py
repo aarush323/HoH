@@ -957,3 +957,59 @@ def test_batch_019_keeps_single_owners_and_offloads_blocking_work() -> None:
     assert "asyncio.to_thread(_load_model_report" in dashboard
     replay = (SRC / "api" / "replay.py").read_text(encoding="utf-8")
     assert "asyncio.to_thread(self._load_rows" in replay
+
+
+# ---------------------------------------------------------------------------
+# Batch 020: frontend voice token handoff, playback race, canonical labels
+# ---------------------------------------------------------------------------
+def test_batch_020_keeps_frontend_tokens_audio_and_labels_canonical() -> None:
+    frontend = ROOT / "frontend" / "src"
+    domain = (frontend / "api" / "domain.ts").read_text(encoding="utf-8")
+    for token in ("function humanizeToken(", "const STAGE_LABELS", "function stageLabel("):
+        assert token in domain
+
+    violations: list[str] = []
+    for path in sorted(frontend.rglob("*.ts*")):
+        if path.name.endswith(".test.ts") or path.name.endswith(".test.tsx"):
+            continue
+        text = path.read_text(encoding="utf-8")
+        rel = path.relative_to(ROOT)
+        if path != frontend / "api" / "domain.ts":
+            for token in (
+                "function humanizeToken(",
+                "function stageLabel(",
+                "const STAGE_LABELS",
+                "replaceAll('_', ' ')",
+            ):
+                if token in text:
+                    violations.append(f"{rel} duplicates {token}")
+        if path != frontend / "realtime" / "useVoiceSocket.ts":
+            if "?token=" in text:
+                violations.append(f"{rel} puts a token in a URL query")
+            if ".get('token')" in text or '.get("token")' in text:
+                violations.append(f"{rel} reads a token from URL query parameters")
+    assert not violations, "\n".join(violations)
+
+    voice_token = (frontend / "realtime" / "voiceToken.ts").read_text(encoding="utf-8")
+    assert "memoryTokens" in voice_token
+    assert "URLSearchParams" not in voice_token
+
+    voice_socket = (frontend / "realtime" / "useVoiceSocket.ts").read_text(encoding="utf-8")
+    assert "?token=${encodeURIComponent(token)}" in voice_socket
+    assert "playbackEpochRef" in voice_socket
+    assert "audioChainRef.current.then" in voice_socket
+
+    customer360 = (frontend / "pages" / "Customer360.tsx").read_text(encoding="utf-8")
+    assert "baselineSent.current = false" in customer360
+
+    endpoints = (frontend / "api" / "endpoints.ts").read_text(encoding="utf-8")
+    types = (frontend / "api" / "types.ts").read_text(encoding="utf-8")
+    for token in ("getHealth", "ingestTelemetry"):
+        assert token not in endpoints
+    for token in ("TelemetryRecord", "HealthResponse", "IngestAcceptedResponse"):
+        assert token not in types
+
+    assets = frontend / "assets"
+    for name in ("hero.png", "react.svg", "vite.svg"):
+        assert not (assets / name).exists()
+    assert (frontend / "realtime" / "useVoiceSocket.test.ts").exists()

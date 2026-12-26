@@ -28,7 +28,7 @@ import {
 } from 'recharts';
 import { BarChart3, GitBranch, Gauge, ListChecks, Workflow } from 'lucide-react';
 import { useModelReport } from '../api/hooks';
-import { riskTierColor } from '../api/domain';
+import { humanizeToken, riskTierColor } from '../api/domain';
 import { asNumber, asString, isRecord, readKey } from '../api/normalize';
 import { EmptyState, ErrorBanner, Skeleton, StatCard } from '../components';
 import { SERIES, chartTooltip } from '../components/Sparkline';
@@ -356,7 +356,7 @@ const RULE_LABELS: Record<string, string> = {
 };
 
 function ruleLabel(key: string): string {
-  return RULE_LABELS[key] ?? key.replaceAll('_', ' ');
+  return RULE_LABELS[key] ?? humanizeToken(key);
 }
 
 /* ======================================================================== */

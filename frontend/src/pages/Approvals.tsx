@@ -45,7 +45,7 @@ import {
   useVoiceSessionCreate,
 } from '../api/hooks';
 import { useAuth } from '../auth/AuthContext';
-import { methodLabel } from '../api/domain';
+import { humanizeToken, methodLabel } from '../api/domain';
 import { storeVoiceToken } from '../realtime/voiceToken';
 import {
   ConfirmDialog,
@@ -312,7 +312,7 @@ function QueueView({
                       )}
                     </td>
                     <td>
-                      <span className="small">{item.stress_type ? item.stress_type.replaceAll('_', ' ') : '—'}</span>
+                      <span className="small">{item.stress_type ? humanizeToken(item.stress_type) : '—'}</span>
                       {item.severity && <span className="row-sub">{item.severity}</span>}
                     </td>
                     <td style={{ textAlign: 'right' }}>
@@ -375,7 +375,7 @@ function AuditView(): React.JSX.Element {
                   try {
                     return statusLabel(key as InterventionStatus);
                   } catch {
-                    return key.replaceAll('_', ' ');
+                    return humanizeToken(key);
                   }
                 })()}
                 <b className="mono">{count}</b>
@@ -582,12 +582,8 @@ function ReviewerModal({
     setActionError(null);
     try {
       const created = await voiceCreate.mutateAsync({ interventionId: intervention.id });
-      const stored = storeVoiceToken(created.session_id, created.ws_token);
-      navigate(
-        stored
-          ? `/voice/${encodeURIComponent(created.session_id)}`
-          : `/voice/${encodeURIComponent(created.session_id)}?token=${encodeURIComponent(created.ws_token)}`,
-      );
+      storeVoiceToken(created.session_id, created.ws_token);
+      navigate(`/voice/${encodeURIComponent(created.session_id)}`);
     } catch (err) {
       setActionError(err);
     }
@@ -628,7 +624,7 @@ function ReviewerModal({
                 {channelLabel(intervention.channel)}
               </span>
               {intervention.stress_type && (
-                <span className="chip">{intervention.stress_type.replaceAll('_', ' ')}</span>
+                <span className="chip">{humanizeToken(intervention.stress_type)}</span>
               )}
             </div>
           </div>

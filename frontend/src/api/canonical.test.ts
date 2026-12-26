@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { methodLabel, riskTierColor } from './domain';
+import { humanizeToken, methodLabel, riskTierColor, stageLabel } from './domain';
 import {
   asArray,
   asBoolean,
@@ -12,7 +12,7 @@ import {
   parseJsonish,
   readKey,
 } from './normalize';
-import { readVoiceToken, storeVoiceToken, voiceTokenKey } from '../realtime/voiceToken';
+import { clearVoiceToken, readVoiceToken, storeVoiceToken, voiceTokenKey } from '../realtime/voiceToken';
 
 describe('canonical normalize helpers', () => {
   it('coerces lenient scalar payloads consistently', () => {
@@ -59,6 +59,15 @@ describe('canonical domain labels', () => {
     expect(methodLabel('payment_holiday')).toBe('Payment Holiday');
     expect(methodLabel('custom_method')).toBe('custom method');
     expect(methodLabel(null)).toBe('—');
+    expect(humanizeToken('shock_type')).toBe('shock type');
+    expect(humanizeToken(null)).toBe('—');
+    expect(stageLabel('kafka_ingest')).toBe('Kafka Ingest');
+    expect(stageLabel('cassandra_window')).toBe('Cassandra 12w Seek');
+    expect(stageLabel('future_stage')).toBe('future stage');
+    expect(stageLabel('cassandra_seek')).toBe('Cassandra 12w Seek');
+    expect(stageLabel('lgb_shap')).toBe('LightGBM TreeSHAP');
+    expect(stageLabel('seq_window')).toBe('Seq Window');
+    expect(stageLabel(undefined)).toBe('—');
     expect(riskTierColor('High')).toBe('var(--high)');
     expect(riskTierColor('Medium')).toBe('var(--medium)');
     expect(riskTierColor('Low')).toBe('var(--low)');
@@ -67,12 +76,22 @@ describe('canonical domain labels', () => {
 });
 
 describe('voice token handoff', () => {
-  it('round-trips tokens through sessionStorage per session', () => {
+  it('round-trips tokens through memory and sessionStorage per session', async () => {
     expect(voiceTokenKey('s1')).toBe('es.voice.ws_token.s1');
     expect(storeVoiceToken('s1', 'tok-1')).toBe(true);
+    expect(window.sessionStorage.getItem(voiceTokenKey('s1'))).toBe('tok-1');
     expect(readVoiceToken('s1')).toBe('tok-1');
     expect(readVoiceToken('s2')).toBeNull();
     expect(readVoiceToken(undefined)).toBeNull();
+
+    // Simulate a tab reload: a fresh module has no memory entry and reads sessionStorage.
+    vi.resetModules();
+    const reloaded = await import('../realtime/voiceToken');
+    expect(reloaded.readVoiceToken('s1')).toBe('tok-1');
+
+    clearVoiceToken('s1');
+    expect(window.sessionStorage.getItem(voiceTokenKey('s1'))).toBeNull();
+    expect(readVoiceToken('s1')).toBeNull();
   });
 
   it('reports storage failures without throwing', () => {
@@ -85,7 +104,8 @@ describe('voice token handoff', () => {
     const getItem = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
       throw new DOMException('denied', 'SecurityError');
     });
-    expect(readVoiceToken('s3')).toBeNull();
+    expect(readVoiceToken('s3')).toBe('tok-3');
+    expect(readVoiceToken('s4')).toBeNull();
     getItem.mockRestore();
   });
 });

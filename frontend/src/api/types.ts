@@ -75,58 +75,6 @@ export interface ScoreResult {
   latency_ms?: number;
 }
 
-/* ---------- Telemetry (canonical 46-col record) ---------- */
-
-export interface TelemetryRecord {
-  customer_id: string;
-  observation_week: string;
-  week_idx: number;
-  age?: number;
-  customer_segment?: string;
-  geography_zone?: string;
-  product_type?: string;
-  account_vintage_months?: number;
-  emi_to_income_ratio?: number;
-  monthly_income_inr?: number;
-  emi_amount_inr?: number;
-  salary_delay_days?: number;
-  salary_drop_pct?: number;
-  avg_daily_balance_inr?: number;
-  balance_trend_pct?: number;
-  net_cashflow_ratio?: number;
-  savings_drawdown_pct?: number;
-  savings_withdrawal_count?: number;
-  utility_payment_delay_days?: number;
-  num_bills_paid_late_last_4w?: number;
-  discretionary_spend_inr?: number;
-  discretionary_vs_4w_avg_pct?: number;
-  gambling_lottery_spend_inr?: number;
-  gambling_4w_change_pct?: number;
-  upi_to_lending_apps_count?: number;
-  upi_to_lending_apps_amount_inr?: number;
-  atm_vs_4w_avg_pct?: number;
-  auto_debit_failures?: number;
-  credit_card_utilization_pct?: number;
-  credit_inquiries_last_30d?: number;
-  paying_minimum_only_flag?: number;
-  mobile_app_logins?: number;
-  financial_stress_queries?: number;
-  customer_service_calls?: number;
-  emi_due_this_week?: number;
-  available_funds_inr?: number;
-  emi_paid_flag?: number;
-  emi_bounced_flag?: number;
-  missed_emi_count_rolling?: number;
-  balance_velocity?: number;
-  salary_delay_delta?: number;
-  discretionary_velocity?: number;
-  upi_lending_delta?: number;
-  savings_drawdown_velocity?: number;
-  external_shock_flag?: number;
-  shock_type?: string | null;
-  ingested_at?: string;
-}
-
 /* ---------- Customers ---------- */
 
 export interface Customer {
@@ -491,13 +439,6 @@ export interface MeResponse {
 
 /* ---------- Health / replay / ingest ---------- */
 
-export interface HealthResponse {
-  status: 'ok' | string;
-  service: string;
-  version: string;
-  demo_mode: boolean;
-}
-
 export interface ReadinessCheck {
   ok: boolean;
   detail?: string;
@@ -506,14 +447,6 @@ export interface ReadinessCheck {
 export interface ReadyResponse {
   status: 'ready' | 'degraded' | string;
   checks: Record<string, ReadinessCheck>;
-}
-
-export interface IngestAcceptedResponse {
-  status: 'accepted';
-  event_id: string;
-  correlation_id: string;
-  customer_id: string;
-  topic: string;
 }
 
 export interface ReplayControl {

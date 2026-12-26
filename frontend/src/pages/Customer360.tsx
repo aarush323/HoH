@@ -61,7 +61,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { ApiError, isAbortError } from '../api/http';
-import { methodLabel, riskTierColor } from '../api/domain';
+import { humanizeToken, methodLabel, riskTierColor } from '../api/domain';
 import {
   asArray,
   asBoolean,
@@ -695,8 +695,8 @@ export default function Customer360(): React.JSX.Element {
       const sessionId = firstString(readKey(response, 'session_id'));
       const token = firstString(readKey(response, 'ws_token'));
       if (!sessionId || !token) return;
-      const stored = storeVoiceToken(sessionId, token);
-      navigate(stored ? `/voice/${encodeURIComponent(sessionId)}` : `/voice/${encodeURIComponent(sessionId)}?token=${encodeURIComponent(token)}`);
+      storeVoiceToken(sessionId, token);
+      navigate(`/voice/${encodeURIComponent(sessionId)}`);
     } catch {
       /* surfaced by the mutation error banner */
     }
@@ -1081,8 +1081,14 @@ function WhatIfTab({ customer }: { customer: CustomerView }): React.JSX.Element 
     runScore(overrides);
   }, [overrides, runScore]);
 
-  // Abort any in-flight score when the tab unmounts.
-  useEffect(() => () => abortRef.current?.abort(), []);
+  // Abort any in-flight score on unmount; reset so StrictMode's probe re-scores.
+  useEffect(
+    () => () => {
+      baselineSent.current = false;
+      abortRef.current?.abort();
+    },
+    [],
+  );
 
   // Debounced live re-score while the operator drags a lever or applies a preset.
   const mounted = useRef(false);
@@ -1275,7 +1281,7 @@ function WhatIfTab({ customer }: { customer: CustomerView }): React.JSX.Element 
                     <tbody>
                       {result.driverChanges.map((entry) => (
                         <tr key={entry.feature}>
-                          <td className="tiny">{entry.feature.replaceAll('_', ' ')}</td>
+                          <td className="tiny">{humanizeToken(entry.feature)}</td>
                           <td className="num mono-cell">{entry.before === null ? '—' : entry.before.toFixed(3)}</td>
                           <td className="num mono-cell">{entry.after === null ? '—' : entry.after.toFixed(3)}</td>
                           <td className={`num mono-cell ${entry.delta > 0 ? 'trend-down' : 'trend-up'}`}>
@@ -1458,7 +1464,7 @@ function CaseTab({
           {latestCase ? (
             <div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
-                {latestCase.stressType && <span className="badge medium">{latestCase.stressType.replaceAll('_', ' ')}</span>}
+                {latestCase.stressType && <span className="badge medium">{humanizeToken(latestCase.stressType)}</span>}
                 {latestCase.severity && <span className="chip tiny">severity {latestCase.severity}</span>}
                 <span className="chip tiny">{methodLabel(latestCase.method)}</span>
                 {latestCase.channel && <span className="chip tiny">{latestCase.channel}</span>}
@@ -1885,7 +1891,7 @@ function TxnTab({ customerId, customer }: { customerId: string; customer: Custom
                 {classifications.map((row, index) => (
                   <tr key={`${row.merchant}-${index}`}>
                     <td>{row.merchant}</td>
-                    <td><span className="badge neutral">{row.category.replaceAll('_', ' ')}</span></td>
+                    <td><span className="badge neutral">{humanizeToken(row.category)}</span></td>
                     <td className="tiny faint">{row.source}</td>
                     <td className="mono-cell">{row.week ?? '—'}</td>
                     <td className="num mono-cell">{formatInr(row.amount, false)}</td>

@@ -7,7 +7,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useParams } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
@@ -24,7 +24,8 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { useEndVoiceSession } from '../api/hooks';
-import { readVoiceToken, storeVoiceToken } from '../realtime/voiceToken';
+import { humanizeToken } from '../api/domain';
+import { clearVoiceToken, readVoiceToken } from '../realtime/voiceToken';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { EmptyState } from '../components/EmptyState';
 import { Skeleton } from '../components/Skeleton';
@@ -62,11 +63,6 @@ function intentTone(intent: string): string {
   if (intent === 'decline_offer' || intent === 'stop_contact' || intent === 'struggling') return 'warn';
   if (intent === 'unclear') return 'neutral';
   return 'accent';
-}
-
-function humanize(value: string | undefined): string {
-  if (!value) return '—';
-  return value.replaceAll('_', ' ');
 }
 
 /* ---------- formatting helpers ---------- */
@@ -260,9 +256,9 @@ function TranscriptBubble({ entry, metrics }: { entry: TranscriptEntry; metrics?
             {entry.turn != null ? ` · turn ${entry.turn}` : ''}
           </span>
           {entry.intent && (
-            <span className={`badge ${intentTone(entry.intent)}`}>{humanize(entry.intent)}</span>
+            <span className={`badge ${intentTone(entry.intent)}`}>{humanizeToken(entry.intent)}</span>
           )}
-          {entry.stage && <span className="tiny faint">· {humanize(entry.stage)}</span>}
+          {entry.stage && <span className="tiny faint">· {humanizeToken(entry.stage)}</span>}
         </div>
         <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.55, whiteSpace: 'pre-wrap' }}>{entry.text}</p>
         {hasPills && (
@@ -312,14 +308,8 @@ function micMeta(
 
 export default function VoiceStudio(): React.JSX.Element {
   const { sessionId } = useParams<{ sessionId: string }>();
-  const [searchParams] = useSearchParams();
-  const queryToken = searchParams.get('token');
 
-  const [token] = useState<string | null>(() => (queryToken ? queryToken : readVoiceToken(sessionId)));
-
-  useEffect(() => {
-    if (sessionId && queryToken) storeVoiceToken(sessionId, queryToken);
-  }, [sessionId, queryToken]);
+  const [token] = useState<string | null>(() => readVoiceToken(sessionId));
 
   const hasSession = Boolean(sessionId && token);
 
@@ -424,6 +414,7 @@ export default function VoiceStudio(): React.JSX.Element {
         }
         case 'call_ended': {
           clearFallbackTimer();
+          if (sessionId) clearVoiceToken(sessionId);
           setEnding(false);
           const serverDuration = event.duration_sec;
           if (serverDuration != null) elapsedSecRef.current = serverDuration;
@@ -444,7 +435,7 @@ export default function VoiceStudio(): React.JSX.Element {
           break;
       }
     },
-    [clearFallbackTimer],
+    [clearFallbackTimer, sessionId],
   );
 
   const voice = useVoiceSocket({
@@ -693,7 +684,7 @@ export default function VoiceStudio(): React.JSX.Element {
               <h3>Call complete</h3>
             </div>
             <span className={`badge ${outcomeTone(summary.outcome, summary.escalate)}`}>
-              {summary.outcome ? humanize(summary.outcome) : 'Ended'}
+              {summary.outcome ? humanizeToken(summary.outcome) : 'Ended'}
             </span>
           </div>
           <div className="grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', marginTop: 14 }}>
@@ -707,7 +698,7 @@ export default function VoiceStudio(): React.JSX.Element {
             </div>
             <div className="card flat tight">
               <div className="eyebrow">Outcome</div>
-              <div style={{ fontSize: 14, fontWeight: 600, marginTop: 6 }}>{summary.outcome ? humanize(summary.outcome) : 'Ended without outcome'}</div>
+              <div style={{ fontSize: 14, fontWeight: 600, marginTop: 6 }}>{summary.outcome ? humanizeToken(summary.outcome) : 'Ended without outcome'}</div>
             </div>
             <div className="card flat tight">
               <div className="eyebrow">Escalated</div>

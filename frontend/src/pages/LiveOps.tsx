@@ -31,6 +31,7 @@ import {
 import { ApiError } from '../api/http';
 import * as api from '../api/endpoints';
 import { qk, useReplayControl } from '../api/hooks';
+import { humanizeToken, stageLabel } from '../api/domain';
 import { useLiveStreamEvents, useLiveStreamStatus, type StreamStatus } from '../realtime/LiveStreamContext';
 import { asNumber, asString, isRecord, readKey } from '../api/normalize';
 import type { LiveEvent, StageTrace } from '../api/types';
@@ -88,21 +89,6 @@ const REPLAY_RATES = [1, 2, 5, 10] as const;
 
 /* ------------------------------------------------------- stage trace model */
 
-/** The 11 canonical pipeline stages (LLD §9.2 #1). */
-const TRACE_LABELS: Record<string, string> = {
-  kafka_ingest: 'Kafka Ingest',
-  cassandra_window: 'Cassandra 12w Seek',
-  causal_trends: 'Causal Trends',
-  rbi_rules: 'RBI Early-Warning Rules',
-  lightgbm: 'LightGBM TreeSHAP',
-  sequence_window: 'Sequence Window',
-  attn_gru: 'AttnGRU',
-  meta_stacker: 'Meta-Stacker',
-  calibration: 'Platt Calibration',
-  policy_gate: 'Policy Gate',
-  langgraph_hitl: 'LangGraph HITL',
-};
-
 interface NormalizedTrace {
   observationWeek: string | null;
   scoredAt: string | null;
@@ -129,7 +115,7 @@ function normalizeStages(raw: unknown): StageTrace[] {
     const key = asString(entry.stage) ?? 'stage';
     const ms = asNumber(entry.ms) ?? asNumber(entry.duration_ms) ?? 0;
     const caption = asString(entry.what) ?? asString(entry.label);
-    const label = caption ?? TRACE_LABELS[key] ?? key;
+    const label = caption ?? stageLabel(key);
     let detail: Record<string, unknown> | undefined;
     if (isRecord(entry.data)) detail = entry.data;
     else if (isRecord(entry.detail)) detail = entry.detail;
@@ -204,7 +190,7 @@ function buildAlerts(events: LiveEvent[]): AlertItem[] {
           key: `shock-${event.event_id}`,
           kind: 'shock',
           icon: Siren,
-          title: `External shock · ${shock.replaceAll('_', ' ')}`,
+          title: `External shock · ${humanizeToken(shock)}`,
           detail: geo ? `${event.customer_id ?? 'unknown customer'} · ${geo}` : event.customer_id ?? 'unknown customer',
           event,
         });
@@ -233,7 +219,7 @@ function buildAlerts(events: LiveEvent[]): AlertItem[] {
         kind: 'approval',
         icon: ClipboardCheck,
         title: 'Approval required',
-        detail: `${event.customer_id ?? 'unknown customer'}${event.method ? ` · ${event.method.replaceAll('_', ' ')}` : ''}${event.risk_tier ? ` · ${event.risk_tier}` : ''}`,
+        detail: `${event.customer_id ?? 'unknown customer'}${event.method ? ` · ${humanizeToken(event.method)}` : ''}${event.risk_tier ? ` · ${event.risk_tier}` : ''}`,
         event,
       });
     } else if (event.type === 'intervention_executed') {
@@ -508,7 +494,7 @@ export default function LiveOps(): React.JSX.Element {
                       <td>
                         {event.shock_type ? (
                           <span className="chip warn" style={{ fontSize: 11 }}>
-                            {event.shock_type.replaceAll('_', ' ')}
+                            {humanizeToken(event.shock_type)}
                           </span>
                         ) : (
                           <span className="faint tiny">—</span>

@@ -13,7 +13,6 @@ import type {
   CustomerDetailResponse,
   DashboardShocksResponse,
   DashboardSnapshot,
-  IngestAcceptedResponse,
   InterventionMethod,
   JourneyResponse,
   LoginResponse,
@@ -24,7 +23,6 @@ import type {
   ReadyResponse,
   ReplayControl,
   ReplayResponse,
-  TelemetryRecord,
   TxnAnalyzeResult,
   VoiceEndResponse,
   VoiceSessionCreateResponse,
@@ -56,19 +54,11 @@ export interface HealthStatus {
   [key: string]: unknown;
 }
 
-export function getHealth(signal?: AbortSignal): Promise<HealthStatus> {
-  return request<HealthStatus>('/health', { signal, auth: false });
-}
-
 export function getReady(signal?: AbortSignal): Promise<ReadyResponse & HealthStatus> {
   return request<ReadyResponse & HealthStatus>('/ready', { signal, auth: false });
 }
 
-/* ---------- Ingest & replay ---------- */
-
-export function ingestTelemetry(record: TelemetryRecord, signal?: AbortSignal): Promise<IngestAcceptedResponse> {
-  return request<IngestAcceptedResponse>('/ingest', { method: 'POST', body: record, signal });
-}
+/* ---------- Replay ---------- */
 
 export function controlReplay(control: ReplayControl, signal?: AbortSignal): Promise<ReplayResponse> {
   return request<ReplayResponse>('/stream/replay', { method: 'POST', body: control, signal });
