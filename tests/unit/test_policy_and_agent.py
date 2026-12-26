@@ -503,6 +503,26 @@ async def test_toolkit_what_if_and_langchain_wrappers():
         await toolkit.simulate_relief_what_if("CUST001", "not_a_method")
 
 
+async def test_toolkit_supports_async_scorer_and_enum_methods():
+    from src.domain.enums import InterventionMethod
+
+    class AsyncScorer:
+        async def simulate_relief(self, history, method):
+            return {"risk_before": 0.6, "risk_after": 0.3, "new_tier": "Medium"}
+
+    toolkit = AgenticToolkit(scorer=AsyncScorer(), history_repo=FakeHistoryRepo())
+    result = await toolkit.simulate_relief_what_if(
+        "CUST001", InterventionMethod.PAYMENT_HOLIDAY
+    )
+    assert result == {
+        "method": "payment_holiday",
+        "risk_before": 0.6,
+        "risk_after": 0.3,
+        "risk_delta": pytest.approx(-0.3),
+        "new_tier": "Medium",
+    }
+
+
 # ---------------------------------------------------------------------------
 # 7. Channel executors
 # ---------------------------------------------------------------------------

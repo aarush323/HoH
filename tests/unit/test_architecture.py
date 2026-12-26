@@ -400,6 +400,9 @@ def test_api_collaborators_use_canonical_contracts_without_runtime_probing() -> 
             "importlib",
         ),
         "src/api/adapters.py": (
+            "importlib",
+            "def _import(",
+            "module_path",
             "graph_has_no_invoke",
             "ainvoke",
             "call_supported",
@@ -436,6 +439,24 @@ def test_api_collaborators_use_canonical_contracts_without_runtime_probing() -> 
             if token in text:
                 violations.append(f"{relative} contains {token}")
     assert not violations, "\n".join(violations)
+
+
+def test_runtime_uses_canonical_awaitability_and_import_mechanisms() -> None:
+    forbidden = ("__await__", "__import__", "dir(module)")
+    violations: list[str] = []
+    for path in sorted(SRC.rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        for token in forbidden:
+            if token in text:
+                violations.append(f"{path.relative_to(ROOT)} contains {token}")
+    assert not violations, "\n".join(violations)
+
+
+def test_health_route_reuses_core_metrics_exposition() -> None:
+    text = (SRC / "api" / "routes" / "health.py").read_text(encoding="utf-8")
+    assert "prometheus_client" not in text
+    assert "metrics_payload()" in text
+    assert "metrics_content_type()" in text
 
 
 def test_streaming_wiring_uses_canonical_contracts_without_runtime_probing() -> None:

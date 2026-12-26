@@ -177,6 +177,28 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
   builders.
 - Verification: full suite `300 passed`; `git diff --check` clean.
 
+### Batch 010 — Canonical dependency and await boundaries (`ERR-001`)
+- Replaced dynamic Postgres repo loading in `src/api/adapters.py` with explicit
+  lazyloader functions; missing modules map only `ImportError` to
+  `ServiceUnavailable`. `TxnIntelligenceAdapter` uses a direct lazy import.
+- Replaced LLM provider `__import__` + `dir()` reflection with an explicit
+  provider registry and explicit class lookup in `src/agentic/llm_gateway.py`.
+- Removed duplicated method vocabulary/optional imports from
+  `src/agentic/tools.py`; tools now use `src.domain.enums.InterventionMethod`,
+  declared `pandas`, and `call_maybe_async` for sync/async scorer support.
+- Removed `typing_extensions` fallback in `src/agentic/state.py` and
+  `__await__` probing in agentic/voice modules using `inspect.isawaitable` and
+  `await_maybe`.
+- `AgentWorker` calls the canonical `ComplianceReader.get_customer_context`
+  contract directly; TTS optional engine detection catches only `ImportError`.
+- Removed the `prometheus_client` fallback from API metrics and routed
+  `/metrics` exposition through `src.core.metrics`.
+- Added contract tests for canonical loader resolution/missing-module mapping,
+  async scorer support/enum normalization, plus architecture guards forbidding
+  `__await__`, `__import__`, `dir(module)`, and dynamic adapter imports.
+- Verification: targeted suites and API contract tests `153 passed`; full suite
+  `305 passed`; `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
 1. Continue performance/latency hardening across API hot paths, storage, ML

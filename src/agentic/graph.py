@@ -46,6 +46,7 @@ from src.agentic.llm_gateway import LLMGateway
 from src.agentic.state import CaseState, initial_state
 from src.agentic.tools import AgenticToolkit
 from src.core.config import get_settings
+from src.core.utils import await_maybe
 
 logger = logging.getLogger(__name__)
 
@@ -189,9 +190,7 @@ async def _acustomer_context(deps: WorkflowDeps, state: dict[str, Any]) -> dict[
     """Merge real customer columns (product, vintage, EMI, compliance flags)."""
     if deps.customers_repo is None:
         return {}
-    row = deps.customers_repo.get_customer(state["customer_id"])
-    if hasattr(row, "__await__"):
-        row = await row
+    row = await await_maybe(deps.customers_repo.get_customer(state["customer_id"]))
     return dict(row or {})
 
 
@@ -495,9 +494,7 @@ def _make_dispatch_handoff_node(deps: WorkflowDeps):
                     state.get("channel") or "none",
                 ),
             }
-            outcome = deps.event_producer(event)
-            if hasattr(outcome, "__await__"):
-                await outcome
+            await await_maybe(deps.event_producer(event))
         return update
 
     return dispatch_handoff_node

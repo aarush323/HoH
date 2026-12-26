@@ -15,7 +15,6 @@ the contract tests run) with no database.
 
 from __future__ import annotations
 
-import importlib
 import uuid
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
@@ -54,14 +53,40 @@ def as_uuid(value: Any) -> uuid.UUID | None:
         return None
 
 
-def _import(module_path: str) -> Any:
-    try:
-        return importlib.import_module(module_path)
-    except Exception as exc:  # noqa: BLE001 - driver/deps missing in dev
-        raise ServiceUnavailable(
-            "Storage module is not available",
-            detail={"module": module_path, "error": repr(exc)},
-        ) from exc
+def _load_users_repo() -> Any:
+    from src.storage.postgres.repos import users
+
+    return users
+
+
+def _load_customers_repo() -> Any:
+    from src.storage.postgres.repos import customers
+
+    return customers
+
+
+def _load_predictions_repo() -> Any:
+    from src.storage.postgres.repos import predictions
+
+    return predictions
+
+
+def _load_interventions_repo() -> Any:
+    from src.storage.postgres.repos import interventions
+
+    return interventions
+
+
+def _load_voice_repo() -> Any:
+    from src.storage.postgres.repos import voice
+
+    return voice
+
+
+def _load_dashboard_repo() -> Any:
+    from src.storage.postgres.repos import dashboard
+
+    return dashboard
 
 
 def _row(value: Any) -> dict[str, Any] | None:
@@ -72,7 +97,7 @@ def _row(value: Any) -> dict[str, Any] | None:
 class _PostgresAdapter:
     """Shared async unit-of-work plumbing for the Postgres repos."""
 
-    module_path: str = ""
+    repo_loader: Callable[[], Any]
     label: str = "repository"
 
     def __init__(self, session_factory: Callable[[], Any] | None = None) -> None:
@@ -86,13 +111,18 @@ class _PostgresAdapter:
             from src.storage.postgres.engine import get_async_session_factory
 
             return get_async_session_factory()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - engine/config failure maps to 503
             raise ServiceUnavailable(
                 "Postgres async engine is not available", detail={"error": repr(exc)}
             ) from exc
 
     def _repo(self) -> Any:
-        return _import(self.module_path)
+        try:
+            return self.repo_loader()
+        except ImportError as exc:
+            raise ServiceUnavailable(
+                f"{self.label} is not available", detail={"error": repr(exc)}
+            ) from exc
 
     def _fail(self, exc: Exception) -> ServiceUnavailable:
         _log.warning("repo_operation_failed", repo=self.label, error=repr(exc))
@@ -121,7 +151,7 @@ class _PostgresAdapter:
 
 
 class UsersAdapter(_PostgresAdapter):
-    module_path = "src.storage.postgres.repos.users"
+    repo_loader = staticmethod(_load_users_repo)
     label = "users repository"
 
     async def get_by_email(self, email: str) -> dict[str, Any] | None:
@@ -161,7 +191,7 @@ class UsersAdapter(_PostgresAdapter):
 
 
 class CustomersAdapter(_PostgresAdapter):
-    module_path = "src.storage.postgres.repos.customers"
+    repo_loader = staticmethod(_load_customers_repo)
     label = "customers repository"
 
     async def get(self, customer_id: str) -> dict[str, Any] | None:
@@ -222,7 +252,7 @@ class CustomersAdapter(_PostgresAdapter):
 
 
 class PredictionsAdapter(_PostgresAdapter):
-    module_path = "src.storage.postgres.repos.predictions"
+    repo_loader = staticmethod(_load_predictions_repo)
     label = "predictions repository"
 
     async def latest(
@@ -275,7 +305,7 @@ _INTERVENTION_UPDATE_COLUMNS = frozenset(
 
 
 class InterventionsAdapter(_PostgresAdapter):
-    module_path = "src.storage.postgres.repos.interventions"
+    repo_loader = staticmethod(_load_interventions_repo)
     label = "interventions repository"
 
     async def get(self, intervention_id: int) -> dict[str, Any] | None:
@@ -387,7 +417,7 @@ class InterventionsAdapter(_PostgresAdapter):
 
 
 class AuditAdapter(_PostgresAdapter):
-    module_path = "src.storage.postgres.repos.interventions"
+    repo_loader = staticmethod(_load_interventions_repo)
     label = "audit repository"
 
     async def list_audit(
@@ -448,7 +478,7 @@ class AuditAdapter(_PostgresAdapter):
 
 
 class VoiceAdapter(_PostgresAdapter):
-    module_path = "src.storage.postgres.repos.voice"
+    repo_loader = staticmethod(_load_voice_repo)
     label = "voice sessions repository"
 
     async def create_session(
@@ -538,7 +568,7 @@ class VoiceAdapter(_PostgresAdapter):
 
 
 class DashboardAdapter(_PostgresAdapter):
-    module_path = "src.storage.postgres.repos.dashboard"
+    repo_loader = staticmethod(_load_dashboard_repo)
     label = "dashboard repository"
 
     async def stats(self) -> dict[str, Any]:
@@ -603,12 +633,16 @@ class TxnIntelligenceAdapter:
     """Bind the synchronous transaction-intelligence pipeline behind an async seam."""
 
     async def analyze_transactions(self, transactions: list[dict[str, Any]]) -> dict[str, Any]:
-        module = _import("src.ml.txn_intelligence")
         try:
-            return dict(module.analyze_transactions(transactions) or {})
-        except ServiceUnavailable:
-            raise
-        except Exception as exc:  # noqa: BLE001
+            from src.ml.txn_intelligence import analyze_transactions
+        except ImportError as exc:
+            raise ServiceUnavailable(
+                "Transaction intelligence module is not available",
+                detail={"error": repr(exc)},
+            ) from exc
+        try:
+            return dict(analyze_transactions(transactions) or {})
+        except Exception as exc:  # noqa: BLE001 - pipeline failure maps to 503
             raise ServiceUnavailable(
                 "Transaction analysis failed", detail={"error": repr(exc)}
             ) from exc

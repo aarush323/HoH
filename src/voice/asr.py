@@ -19,6 +19,7 @@ Two fixes over the legacy ``voice_agent/transcribe.py``:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import io
 import time
 import wave
@@ -250,8 +251,8 @@ class GroqWhisperASR:
         try:
             if self._transcribe_callable is not None:
                 raw = self._transcribe_callable(pcm, rate)
-                if hasattr(raw, "__await__"):
-                    raw = await raw  # type: ignore[assignment]
+                if inspect.isawaitable(raw):
+                    raw = await raw
                 return self._coerce(raw, started, engine="injected")
 
             if not self._config.api_key:

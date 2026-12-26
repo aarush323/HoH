@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import logging
 import random
 from typing import Any, Callable, Optional, Sequence
@@ -82,9 +83,9 @@ class LLMGateway:
                 settings.cerebras_api_key if cerebras_api_key is _UNSET else cerebras_api_key
             ),
         }
-        self._providers: tuple[tuple[str, str, str], ...] = (
-            ("groq", settings.groq_model, "langchain_groq"),
-            ("cerebras", settings.cerebras_model, "langchain_cerebras"),
+        self._providers: tuple[tuple[str, str, str, str], ...] = (
+            ("groq", settings.groq_model, "langchain_groq", "ChatGroq"),
+            ("cerebras", settings.cerebras_model, "langchain_cerebras", "ChatCerebras"),
         )
         # Pre-injected clients (real or fake) take precedence over lazy builds.
         self._injected = dict(clients or {})
@@ -111,7 +112,7 @@ class LLMGateway:
     # Client construction (lazy, guarded, only when a key is configured)
     # ------------------------------------------------------------------
     def _available_providers(self) -> list[str]:
-        return [name for name, _model, _mod in self._providers if self._keys.get(name)]
+        return [name for name, _model, _mod, _cls in self._providers if self._keys.get(name)]
 
     def _build_client(self, provider: str) -> Any:
         """Instantiate the provider chat client; import failures are terminal
@@ -123,15 +124,15 @@ class LLMGateway:
         spec = next((s for s in self._providers if s[0] == provider), None)
         if spec is None or not self._keys.get(provider):
             return None
-        _name, model_id, module_path = spec
+        _name, model_id, module_path, class_name = spec
         try:
-            module = __import__(module_path, fromlist=["ChatModel"])
-            chat_cls = next(
-                (getattr(module, a) for a in dir(module) if a in ("ChatGroq", "ChatCerebras")),
-                None,
-            )
-            if chat_cls is None:
-                raise ImportError(f"{module_path} exposes no chat model class")
+            module = importlib.import_module(module_path)
+            chat_cls = getattr(module, class_name)
+        except (ImportError, AttributeError) as exc:
+            logger.warning("llm_gateway: %s client unavailable (%s)", provider, exc)
+            self._clients[provider] = None
+            return None
+        try:
             client = chat_cls(
                 model=model_id,
                 api_key=self._keys[provider],
@@ -140,7 +141,7 @@ class LLMGateway:
                 temperature=self._temperature,
                 max_tokens=self._max_tokens,
             )
-        except Exception as exc:  # pragma: no cover - depends on optional libs
+        except (TypeError, ValueError) as exc:
             logger.warning("llm_gateway: %s client unavailable (%s)", provider, exc)
             self._clients[provider] = None
             return None

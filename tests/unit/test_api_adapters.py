@@ -13,6 +13,7 @@ from src.api.adapters import (
     InterventionsAdapter,
     UsersAdapter,
     VoiceAdapter,
+    build_default,
 )
 from src.api.errors import ServiceUnavailable
 
@@ -99,6 +100,33 @@ async def test_postgres_adapters_use_one_async_transaction_scope() -> None:
     assert calls[1]["actor_role"] == "APPROVER"
     assert calls[1]["extra_updates"] == {"outreach_message": "edited"}
     assert calls[1]["commit"] is False
+
+
+def test_default_adapters_resolve_canonical_repo_modules() -> None:
+    expected = {
+        "users_repo": "src.storage.postgres.repos.users",
+        "customers_repo": "src.storage.postgres.repos.customers",
+        "predictions_repo": "src.storage.postgres.repos.predictions",
+        "interventions_repo": "src.storage.postgres.repos.interventions",
+        "voice_repo": "src.storage.postgres.repos.voice",
+        "dashboard_repo": "src.storage.postgres.repos.dashboard",
+        "audit_repo": "src.storage.postgres.repos.interventions",
+    }
+    for name, module_name in expected.items():
+        adapter = build_default(name)
+        assert adapter is not None
+        assert adapter._repo().__name__ == module_name
+
+
+async def test_missing_repo_module_maps_import_error_to_service_unavailable() -> None:
+    adapter = CustomersAdapter(_Factory())
+
+    def missing():
+        raise ImportError("repo dependency missing")
+
+    adapter.repo_loader = missing  # type: ignore[method-assign]
+    with pytest.raises(ServiceUnavailable, match="customers repository is not available"):
+        await adapter.get("CUST1")
 
 
 async def test_postgres_adapters_do_not_fall_back_to_sync_callables() -> None:

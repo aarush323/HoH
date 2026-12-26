@@ -17,6 +17,7 @@ Design constraints:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 from dataclasses import dataclass, field
@@ -398,7 +399,7 @@ class VoiceSession:
                 value = transcribe(pcm, sample_rate=16_000)
             else:
                 value = self._asr(pcm, 16_000)  # type: ignore[operator]
-            if hasattr(value, "__await__"):
+            if inspect.isawaitable(value):
                 value = await value
         except Exception as exc:  # noqa: BLE001 - surface as structured error
             return TranscriptResult(error=None, engine="error", raw={"exception": str(exc)})

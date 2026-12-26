@@ -202,7 +202,7 @@ class StreamingTTS:
             return NullSynthesizer()
         try:  # pragma: no cover - optional dependency
             import edge_tts  # type: ignore[import-not-found]  # noqa: F401
-        except Exception:
+        except ImportError:
             # Graceful degradation: text-only mode, still valid for dev/tests.
             self._stats.engine = "null"
             return NullSynthesizer()

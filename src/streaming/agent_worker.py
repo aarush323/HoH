@@ -287,10 +287,7 @@ class AgentWorker(KafkaWorker):
     # -- paths -------------------------------------------------------------
     async def _load_customer_context(self, customer_id: str) -> dict[str, Any]:
         """Compliance flags plus policy profile fields from PostgreSQL."""
-        loader = getattr(self._compliance, "get_customer_context", None)
-        if loader is None:
-            loader = getattr(self._compliance, "get_compliance_flags")
-        raw = await call_maybe_async(loader, customer_id)
+        raw = await call_maybe_async(self._compliance.get_customer_context, customer_id)
         mapping = to_mapping(raw)
         nested = mapping.get("compliance_flags")
         if isinstance(nested, Mapping):

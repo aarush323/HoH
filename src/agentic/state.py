@@ -8,12 +8,7 @@ so node outputs can be persisted verbatim. `counterfactual_results` uses an
 from __future__ import annotations
 
 import operator
-from typing import Annotated, Any, Optional
-
-try:  # PEP 692 typing on 3.9+
-    from typing_extensions import TypedDict
-except ImportError:  # pragma: no cover
-    from typing import TypedDict
+from typing import Annotated, Any, Optional, TypedDict
 
 
 class CaseState(TypedDict, total=False):

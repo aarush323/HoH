@@ -21,45 +21,23 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+import pandas as pd
 from langchain_core.tools import StructuredTool
 
+from src.core.utils import call_maybe_async
+from src.domain.enums import InterventionMethod
+
 logger = logging.getLogger(__name__)
-
-try:  # src.domain may land concurrently (Wave 0); degrade to plain strings.
-    from src.domain.enums import InterventionMethod
-except ImportError:  # pragma: no cover - only before Wave 0 lands
-    InterventionMethod = None  # type: ignore[assignment]
-
-VALID_METHODS = (
-    "payment_holiday",
-    "restructuring",
-    "financial_counseling",
-    "rm_call",
-    "monitor_only",
-)
 
 
 def normalize_method(method: Any) -> str:
     """Accept enum or str; return canonical snake_case method value."""
     value = getattr(method, "value", method)
-    value = str(value)
-    if InterventionMethod is not None:
-        try:
-            return InterventionMethod(value).value
-        except ValueError:
-            pass
-    if value not in VALID_METHODS:
-        raise ValueError(f"unknown intervention method: {value!r}")
-    return value
-
+    return InterventionMethod(str(value)).value
 
 
 def _history_for_scorer(history: Any, customer_id: str) -> Any:
     """Coerce storage rows into the canonical chronological DataFrame the EWS expects."""
-    try:
-        import pandas as pd
-    except ImportError:  # pragma: no cover - pandas is a declared dependency
-        return history
     if hasattr(history, "columns"):
         frame = history.copy(deep=True)
     else:
@@ -162,9 +140,7 @@ class AgenticToolkit:
         if history is None:
             history = await self.get_customer_history(customer_id)
         history = _history_for_scorer(history, customer_id)
-        raw = self.scorer.simulate_relief(history, method_value)
-        if hasattr(raw, "__await__"):
-            raw = await raw
+        raw = await call_maybe_async(self.scorer.simulate_relief, history, method_value)
         return _normalize_relief_result(raw, method_value)
 
     # ------------------------------------------------------------------

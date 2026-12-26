@@ -10,18 +10,11 @@ from fastapi import APIRouter, Request, Response
 
 from ...core.config import get_settings
 from ...core.logging import get_logger
+from ...core.metrics import metrics_content_type, metrics_payload
 
 router = APIRouter(tags=["health"])
 
 _log = get_logger("src.api.health")
-
-try:  # prometheus_client is a hard dependency of the deployment image
-    from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-except Exception:  # pragma: no cover
-    CONTENT_TYPE_LATEST = "text/plain; version=0.0.4; charset=utf-8"
-
-    def generate_latest(*_args: Any, **_kwargs: Any) -> bytes:  # type: ignore[misc]
-        return b"# prometheus_client unavailable\n"
 
 
 DEFAULT_CHECKS: tuple[str, ...] = (
@@ -95,4 +88,4 @@ async def ready(request: Request, response: Response) -> dict[str, Any]:
 
 @router.get("/metrics")
 async def metrics() -> Response:
-    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+    return Response(content=metrics_payload(), media_type=metrics_content_type())
