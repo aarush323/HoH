@@ -37,3 +37,60 @@ htmlcov/
 # Logs and temporary files
 agent_output_fallback.log
 *.sqlite
+*.sqlite3
+*.db
+
+# ---------------------------------------------------------------------------
+# Early Signal (HoH v2) additions
+# ---------------------------------------------------------------------------
+# Local environment overrides (never commit secrets; keep the template).
+.env
+.env.*
+!.env.example
+
+# Reference material and agent scratch (delinquency-ews source, etc.)
+.reference/
+
+# Node / frontend build artifacts
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+.vite/
+dist/
+build/
+coverage/
+coverage.xml
+
+# Audio + generated media (voice is fully in-browser; nothing to commit)
+*.wav
+*.mp3
+*.m4a
+*.ogg
+*.flac
+*.mp4
+temp_user_audio.wav
+
+# Data / model scratch that must be regenerated, not versioned
+pipeline/pre_delinquency_dataset.csv
+data/
+*.parquet
+*.feather
+*.pkl.tmp
+*.joblib.tmp
+artifacts/*.tmp
+artifacts/*.log
+reports/figures/
+
+# Local service volumes (docker compose bind mounts)
+.volumes/
+cassandra_data/
+postgres_data/
+
+# Tooling caches
+.ruff_cache/
+.pyright/
+.dmypy.json
+dmypy.json
+.hypothesis/
+

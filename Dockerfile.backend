@@ -1,0 +1,47 @@
+# Early Signal (HoH v2) — Backend image (API + workers + migrator)
+# Python 3.12 slim, non-root user, torch CPU wheel, no 26MB CSV baked in.
+FROM python:3.12-slim AS base
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    OMP_NUM_THREADS=1 \
+    PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu
+
+# Build-time system deps (libpq for psycopg2, curl-like healthcheck helper not needed — python urllib used)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libpq5 \
+        gcc \
+        libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Install pinned dependencies first for layer caching (torch CPU via extra index)
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
+
+# Application source (storage / core / domain / ml / agentic / voice / streaming / api)
+COPY src/ /app/src/
+# Scripts (migrate, train, replay)
+COPY scripts/ /app/scripts/
+# ML artifacts + model report (small joblib/pt/json files only)
+COPY artifacts/ /app/artifacts/
+COPY reports/ /app/reports/
+# Alembic config (referenced by scripts/migrate.py)
+COPY alembic.ini /app/alembic.ini
+
+# NEVER copy pipeline/*.csv (26MB dataset) into the image.
+# Explicitly remove anything accidentally matched:
+RUN rm -rf /app/pipeline/*.csv /app/*.csv 2>/dev/null || true
+
+# Non-root runtime user
+RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /usr/sbin/nologin appuser \
+    && chown -R appuser:appuser /app
+USER appuser
+
+EXPOSE 8000 9101 9102 9103
+
+# Default command is overridden per-service in docker-compose.yml
+CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000"]

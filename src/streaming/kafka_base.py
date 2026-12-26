@@ -1,0 +1,868 @@
+"""Kafka primitives shared by the Early Signal worker tier.
+
+Design guarantees (docs/HLD.md sections 2-3, docs/LLD.md section 2.2):
+
+* ``IdempotentProducer`` wraps ``AIOKafkaProducer`` with ``acks="all"`` and
+  ``enable_idempotence=True`` so broker-side duplicate suppression works.
+* ``KafkaWorker`` consumes with ``enable_auto_commit=False`` and commits an
+  offset only after the handler (or the DLQ publish for a poison pill) has
+  succeeded.
+* Transient failures are retried three times with exponential backoff; once
+  exhausted, the message is published to ``predelinquency.dlq`` as a
+  ``DLQEnvelope`` and its offset is committed so the partition never stalls.
+* ``correlation_id`` is read from Kafka headers, bound to structured logging
+  and propagated onto every produced message.
+* ``SIGTERM``/``SIGINT`` stop polling, drain the in-flight message, commit and
+  flush before closing.
+* Topics are **never** created, deleted or recreated here; that belongs to
+  ``scripts/migrate.py``.
+"""
+
+from __future__ import annotations
+
+import abc
+import asyncio
+import contextlib
+import json
+import signal
+import time
+import uuid
+from collections import namedtuple
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+from . import _deps
+from ._deps import (
+    StreamingSettings,
+    bind_correlation_id,
+    current_correlation_id,
+    ensure_uuid,
+    get_logger,
+    get_metrics,
+    json_dumps,
+    release_correlation_id,
+    utcnow,
+)
+
+try:  # aiokafka is imported lazily at worker start; this keeps module import cheap
+    from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+    from aiokafka.structs import OffsetAndMetadata, TopicPartition
+
+    AIOKAFKA_AVAILABLE = True
+except Exception:  # pragma: no cover - exercised when aiokafka is absent
+    AIOKafkaConsumer = None  # type: ignore[assignment]
+    AIOKafkaProducer = None  # type: ignore[assignment]
+    TopicPartition = namedtuple("TopicPartition", "topic partition")  # type: ignore[misc]
+    OffsetAndMetadata = namedtuple("OffsetAndMetadata", "offset metadata")  # type: ignore[misc]
+    AIOKAFKA_AVAILABLE = False
+
+
+DEFAULT_CORRELATION_HEADER = "correlation_id"
+DEFAULT_SCHEMA_VERSION = _deps.SCHEMA_VERSION
+
+
+def topic_partition(topic: str, partition: int) -> Any:
+    return TopicPartition(topic, partition)
+
+
+def offset_and_metadata(offset: int, metadata: str = "") -> Any:
+    return OffsetAndMetadata(offset, metadata)
+
+
+class NonRetryableError(Exception):
+    """Raised by handlers for deterministic failures (bad payload, config)."""
+
+
+class RetryPolicy:
+    """Three-attempt exponential backoff with optional jitter."""
+
+    def __init__(
+        self,
+        attempts: int = 3,
+        base_delay: float = 0.5,
+        max_delay: float = 5.0,
+        jitter: bool = True,
+    ) -> None:
+        if attempts < 1:
+            raise ValueError("attempts must be >= 1")
+        self.attempts = int(attempts)
+        self.base_delay = max(0.0, float(base_delay))
+        self.max_delay = max(self.base_delay, float(max_delay))
+        self.jitter = jitter
+
+    def delay_for(self, failed_attempt: int) -> float:
+        """Delay after the ``failed_attempt``-th failure (1-based)."""
+        raw = self.base_delay * (2 ** max(0, failed_attempt - 1))
+        delay = min(raw, self.max_delay)
+        if self.jitter and delay > 0:
+            delay *= 0.5 + (uuid.uuid4().int % 500) / 1000.0
+        return delay
+
+    @classmethod
+    def from_settings(cls, settings: StreamingSettings) -> "RetryPolicy":
+        return cls(
+            attempts=settings.retry_attempts,
+            base_delay=settings.retry_base_delay,
+            max_delay=settings.retry_max_delay,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Wire helpers
+# ---------------------------------------------------------------------------
+def serialize_value(value: Any) -> bytes:
+    """Encode an event/dict as UTF-8 JSON bytes."""
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, str):
+        return value.encode("utf-8")
+    if hasattr(value, "model_dump_json"):
+        return value.model_dump_json().encode("utf-8")
+    return json_dumps(value).encode("utf-8")
+
+
+def build_headers(
+    correlation_id: str | None = None,
+    event_type: str | None = None,
+    schema_version: str | None = DEFAULT_SCHEMA_VERSION,
+    extra: Mapping[str, Any] | None = None,
+) -> list[tuple[str, bytes]]:
+    headers: list[tuple[str, bytes]] = []
+
+    def add(name: str, value: Any) -> None:
+        if value is None:
+            return
+        headers.append((name, str(value).encode("utf-8")))
+
+    add(DEFAULT_CORRELATION_HEADER, correlation_id)
+    add("event_type", event_type)
+    add("schema_version", schema_version)
+    for name, value in (extra or {}).items():
+        add(str(name), value)
+    return headers
+
+
+def decode_headers(headers: Any) -> dict[str, str]:
+    """Decode aiokafka ``list[tuple[str, bytes]]`` or a plain mapping."""
+    decoded: dict[str, str] = {}
+    if not headers:
+        return decoded
+    if isinstance(headers, Mapping):
+        items: Iterable[tuple[Any, Any]] = headers.items()
+    else:
+        items = headers  # type: ignore[assignment]
+    for name, value in items:
+        key = name.decode("utf-8", "replace") if isinstance(name, bytes) else str(name)
+        if isinstance(value, bytes):
+            decoded[key] = value.decode("utf-8", "replace")
+        else:
+            decoded[key] = str(value)
+    return decoded
+
+
+def decode_value(raw: Any) -> Any:
+    """Decode a Kafka payload into JSON primitives."""
+    if raw is None:
+        return None
+    if isinstance(raw, (dict, list, int, float, bool)):
+        return raw
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+    if isinstance(raw, str):
+        return json.loads(raw)
+    raise NonRetryableError(f"unsupported Kafka payload type: {type(raw).__name__}")
+
+
+@dataclass(slots=True)
+class MessageContext:
+    topic: str
+    partition: int
+    offset: int
+    key: str | None = None
+    headers: dict[str, str] = field(default_factory=dict)
+    correlation_id: str | None = None
+    timestamp: datetime | None = None
+    raw_value: Any = None
+
+    @property
+    def customer_key(self) -> str | None:
+        return self.key or self.headers.get("customer_id")
+
+
+class IdempotentProducer:
+    """Thin ``AIOKafkaProducer`` wrapper with at-least-once/idempotent safety."""
+
+    def __init__(
+        self,
+        bootstrap_servers: str | None = None,
+        *,
+        client_id: str = "early-signal-producer",
+        acks: str = "all",
+        enable_idempotence: bool = True,
+        retries: int = 5,
+        linger_ms: int = 10,
+        compression_type: str | None = None,
+        producer: Any | None = None,
+        settings: StreamingSettings | None = None,
+        logger: Any | None = None,
+        metrics: Any | None = None,
+    ) -> None:
+        self._settings = settings
+        self._bootstrap = (
+            bootstrap_servers
+            or (settings.kafka_bootstrap_servers if settings else None)
+            or _deps.get_settings().kafka_bootstrap_servers
+        )
+        self._client_id = client_id
+        self._acks = acks
+        self._enable_idempotence = enable_idempotence
+        self._retries = retries
+        self._linger_ms = linger_ms
+        self._compression_type = compression_type
+        self._producer = producer
+        self._owns_producer = producer is None
+        self._started = False
+        self.log = logger or get_logger("early_signal.streaming.producer")
+        self.metrics = metrics or get_metrics()
+
+    @property
+    def raw(self) -> Any:
+        return self._producer
+
+    async def start(self) -> "IdempotentProducer":
+        if self._started:
+            return self
+        if self._producer is None:
+            if not AIOKAFKA_AVAILABLE or AIOKafkaProducer is None:
+                raise RuntimeError(
+                    "aiokafka is required to start the Kafka producer; "
+                    "install it with `python3 -m pip install aiokafka`"
+                )
+            kwargs: dict[str, Any] = {
+                "bootstrap_servers": self._bootstrap,
+                "client_id": self._client_id,
+                "acks": self._acks,
+                "enable_idempotence": self._enable_idempotence,
+                "linger_ms": self._linger_ms,
+            }
+            if self._retries:
+                # aiokafka has no producer-level ``retries`` kwarg; backoff drives its internal retry loop.
+                kwargs["retry_backoff_ms"] = min(1000, 100 * (2 ** max(0, self._retries - 1)))
+            if self._compression_type:
+                kwargs["compression_type"] = self._compression_type
+            self._producer = AIOKafkaProducer(**kwargs)
+            await self._producer.start()
+        self._started = True
+        return self
+
+    async def _ensure_started(self) -> None:
+        if not self._started:
+            await self.start()
+
+    async def send(
+        self,
+        topic: str,
+        value: Any,
+        *,
+        key: str | bytes | None = None,
+        headers: Sequence[tuple[str, bytes]] | Mapping[str, Any] | None = None,
+        correlation_id: str | None = None,
+        event_type: str | None = None,
+        schema_version: str | None = None,
+    ) -> Any:
+        await self._ensure_started()
+        payload = serialize_value(value)
+        if headers is None:
+            header_list = build_headers(
+                correlation_id or current_correlation_id(),
+                event_type,
+                schema_version or DEFAULT_SCHEMA_VERSION,
+            )
+        elif isinstance(headers, Mapping):
+            header_list = [
+                (str(k), v if isinstance(v, bytes) else str(v).encode("utf-8"))
+                for k, v in headers.items()
+            ]
+        else:
+            header_list = list(headers)
+        key_bytes = key.encode("utf-8") if isinstance(key, str) else key
+        return await self._producer.send(
+            topic, value=payload, key=key_bytes, headers=header_list
+        )
+
+    async def send_event(
+        self,
+        topic: str,
+        event: Any,
+        *,
+        key: str | bytes | None = None,
+        correlation_id: str | None = None,
+        event_type: str | None = None,
+        schema_version: str | None = None,
+    ) -> Any:
+        fields = event if isinstance(event, Mapping) else {}
+        cid = ensure_uuid(
+            correlation_id
+            or current_correlation_id()
+            or fields.get("correlation_id")
+            or getattr(event, "correlation_id", None)
+        )
+        return await self.send(
+            topic,
+            event,
+            key=key,
+            correlation_id=cid,
+            event_type=event_type,
+            schema_version=schema_version,
+        )
+
+    async def flush(self) -> None:
+        if self._producer is not None and self._started:
+            await self._producer.flush()
+
+    async def stop(self) -> None:
+        producer = self._producer
+        if producer is None:
+            return
+        if self._owns_producer:
+            with contextlib.suppress(Exception):
+                await producer.flush()
+            with contextlib.suppress(Exception):
+                await producer.stop()
+        self._started = False
+        self._producer = None if self._owns_producer else producer
+
+
+class HealthServer:
+    """Minimal dependency-free HTTP server for ``/health`` and ``/metrics``."""
+
+    def __init__(self, worker: "KafkaWorker", port: int, host: str = "0.0.0.0") -> None:
+        self._worker = worker
+        self._port = int(port)
+        self._host = host
+        self._server: asyncio.AbstractServer | None = None
+
+    @property
+    def port(self) -> int:
+        if self._server is not None and self._server.sockets:
+            return int(self._server.sockets[0].getsockname()[1])
+        return self._port
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(
+            self._handle, self._host, self._port
+        )
+
+    async def stop(self) -> None:
+        if self._server is None:
+            return
+        self._server.close()
+        with contextlib.suppress(Exception):
+            await self._server.wait_closed()
+        self._server = None
+
+    async def _handle(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            request_line = await asyncio.wait_for(reader.readline(), timeout=5)
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=5)
+                if not line or line in (b"\r\n", b"\n"):
+                    break
+            path = "/"
+            parts = request_line.decode("utf-8", "replace").split(" ")
+            if len(parts) >= 2:
+                path = parts[1].split("?", 1)[0]
+            status = "200 OK"
+            content_type = "application/json"
+            if path in ("/health", "/healthz", "/ready", "/readyz", "/"):
+                body = json_dumps(self._worker.health_snapshot()).encode("utf-8")
+            elif path == "/metrics":
+                content_type = "text/plain; version=0.0.4"
+                body = (self._worker.metrics.render() or "").encode("utf-8")
+            else:
+                status = "404 Not Found"
+                body = b'{"error":"not_found"}'
+            headers = (
+                f"HTTP/1.1 {status}\r\n"
+                f"Content-Type: {content_type}\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n"
+            )
+            writer.write(headers.encode("utf-8") + body)
+            await writer.drain()
+        except (asyncio.TimeoutError, ConnectionError):
+            pass
+        except Exception:  # pragma: no cover - never crash the worker
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                writer.close()
+                await writer.wait_closed()
+
+
+class KafkaWorker(abc.ABC):
+    """Manual-commit Kafka consumer runtime with retry and DLQ routing."""
+
+    name: str = "kafka-worker"
+    topics: Sequence[str] = ()
+    group_id: str = "kafka-worker"
+
+    def __init__(
+        self,
+        *,
+        settings: StreamingSettings | None = None,
+        producer: Any | None = None,
+        consumer: Any | None = None,
+        retry_policy: RetryPolicy | None = None,
+        metrics: Any | None = None,
+        logger: Any | None = None,
+        poll_timeout_ms: int | None = None,
+        max_poll_records: int | None = None,
+        health_port: int | None = None,
+        install_signal_handlers: bool = True,
+    ) -> None:
+        self.settings = settings or _deps.get_settings()
+        self.log = logger or get_logger(f"early_signal.streaming.{self.name}")
+        self.metrics = metrics or get_metrics()
+        self.retry = retry_policy or RetryPolicy.from_settings(self.settings)
+        self.topics = tuple(self.topics)
+        self.poll_timeout_ms = (
+            self.settings.poll_timeout_ms
+            if poll_timeout_ms is None
+            else int(poll_timeout_ms)
+        )
+        self.max_poll_records = (
+            self.settings.max_poll_records
+            if max_poll_records is None
+            else int(max_poll_records)
+        )
+        self._producer = producer
+        self._consumer = consumer
+        self._owns_producer = producer is None
+        self._owns_consumer = consumer is None
+        self._health_port = health_port
+        self._health: HealthServer | None = None
+        self._install_signals = install_signal_handlers
+        self._stop_event: asyncio.Event | None = None
+        self._started = False
+        self._started_at: datetime | None = None
+        self._messages_processed = 0
+        self._messages_dlq = 0
+
+    # -- lifecycle ---------------------------------------------------------
+    @property
+    def stopping(self) -> bool:
+        return self._stop_event is not None and self._stop_event.is_set()
+
+    def request_stop(self, *_: Any) -> None:
+        if self._stop_event is None:
+            self._stop_event = asyncio.Event()
+        self._stop_event.set()
+
+    def health_snapshot(self) -> dict[str, Any]:
+        return {
+            "status": "stopping" if self.stopping else "ok",
+            "worker": self.name,
+            "topics": list(self.topics),
+            "group_id": self.group_id,
+            "started_at": self._started_at.isoformat() if self._started_at else None,
+            "messages_processed": self._messages_processed,
+            "messages_dlq": self._messages_dlq,
+            "kafka_bootstrap_servers": self.settings.kafka_bootstrap_servers,
+        }
+
+    def _build_consumer(self) -> Any:
+        if not AIOKAFKA_AVAILABLE or AIOKafkaConsumer is None:
+            raise RuntimeError(
+                "aiokafka is required to start a Kafka consumer; "
+                "install it with `python3 -m pip install aiokafka`"
+            )
+        if not self.topics:
+            raise RuntimeError(f"{self.name}: no Kafka topics configured")
+        if not self.group_id:
+            raise RuntimeError(f"{self.name}: no Kafka consumer group configured")
+        return AIOKafkaConsumer(
+            *self.topics,
+            bootstrap_servers=self.settings.kafka_bootstrap_servers,
+            group_id=self.group_id,
+            client_id=f"{self.name}-{uuid.uuid4().hex[:8]}",
+            enable_auto_commit=False,
+            auto_offset_reset="earliest",
+            max_poll_records=self.max_poll_records,
+        )
+
+    async def start(self) -> None:
+        if self._started:
+            return
+        if self._producer is None:
+            self._producer = IdempotentProducer(
+                settings=self.settings,
+                client_id=f"{self.name}-producer",
+                linger_ms=self.settings.producer_linger_ms,
+                logger=self.log,
+                metrics=self.metrics,
+            )
+        with contextlib.suppress(AttributeError):
+            await self._producer.start()
+        if self._consumer is None:
+            self._consumer = self._build_consumer()
+        with contextlib.suppress(AttributeError):
+            await self._consumer.start()
+        if self._health_port:
+            self._health = HealthServer(self, self._health_port)
+            await self._health.start()
+        self._started_at = utcnow()
+        self._started = True
+
+    async def stop(self) -> None:
+        self.request_stop()
+        if self._health is not None:
+            await self._health.stop()
+            self._health = None
+        if self._producer is not None:
+            with contextlib.suppress(Exception):
+                await self._producer.flush()
+            if self._owns_producer:
+                with contextlib.suppress(Exception):
+                    await self._producer.stop()
+        if self._consumer is not None:
+            with contextlib.suppress(Exception):
+                await self._consumer.stop()
+        self._started = False
+
+    def _install_signal_handlers(self) -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, self.request_stop)
+            except (NotImplementedError, RuntimeError, ValueError):
+                with contextlib.suppress(Exception):
+                    signal.signal(sig, lambda *_: self.request_stop())
+
+    async def run(self) -> None:
+        """Consume until SIGTERM/SIGINT, then drain and close cleanly."""
+        await self.start()
+        if self._install_signals:
+            self._install_signal_handlers()
+        if self._stop_event is None:
+            self._stop_event = asyncio.Event()
+        self.log.info(
+            "worker_started",
+            worker=self.name,
+            topics=list(self.topics),
+            group_id=self.group_id,
+            bootstrap_servers=self.settings.kafka_bootstrap_servers,
+        )
+        try:
+            while not self.stopping:
+                await self.poll_once()
+        except asyncio.CancelledError:
+            raise
+        finally:
+            with contextlib.suppress(Exception):
+                await self.stop()
+            self.log.info(
+                "worker_stopped",
+                worker=self.name,
+                messages_processed=self._messages_processed,
+                messages_dlq=self._messages_dlq,
+            )
+
+    # -- polling -----------------------------------------------------------
+    async def poll_once(self) -> int:
+        if self._consumer is None:
+            raise RuntimeError(f"{self.name}: consumer is not initialised")
+        batches = await self._consumer.getmany(
+            timeout_ms=self.poll_timeout_ms,
+            max_records=self.max_poll_records,
+        )
+        if not batches:
+            return 0
+        await self._drain(batches)
+        return sum(len(messages) for messages in batches.values())
+
+    async def _drain(self, batches: Mapping[Any, Sequence[Any]]) -> None:
+        """Process a poll batch with prefix-only offset commits."""
+        pending: dict[Any, int] = {}
+        stop_after_batch = False
+        for tp, messages in batches.items():
+            for message in messages:
+                if self.stopping:
+                    # Graceful drain: do not start new messages. Uncommitted
+                    # offsets are redelivered after rebalance.
+                    stop_after_batch = True
+                    break
+                ctx = self._context(message)
+                committed = await self._process(ctx)
+                if committed:
+                    pending[topic_partition(ctx.topic, ctx.partition)] = ctx.offset + 1
+                else:
+                    # DLQ publish failed: keep the message uncommitted and
+                    # hand its offset back so the batch can be replayed.
+                    with contextlib.suppress(Exception):
+                        await self._consumer.seek(
+                            topic_partition(ctx.topic, ctx.partition), ctx.offset
+                        )
+                    stop_after_batch = True
+                    break
+            if stop_after_batch:
+                break
+        if pending:
+            try:
+                await self._consumer.commit(
+                    {
+                        tp: offset_and_metadata(offset)
+                        for tp, offset in pending.items()
+                    }
+                )
+            except Exception as exc:  # commit failure => at-least-once replay
+                self.log.error(
+                    "offset_commit_failed", worker=self.name, error=str(exc)
+                )
+                self.metrics.inc(
+                    "hoh_kafka_commit_failures_total", {"worker": self.name}
+                )
+
+    # -- message handling --------------------------------------------------
+    def _context(self, message: Any) -> MessageContext:
+        headers = decode_headers(getattr(message, "headers", None))
+        key = getattr(message, "key", None)
+        if isinstance(key, bytes):
+            key = key.decode("utf-8", "replace")
+        return MessageContext(
+            topic=message.topic,
+            partition=int(message.partition),
+            offset=int(message.offset),
+            key=key,
+            headers=headers,
+            correlation_id=(
+                ensure_uuid(headers[DEFAULT_CORRELATION_HEADER])
+                if headers.get(DEFAULT_CORRELATION_HEADER)
+                else None
+            ),
+            timestamp=getattr(message, "timestamp", None),
+            raw_value=getattr(message, "value", None),
+        )
+
+    @staticmethod
+    def _is_retryable(exc: BaseException) -> bool:
+        if isinstance(exc, (NonRetryableError, json.JSONDecodeError, UnicodeDecodeError)):
+            return False
+        try:
+            from pydantic import ValidationError
+
+            if isinstance(exc, ValidationError):
+                return False
+        except Exception:
+            pass
+        return True
+
+    async def _process(self, ctx: MessageContext) -> bool:
+        """Return ``True`` when the message offset may be committed."""
+        started = time.perf_counter()
+        log = self.log.bind(
+            topic=ctx.topic, partition=ctx.partition, offset=ctx.offset
+        ) if hasattr(self.log, "bind") else self.log
+        token = bind_correlation_id(ctx.correlation_id)
+        try:
+            try:
+                value = decode_value(ctx.raw_value)
+            except Exception as exc:
+                self.metrics.inc(
+                    "hoh_kafka_messages_total",
+                    {"worker": self.name, "topic": ctx.topic, "status": "poison"},
+                )
+                return await self._route_to_dlq(ctx, exc, attempts=0, log=log)
+            if ctx.correlation_id is None and isinstance(value, Mapping):
+                candidate = value.get("correlation_id")
+                if candidate:
+                    ctx.correlation_id = ensure_uuid(candidate)
+                    release_correlation_id(token)
+                    token = bind_correlation_id(ctx.correlation_id)
+            attempts = 0
+            last_error: BaseException | None = None
+            while attempts < self.retry.attempts:
+                attempts += 1
+                try:
+                    await self.handle(ctx, value)
+                    elapsed = time.perf_counter() - started
+                    self._messages_processed += 1
+                    self.metrics.inc(
+                        "hoh_kafka_messages_total",
+                        {"worker": self.name, "topic": ctx.topic, "status": "processed"},
+                    )
+                    self.metrics.observe(
+                        "hoh_kafka_processing_seconds",
+                        elapsed,
+                        {"worker": self.name, "topic": ctx.topic},
+                    )
+                    log.info("message_processed", attempts=attempts, duration_ms=round(elapsed * 1000, 2))
+                    return True
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - worker isolation boundary
+                    last_error = exc
+                    retryable = self._is_retryable(exc)
+                    log.warning(
+                        "message_handler_failed",
+                        attempt=attempts,
+                        retryable=retryable,
+                        error_type=type(exc).__name__,
+                        error=str(exc),
+                    )
+                    self.metrics.inc(
+                        "hoh_kafka_handler_failures_total",
+                        {
+                            "worker": self.name,
+                            "topic": ctx.topic,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+                    if not retryable or attempts >= self.retry.attempts:
+                        break
+                    delay = self.retry.delay_for(attempts)
+                    stale_token = token
+                    if delay:
+                        await asyncio.sleep(delay)
+                    token = stale_token
+            assert last_error is not None
+            self.metrics.inc(
+                "hoh_kafka_messages_total",
+                {"worker": self.name, "topic": ctx.topic, "status": "dead_letter"},
+            )
+            return await self._route_to_dlq(
+                ctx, last_error, attempts=attempts, log=log
+            )
+        finally:
+            release_correlation_id(token)
+
+    async def _route_to_dlq(
+        self,
+        ctx: MessageContext,
+        exc: BaseException,
+        *,
+        attempts: int,
+        log: Any | None = None,
+    ) -> bool:
+        """Publish a ``DLQEnvelope``; return ``True`` only when it succeeded."""
+        log = log or self.log
+        customer_key = ctx.customer_key
+        if customer_key is None:
+            with contextlib.suppress(Exception):
+                parsed = decode_value(ctx.raw_value)
+                if isinstance(parsed, Mapping):
+                    customer_key = parsed.get("customer_id")
+                    record = parsed.get("record")
+                    if not customer_key and isinstance(record, Mapping):
+                        customer_key = record.get("customer_id")
+        raw_text = (
+            ctx.raw_value.decode("utf-8", "replace")
+            if isinstance(ctx.raw_value, bytes)
+            else str(ctx.raw_value or "")
+        )
+        fields: dict[str, Any] = {
+            "event_id": _deps.new_id(),
+            "correlation_id": ensure_uuid(ctx.correlation_id or _deps.new_id()),
+            "failed_at": utcnow(),
+            "source_topic": ctx.topic,
+            "partition": ctx.partition,
+            "offset": ctx.offset,
+            "retry_count": int(attempts),
+            "error_type": type(exc).__name__ or "Exception",
+            "error_message": (str(exc) or type(exc).__name__)[:4000],
+            "raw_payload": (raw_text or "<empty>")[:65536],
+        }
+        try:
+            envelope: Any = getattr(
+                _deps.get_events_module(), "DLQEnvelope", None
+            )
+            payload = envelope(**fields) if envelope is not None else fields
+        except Exception:
+            payload = fields
+        try:
+            await self._producer.send(
+                self.settings.dlq_topic,
+                value=serialize_value(payload),
+                key=(
+                    customer_key.encode("utf-8")
+                    if isinstance(customer_key, str)
+                    else customer_key
+                ),
+                headers=build_headers(
+                    ensure_uuid(ctx.correlation_id),
+                    "predelinquency.dlq",
+                    self.settings.schema_version,
+                    extra={"source_topic": ctx.topic},
+                ),
+            )
+        except Exception as dlq_exc:  # noqa: BLE001
+            log.error(
+                "dlq_publish_failed",
+                source_topic=ctx.topic,
+                offset=ctx.offset,
+                error=str(dlq_exc),
+            )
+            self.metrics.inc(
+                "hoh_kafka_dlq_publish_failures_total",
+                {"worker": self.name, "topic": ctx.topic},
+            )
+            return False
+        self._messages_dlq += 1
+        self.metrics.inc(
+            "hoh_kafka_dlq_total",
+            {"worker": self.name, "topic": ctx.topic},
+        )
+        log.error(
+            "message_dead_lettered",
+            retry_count=attempts,
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+        return True
+
+    async def send_event(
+        self,
+        topic: str,
+        event: Any,
+        *,
+        key: str | None = None,
+        correlation_id: str | None = None,
+        event_type: str | None = None,
+    ) -> Any:
+        """Produce an event with standard headers via the injected producer."""
+        payload = serialize_value(event)
+        headers = build_headers(
+            ensure_uuid(correlation_id or current_correlation_id()),
+            event_type,
+            self.settings.schema_version,
+        )
+        key_bytes = key.encode("utf-8") if isinstance(key, str) else key
+        return await self._producer.send(
+            topic, value=payload, key=key_bytes, headers=headers
+        )
+
+    @abc.abstractmethod
+    async def handle(self, ctx: MessageContext, value: Any) -> None:
+        """Process one decoded message; raise to trigger retry/DLQ semantics."""
+        raise NotImplementedError
+
+
+
+_PRODUCER_SINGLETON: Any | None = None
+
+
+def get_producer() -> IdempotentProducer:
+    """Return the process-wide producer singleton (started lazily on first send)."""
+    global _PRODUCER_SINGLETON
+    if _PRODUCER_SINGLETON is None:
+        _PRODUCER_SINGLETON = IdempotentProducer()
+    return _PRODUCER_SINGLETON
+
+
+def reset_producer() -> None:
+    """Drop the cached producer (tests / shutdown)."""
+    global _PRODUCER_SINGLETON
+    _PRODUCER_SINGLETON = None

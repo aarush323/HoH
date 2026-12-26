@@ -1,0 +1,505 @@
+# Early Signal (HoH v2) — Enterprise Low-Level Design (LLD)
+
+> **Purpose:** Exact module layout, database schemas (PostgreSQL + Cassandra), Kafka event envelopes, ML transplant contracts, LangGraph state/tools/interrupt contracts, WebSocket voice protocol, REST API spec, and React UI/UX component architecture. Every DeepSeek swarm worker implements strictly against the contracts defined in this document.
+
+---
+
+## 1. Target Repository Structure & Legacy Cleanup
+
+### Target Directory Tree
+```text
+HoH/
+├── docker-compose.yml                 # KRaft Kafka, Cassandra 4.1, Postgres 16, Redis 7.2, migrator, api, 3 workers, frontend
+├── Dockerfile.backend                 # Non-root Python 3.12 slim, pinned deps, no CSV baked in
+├── Dockerfile.frontend                # Multi-stage Node 22 build -> Nginx Alpine reverse proxy
+├── nginx/default.conf                 # Static SPA + /api (SSE buffering off) + /ws (WebSocket upgrade)
+├── pyproject.toml / requirements.txt  # Pinned versions (incl. optional twilio, langgraph-checkpoint-postgres, silero-vad)
+├── .env.example                       # Complete documented env vars (zero hardcoded secrets)
+├── scripts/
+│   ├── train_ews.py                   # Ported from delinquency-ews: reproducible train/eval/calibration/figures
+│   ├── migrate.py                     # One-shot entrypoint: Alembic PG + Cassandra CQL + Kafka KRaft topics + seed RBAC users
+│   └── replay_producer.py             # Configurable Kafka replay producer (env broker, atomic SADD dedup, rate control)
+├── artifacts/                         # Versioned EWS bundle (bundle.joblib, lgb_model.txt, seq_model.pt)
+├── reports/
+│   └── metrics.json                   # Holdout AUC-ROC, AUC-PR, Brier, ECE, reliability bins, ablations
+├── src/
+│   ├── core/
+│   │   ├── config.py                  # Pydantic Settings (PG, Cassandra, Kafka, Redis, JWT, LLM, CORS, DEMO_MODE)
+│   │   ├── logging.py                 # structlog JSON + correlation_id contextvar
+│   │   └── metrics.py                 # Prometheus counters/histograms
+│   ├── domain/
+│   │   ├── enums.py                   # RiskTier, Channel, InterventionStatus, StressType, InterventionMethod, Role
+│   │   ├── schemas.py                 # Canonical 46-col TelemetryRecord, ScoreResult, Attribution, CaseBrief, VoiceSummary
+│   │   ├── events.py                  # Kafka envelopes: TelemetryEvent, RiskScoredEvent, InterventionEvent, DLQEnvelope
+│   │   └── policy.py                  # Deterministic PolicyEngine (compliance hard-stops, eligibility, ranking, channel routing)
+│   ├── storage/
+│   │   ├── postgres/
+│   │   │   ├── engine.py              # Async + Sync SQLAlchemy pools (pool_pre_ping, pool_recycle, timeouts)
+│   │   │   ├── migrations/            # Alembic migrations (001_initial_schema.py)
+│   │   │   └── repos/
+│   │   │       ├── users.py           # RBAC users + password hashing
+│   │   │       ├── customers.py       # Customers + compliance flags + paginated watchlist
+│   │   │       ├── predictions.py     # Model predictions + SHAP explanations (upsert by customer_id, observation_week)
+│   │   │       ├── interventions.py   # Unified atomic state machine + audit_events
+│   │   │       ├── voice.py           # Voice sessions + turn metrics + transcripts
+│   │   │       └── dashboard.py       # Real SQL KPIs, shock breakdown, risk trends (zero fake constants)
+│   │   ├── cassandra/
+│   │   │   ├── migrations/001_init.cql # DESC-clustered time-series schema
+│   │   │   └── store.py               # Process-wide singleton session + prepared statements (zero DDL at runtime)
+│   │   └── redis/
+│   │       └── client.py              # Async redis client (Pub/Sub SSE, versioned cache, atomic SADD/locks, socket timeouts)
+│   ├── ml/
+│   │   ├── ews/                       # Transplanted from prathameshk421/delinquency-ews/src/ews/
+│   │   │   ├── config.py
+│   │   │   ├── data.py
+│   │   │   ├── features.py
+│   │   │   ├── tabular.py
+│   │   │   ├── sequence.py
+│   │   │   ├── stacking.py
+│   │   │   ├── prefilter.py
+│   │   │   ├── explain.py
+│   │   │   ├── metrics.py
+│   │   │   └── inference.py
+│   │   ├── service.py                 # ScorerService: CassandraHistoryAdapter + What-If + startup assertions
+│   │   └── txn_intelligence/
+│   │       ├── classifier.py          # Fixed keywords (longest-match), LRU/Redis cache, batched async LLM
+│   │       ├── aggregator.py          # Fixed weekly-average velocity math -> canonical EWS behavioral feature keys
+│   │       └── sample_profiles.json   # Extracted fixture data (no 524-line Python literal)
+│   ├── agentic/
+│   │   ├── llm_gateway.py             # Structured output (Pydantic), retries, timeouts, Groq -> Cerebras -> Template fallback
+│   │   ├── tools.py                   # Read-only tools: get_customer_history, get_score_explanation, simulate_relief_what_if
+│   │   ├── state.py                   # Typed CaseState (consistent snake_case)
+│   │   ├── graph.py                   # LangGraph + AsyncPostgresSaver checkpointer + native interrupt() HITL resume
+│   │   └── executors/
+│   │       ├── base.py                # ChannelExecutor protocol + idempotency key
+│   │       ├── whatsapp.py            # Twilio WhatsApp adapter (optional import guard, delivery SID persistence)
+│   │       └── email.py               # SMTP/Resend adapter or explicit SIMULATED status
+│   ├── voice/
+│   │   ├── protocol.py                # Pydantic WebSocket client/server frame schemas
+│   │   ├── vad.py                     # Silero/WebRTC VAD with adaptive noise floor + max-silence timeout
+│   │   ├── asr.py                     # In-memory BytesIO Groq whisper-large-v3-turbo + fixed quality_check
+│   │   ├── tts.py                     # Sentence-chunked streaming TTS (Edge-TTS / Cartesia / Deepgram)
+│   │   ├── state_machine.py           # Unified dialogue stages, full (agent+user) history, fixed escalate/turn count
+│   │   ├── guardrails.py              # Injection isolation, allowlisted facts, single-regen on violation
+│   │   ├── session.py                 # Per-call VoiceSession (zero globals, barge-in cancellation, latency telemetry)
+│   │   └── twilio_adapter.py          # Clean TwilioMediaStreamsAdapter sharing VoiceSession
+│   ├── streaming/
+│   │   ├── kafka_base.py              # Idempotent Kafka producer, manual-commit consumer base, retry + DLQ publisher
+│   │   ├── scoring_worker.py          # telemetry.weekly.raw -> Cassandra + EWS + PG -> risk.scored + Redis PubSub
+│   │   ├── agent_worker.py            # risk.scored -> PolicyEngine + LangGraph interrupt() -> interventions.events
+│   │   └── dispatch_worker.py         # interventions.events (APPROVED) -> ChannelExecutor -> PG + Redis PubSub
+│   └── api/
+│       ├── main.py                    # FastAPI app + Lifespan + CORS + Prometheus + error handlers
+│       ├── auth.py                    # JWT HS256/RS256 + RBAC dependency (require_role(Role.APPROVER))
+│       ├── sse.py                     # Async Redis Pub/Sub SSE hub (bounded clients, heartbeat, 0 DB queries per tick)
+│       └── routes/
+│           ├── health.py              # /api/health, /api/ready, /metrics
+│           ├── auth.py                # /api/auth/login, /api/auth/refresh, /api/auth/me
+│           ├── ingest.py              # /api/ingest, /api/stream/replay, /api/stream (SSE)
+│           ├── dashboard.py           # /api/dashboard/stats, /shocks, /trends, /models/report
+│           ├── customers.py           # /api/customers, /api/customers/{id}, /journey, /score/what-if, /transactions/analyze
+│           ├── approvals.py           # /api/approvals, /approve (resumes LangGraph), /reject, /retry, /audit
+│           └── voice.py               # POST /api/voice/sessions, POST /end, WS /ws/voice/{session_id}
+├── frontend/
+│   ├── src/
+│   │   ├── api/                       # Typed fetch client + ApiError + React Query hooks
+│   │   ├── auth/                      # AuthContext + RBAC route guard + Login modal/page
+│   │   ├── realtime/                  # Single LiveStreamContext (SSE) + useVoiceSocket (AudioWorklet + Web Audio)
+│   │   ├── styles/tokens.css          # Enterprise fintech light/dark tokens, tabular-nums, reduced-motion
+│   │   ├── components/                # AppShell, TopNav, MobileDrawer, RiskBadge, ShapWaterfall, AttentionChart, ConfirmModal
+│   │   └── pages/
+│   │       ├── LiveOps.tsx            # / — Live Kafka->EWS->Agent stream + 11-stage trace + real shock alerts
+│   │       ├── Watchlist.tsx          # /watchlist — Real KPIs + paginated/sortable risk table + geo/shock filters
+│   │       ├── Customer360.tsx        # /customers/:id — Risk & Explainability | What-If | Agentic Case & Journey | Txn Intel
+│   │       ├── Approvals.tsx          # /approvals — HITL Queue (all statuses) + editable copy + Outreach Audit tab
+│   │       ├── VoiceStudio.tsx        # /voice/:sessionId — Browser mic/AudioWorklet + waveform + barge-in + text fallback
+│   │       └── ModelReport.tsx        # /models — ROC/PR, Reliability/ECE, AUC-by-week, Prefilter vs Cascade ablations
+└── tests/
+    ├── unit/                          # Policy, EWS alignment, txn_intelligence velocity/keywords, voice state machine
+    └── integration/                   # Atomic approval race, Kafka DLQ, Cassandra DESC window, LangGraph interrupt/resume, WS voice
+```
+
+### Legacy Files to Delete (After Migration)
+- `temp_user_audio.wav` (tracked audio artifact)
+- `pipeline/postgre_schema.sql`, `pipeline/cassandra_schema.cql`, `pipeline/consumer.py`, `pipeline/producer.py`
+- `db/queries.py`, `db/postgres.py`, `db/cassandra_component.py`, `db/redis_client.py`
+- `app/api.py`, `app/main.py`, `app/ml_engine.py`, `app/executor.py`, `app/llm.py`
+- `graph/nodes.py`, `graph/state.py`, `graph/channel_dispatch.py`, `graph/__init__.py`
+- `voice_agent/` (entire old `sounddevice`/`pygame` package including dead `stages.py`, `respond.py`, `emitter.py`)
+- `txn_intelligence/engine.py`
+- `frontend/src/pages/` legacy 12 files (`Landing.tsx`, `Dashboard.tsx`, `LiveFeed.tsx`, `PortfolioInsights.tsx`, `CustomerDetailDashboard.tsx`, `Journey.tsx`, `BehaviouralFeatures.tsx`, `ShockEvents.tsx`, `Outreach.tsx`, `IngestionStream.tsx`, `ApprovalQueue.tsx`, `VoiceCall.tsx`) & `frontend/src/components/PipelineBox.tsx`
+
+---
+
+## 2. Shared Domain Contracts (`src/domain/`)
+
+### 2.1 Canonical Enums (`src/domain/enums.py`)
+```python
+class RiskTier(str, Enum):
+    HIGH = "High"
+    MEDIUM = "Medium"
+    LOW = "Low"
+
+class Channel(str, Enum):
+    VOICE = "voice"
+    WHATSAPP = "whatsapp"
+    EMAIL = "email"
+    NONE = "none"
+
+class InterventionStatus(str, Enum):
+    PENDING_APPROVAL = "PENDING_APPROVAL"
+    APPROVED = "APPROVED"
+    IN_PROGRESS = "IN_PROGRESS"
+    EXECUTED = "EXECUTED"
+    FAILED = "FAILED"
+    REJECTED = "REJECTED"
+    HARD_STOPPED = "HARD_STOPPED"
+
+class StressType(str, Enum):
+    INCOME_SHOCK = "income_shock"
+    OVERSPENDING = "overspending"
+    STRUCTURAL = "structural"
+    DEBT_OVERLOAD = "debt_overload"
+
+class InterventionMethod(str, Enum):
+    PAYMENT_HOLIDAY = "payment_holiday"
+    RESTRUCTURING = "restructuring"
+    FINANCIAL_COUNSELING = "financial_counseling"
+    RM_CALL = "rm_call"
+    MONITOR_ONLY = "monitor_only"
+
+class Role(str, Enum):
+    ANALYST = "ANALYST"
+    APPROVER = "APPROVER"
+    ADMIN = "ADMIN"
+```
+
+### 2.2 Kafka Event Envelopes (`src/domain/events.py`)
+All Kafka messages are UTF-8 JSON with headers `correlation_id`, `schema_version`, `event_type`, and partition key `customer_id.encode()`.
+
+| Topic | Partition Key | Schema (`Pydantic v2`) | Retention / Partitions |
+|---|---|---|---|
+| `telemetry.weekly.raw` | `customer_id` | `TelemetryEvent(event_id, correlation_id, ingested_at, record: TelemetryRecord46)` | 6 partitions, 7d retention |
+| `risk.scored` | `customer_id` | `RiskScoredEvent(event_id, correlation_id, scored_at, prediction_id, customer_id, observation_week, week_idx, risk_score, risk_tier, lgb_prob, gru_prob, model_version, top_factors, fired_rules)` | 6 partitions, 7d retention |
+| `interventions.events` | `customer_id` | `InterventionEvent(event_id, correlation_id, occurred_at, intervention_id, customer_id, observation_week, status, channel, method, actor_id, idempotency_key)` | 6 partitions, 30d retention |
+| `predelinquency.dlq` | `customer_id` | `DLQEnvelope(event_id, correlation_id, failed_at, source_topic, partition, offset, retry_count, error_type, error_message, raw_payload)` | 3 partitions, 30d retention |
+
+---
+
+## 3. Cassandra Time-Series Feature Store LLD (`src/storage/cassandra/`)
+
+### 3.1 Migration DDL (`migrations/001_init.cql`)
+- **Critical Fix:** `CLUSTERING ORDER BY (observation_week DESC)` so `SELECT ... WHERE customer_id = ? LIMIT 12` executes an **O(1) single-partition seek** returning the **12 most recent weeks**, never the oldest!
+- **Type Parity:** All floating columns use `double` (100% compatible with Python `float`, no `DECIMAL` serialization mismatch).
+
+```cql
+CREATE KEYSPACE IF NOT EXISTS predelinquency
+WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};
+-- Production override via env/Helm: NetworkTopologyStrategy, RF=3
+
+CREATE TABLE IF NOT EXISTS predelinquency.weekly_feature_snapshots (
+    customer_id text,
+    observation_week date,
+    week_idx int,
+    -- Static / contract snapshot
+    age int,
+    customer_segment text,
+    geography_zone text,
+    product_type text,
+    account_vintage_months int,
+    emi_to_income_ratio double,
+    monthly_income_inr double,
+    emi_amount_inr double,
+    -- 34 behavioural telemetry columns (exact 1:1 match with delinquency-ews config.BEHAVIOURAL)
+    salary_delay_days double,
+    salary_drop_pct double,
+    avg_daily_balance_inr double,
+    balance_trend_pct double,
+    net_cashflow_ratio double,
+    savings_drawdown_pct double,
+    savings_withdrawal_count int,
+    utility_payment_delay_days double,
+    num_bills_paid_late_last_4w int,
+    discretionary_spend_inr double,
+    discretionary_vs_4w_avg_pct double,
+    gambling_lottery_spend_inr double,
+    gambling_4w_change_pct double,
+    upi_to_lending_apps_count int,
+    upi_to_lending_apps_amount_inr double,
+    atm_vs_4w_avg_pct double,
+    auto_debit_failures int,
+    credit_card_utilization_pct double,
+    credit_inquiries_last_30d int,
+    paying_minimum_only_flag int,
+    mobile_app_logins int,
+    financial_stress_queries int,
+    customer_service_calls int,
+    emi_due_this_week int,
+    available_funds_inr double,
+    emi_paid_flag int,
+    emi_bounced_flag int,
+    missed_emi_count_rolling int,
+    balance_velocity double,
+    salary_delay_delta double,
+    discretionary_velocity double,
+    upi_lending_delta double,
+    savings_drawdown_velocity double,
+    external_shock_flag int,
+    shock_type text,
+    ingested_at timestamp,
+    PRIMARY KEY ((customer_id), observation_week)
+) WITH CLUSTERING ORDER BY (observation_week DESC);
+
+CREATE TABLE IF NOT EXISTS predelinquency.score_traces_by_customer (
+    customer_id text,
+    observation_week date,
+    scored_at timestamp,
+    model_version text,
+    total_ms double,
+    stages_json text,
+    attention_weights_json text,
+    PRIMARY KEY ((customer_id), observation_week, scored_at)
+) WITH CLUSTERING ORDER BY (observation_week DESC, scored_at DESC)
+  AND default_time_to_live = 7776000; -- 90 days
+
+CREATE TABLE IF NOT EXISTS predelinquency.raw_transactions_by_customer (
+    customer_id text,
+    txn_timestamp timestamp,
+    txn_id text,
+    merchant text,
+    mcc text,
+    amount_inr double,
+    category text,
+    classification_source text,
+    confidence double,
+    PRIMARY KEY ((customer_id), txn_timestamp, txn_id)
+) WITH CLUSTERING ORDER BY (txn_timestamp DESC, txn_id ASC);
+```
+
+### 3.2 `CassandraStore` Singleton (`src/storage/cassandra/store.py`)
+- Initialized **once** in process lifespan (`Cluster(contact_points, port=settings.cassandra_port, load_balancing_policy=DCAwareRoundRobinPolicy())`).
+- **Zero DDL at runtime** (migrations only run in `scripts/migrate.py`).
+- All queries use **prepared statements** (`session.prepare(...)`) with bound parameters — **zero f-string CQL**.
+- `fetch_latest_window(customer_id: str, up_to_week: date | None = None, limit: int = 12) -> pd.DataFrame`:
+  - Uses `WHERE customer_id = ? AND observation_week <= ? LIMIT ?` (causal: strictly `<= target_week`!) and reverses the resulting rows into chronological `ASC` order before handing to `ews.features`.
+
+---
+
+## 4. PostgreSQL OLTP Schema & Atomic State Machine (`src/storage/postgres/`)
+
+### 4.1 Core Tables (`migrations/versions/001_initial_schema.py`)
+- **`users`**: `id UUID PK`, `email UNIQUE`, `password_hash`, `full_name`, `role VARCHAR(20) CHECK (role IN ('ANALYST','APPROVER','ADMIN'))`, `is_active BOOL`, `created_at TIMESTAMPTZ`.
+- **`customers`**: `customer_id VARCHAR(32) PK`, `full_name`, `phone_e164`, `email`, `age`, `customer_segment`, `geography_zone`, `product_type`, `account_vintage_months`, `monthly_income_inr NUMERIC(14,2)`, `emi_amount_inr NUMERIC(14,2)`, `loan_amount_inr NUMERIC(14,2)`, `emi_to_income_ratio DOUBLE PRECISION`, **real compliance columns** (`fraud_flag BOOL NOT NULL DEFAULT FALSE`, `legal_npa_flag BOOL NOT NULL DEFAULT FALSE`, `existing_restructuring BOOL NOT NULL DEFAULT FALSE`, `kyc_lapsed BOOL NOT NULL DEFAULT FALSE`), `latest_week DATE`, `latest_risk_score DOUBLE PRECISION`, `latest_risk_tier VARCHAR(16)`, `latest_shock_type VARCHAR(64)`, `updated_at TIMESTAMPTZ`.
+  - *Denormalized latest-risk columns* updated atomically inside the `scoring_worker` transaction eliminate expensive correlated subqueries on Watchlist/Dashboard reads!
+- **`model_predictions`**: `id BIGSERIAL PK`, `customer_id FK`, `observation_week DATE`, `week_idx INT`, `model_version VARCHAR(64)`, `risk_score DOUBLE PRECISION`, `risk_tier VARCHAR(16)`, `lgb_prob DOUBLE PRECISION`, `gru_prob DOUBLE PRECISION`, `meta_raw_prob DOUBLE PRECISION`, `fired_rules JSONB`, `top_factors JSONB`, `attention_weights JSONB`, `predicted_at TIMESTAMPTZ`.
+  - `UNIQUE (customer_id, observation_week, model_version)` → idempotent `ON CONFLICT DO UPDATE`.
+  - Index: `(customer_id, observation_week DESC, predicted_at DESC)` and `(risk_tier, predicted_at DESC)`.
+- **`interventions`** *(Unified single table — replaces split `interventions` + `pending_interventions`)*:
+  - `id BIGSERIAL PK`, `customer_id FK`, `observation_week DATE`, `prediction_id BIGINT FK`, `graph_thread_id VARCHAR(128)`, `status VARCHAR(24) CHECK (...)`, `stress_type VARCHAR(32)`, `severity VARCHAR(16)`, `stress_narrative TEXT`, `recommended_method VARCHAR(32)`, `eligible_methods JSONB`, `channel VARCHAR(16)`, `outreach_message TEXT`, `message_tone VARCHAR(32)`, `counterfactual_risk_before DOUBLE PRECISION`, `counterfactual_risk_after DOUBLE PRECISION`, `counterfactual_summary TEXT`, `hard_stop_reason TEXT`, `idempotency_key VARCHAR(128) UNIQUE`, `provider_message_id VARCHAR(128)`, `last_error TEXT`, `approved_by UUID FK users(id)`, `approved_at TIMESTAMPTZ`, `rejected_by UUID FK users(id)`, `rejected_at TIMESTAMPTZ`, `rejection_reason TEXT`, `executed_at TIMESTAMPTZ`, `created_at TIMESTAMPTZ`, `updated_at TIMESTAMPTZ`.
+  - `UNIQUE (customer_id, observation_week)`: Upsert guard **`WHERE interventions.status IN ('PENDING_APPROVAL')`** so re-scoring NEVER resurrects `APPROVED`, `IN_PROGRESS`, `EXECUTED`, or `REJECTED` cases!
+- **`voice_sessions`**: `session_id UUID PK`, `intervention_id BIGINT FK`, `customer_id FK`, `status VARCHAR(24)` (`ACTIVE`, `COMPLETED`, `FAILED`, `CANCELLED`), `outcome VARCHAR(32)`, `escalate BOOL`, `turns_taken INT`, `max_turns INT NOT NULL DEFAULT 6` (CHECK 1..20, persisted from `POST /api/voice/sessions`), `duration_sec DOUBLE PRECISION`, `avg_asr_ms DOUBLE PRECISION`, `avg_llm_ms DOUBLE PRECISION`, `avg_tts_ms DOUBLE PRECISION`, `transcript JSONB`, `started_at TIMESTAMPTZ`, `ended_at TIMESTAMPTZ`.
+- **`audit_events`**: Append-only immutable audit log (`id BIGSERIAL PK`, `correlation_id UUID`, `entity_type`, `entity_id`, `action`, `actor_id UUID`, `actor_role`, `payload JSONB`, `created_at TIMESTAMPTZ`).
+- **LangGraph Checkpointer Tables:** Created via `AsyncPostgresSaver.setup()` in `scripts/migrate.py`.
+
+### 4.2 Atomic State Transitions (`src/storage/postgres/repos/interventions.py`)
+Every transition uses conditional `UPDATE ... WHERE id = :id AND status = ANY(:allowed) RETURNING *` + inserts an `audit_events` row in the **same transaction**:
+- `PENDING_APPROVAL → APPROVED` (by `APPROVER`/`ADMIN`; allows optional edited `outreach_message`/`recommended_method`)
+- `PENDING_APPROVAL → REJECTED` (by `APPROVER`/`ADMIN`; requires `rejection_reason`)
+- `APPROVED → IN_PROGRESS` (when Dispatch Worker claims non-voice OR `POST /api/voice/sessions` starts voice)
+- `IN_PROGRESS → EXECUTED` (ONLY when adapter returns `executed=True` or voice call completes normally)
+- `IN_PROGRESS → FAILED` (on provider error, timeout, or WS crash; stores `last_error`)
+- `FAILED → APPROVED` (explicit operator Retry endpoint)
+
+---
+
+## 5. ML Engine Transplant LLD (`src/ml/`)
+
+### 5.1 Direct Port from `prathameshk421/delinquency-ews`
+Port `src/ews/{config,data,features,tabular,sequence,stacking,prefilter,explain,metrics,inference}.py` into `src/ml/ews/` and `scripts/train.py` into `scripts/train_ews.py`:
+- **Environment Guards:** Set `OMP_NUM_THREADS=1` before importing `lightgbm`/`torch` to prevent OpenMP thread deadlock.
+- **Startup Integrity Assertions (`ScorerService.__init__`):**
+  1. Verify `bundle.joblib`, `lgb_model.txt`, `seq_model.pt` exist (raise hard 503 if missing unless `DEMO_MODE=true`).
+  2. Assert `list(bundle["scaler"].cols) == ews.config.SEQ_COLS` and `set(bundle["tab_cols"])` matches `booster.feature_name()`.
+  3. Cache `booster`, `AttnGRU` (strictly `.eval()` forever), `scaler`, `codec`, `meta_model`, `calibrator`, and cost-based thresholds (`medium_thr`, `high_thr`) as process singletons.
+- **Live Cassandra Adapter (`ScorerService.score_customer_week`):**
+  - Input: `customer_id`, `observation_week`, optional `overrides: dict[str, float]`, `explain_seq: bool = True`.
+  - Reads causal history (`<= observation_week`, max 12 weeks) from `CassandraStore.fetch_latest_window(...)`.
+  - Runs the exact `ews.features.add_trend_features` → `codec.transform` → `prefilter` audit → LightGBM (`pred_contrib=True` TreeSHAP) → `build_windows` → `AttnGRU` (+ `integrated_gradients` when `explain_seq=True`) → history-aware `meta_features` + `meta_model` → `calibrator.predict` → cost-based tier assignment (`Low` / `Medium` / `High`).
+  - Returns `ScoreResult` containing calibrated probability, tier, `lgb_prob`, `gru_prob`, additive merged log-odds drivers, per-week attention weights, fired RBI rules, and the timed 11-stage trace.
+- **Counterfactual What-If API (`ScorerService.simulate_relief`):**
+  - Deterministic relief-to-feature mapping for the Agentic What-If Tool:
+    - `payment_holiday`: `emi_due_this_week=0`, `emi_amount_inr=0`, `net_cashflow_ratio += emi_to_income_ratio`, `available_funds_inr += emi_amount_inr`.
+    - `restructuring` (e.g., 30% EMI cut): `emi_amount_inr *= 0.70`, `emi_to_income_ratio *= 0.70`, `net_cashflow_ratio += 0.30 * emi_to_income_ratio`.
+    - `financial_counseling`: `discretionary_spend_inr *= 0.75`, `upi_to_lending_apps_count = 0`, `gambling_lottery_spend_inr = 0`.
+  - Calls `score_customer_week(..., overrides=delta, explain_seq=False)` in `<30ms` and returns `(risk_before, risk_after, risk_delta_pct, new_tier)`.
+
+### 5.2 Refactored Transaction Intelligence (`src/ml/txn_intelligence/`)
+- Move the 524-line `SAMPLE_PROFILES` out of code into `sample_profiles.json`.
+- **Classifier (`classifier.py`):**
+  - Normalize all keyword rules to lowercase, sort patterns by length descending (`"swiggy instamart"` always matches before `"swiggy"`), fix typos (`"chanel"`, `"dunzo"`, `"nintendo"`).
+  - Redis/LRU cache `merchant_norm -> (category, confidence)`.
+  - Batch all unknown merchants in a payload into **1 async LLM call** (timeout 10s, Pydantic enum allowlist validation; fallback source labeled `"rule_fallback"`, never `"AI Classification Layer"`).
+  - Eliminate double classification in routes (classify once, pass categorized transactions to aggregator).
+- **Aggregator (`aggregator.py`):**
+  - Fix velocity formula: compare **mean weekly spend (last 4 weeks)** vs **mean weekly spend (prior 8 weeks)** (`(avg_4w - avg_8w) / max(avg_8w, 1.0)` with explicit `is_new_spend` flag when baseline is 0).
+  - Emit exact canonical `ews` behavioral column names (`discretionary_spend_inr`, `discretionary_vs_4w_avg_pct`, `gambling_lottery_spend_inr`, `upi_to_lending_apps_count`, `upi_to_lending_apps_amount_inr`, `savings_drawdown_pct`, etc.) so `/api/customers/{id}/transactions/analyze` feeds straight into `ScorerService.score_customer_week(..., overrides=derived)`!
+
+---
+
+## 6. Agentic Engine & Policy LLD (`src/domain/policy.py` + `src/agentic/`)
+
+### 6.1 Deterministic Policy Engine (`src/domain/policy.py`)
+Pure Python, 100% unit-tested, **zero LLM calls**:
+1. **Compliance Hard-Stops** (read from real Postgres `customers` columns):
+   - `fraud_flag` → `HARD_STOPPED ("Confirmed fraud flag")`
+   - `legal_npa_flag` → `HARD_STOPPED ("Account under legal/NPA proceedings")`
+   - `existing_restructuring` → `HARD_STOPPED ("Active restructuring plan in place")`
+   - `kyc_lapsed` → `HARD_STOPPED ("KYC expired — regulatory outreach hold")`
+2. **Eligibility Matrix**: Maps `(risk_tier, product_type, account_vintage_months, missed_emi_count_rolling)` → ordered `list[InterventionMethod]`.
+3. **Deterministic Channel Policy**:
+   - `RiskTier.HIGH` (calibrated prob ≥ `high_thr`) or (`RiskTier.MEDIUM` + `recommended_method in {RESTRUCTURING, RM_CALL}`) → `Channel.VOICE`
+   - `RiskTier.MEDIUM` → `Channel.WHATSAPP`
+   - `RiskTier.LOW` with fired early-warning rules → `Channel.EMAIL`
+   - Otherwise → `Channel.NONE` (`MONITOR_ONLY`)
+
+### 6.2 LLM Gateway (`src/agentic/llm_gateway.py`)
+- Singleton async clients (`langchain-groq`, `langchain-cerebras`), `timeout=12s`, `max_retries=2` with jittered backoff.
+- Enforces `.with_structured_output(SchemaModel)` (Pydantic v2) — **zero `clean_json` string-splitting anywhere in the repo**.
+- Automatic failover chain: `Groq (llama-3.3-70b-versatile)` → `Cerebras (llama3.1-70b)` → deterministic Jinja/Python template generator (tagging `llm_provider="template_fallback"`).
+
+### 6.3 LangGraph Workflow (`src/agentic/graph.py`)
+Uses **`AsyncPostgresSaver`** checkpointer and native **`langgraph.types.interrupt()`**:
+
+```mermaid
+flowchart LR
+    S((START)) --> P["policy_gate_node\n(Deterministic compliance & eligibility)"]
+    P -->|hard_stop=True| H["persist_hard_stop_node"] --> E((END))
+    P -->|eligible| A["strategist_agent_node\n(Structured LLM + Counterfactual What-If Tool\nSimulate relief options via EWS Scorer)"]
+    A --> D["draft_outreach_node\n(Single structured call: stress_narrative,\nchosen_method, tone, channel_copy)"]
+    D --> I["hitl_approval_node\nPersist PENDING_APPROVAL +\ninterrupt(case_summary)"]
+    I -->|Resume: APPROVED| X["dispatch_handoff_node\nEmit interventions.events or ready Voice"] --> E
+    I -->|Resume: REJECTED| R["record_rejection_node"] --> E
+```
+
+- **Why this is genuinely agentic:**
+  1. `strategist_agent_node` invokes `simulate_relief_what_if(customer_id, method)` across all eligible relief options and compares **actual calibrated risk reduction** from the EWS ensemble (e.g., *"Payment holiday drops 4-week default probability from 81.4% → 29.2% (-52.2pp); financial counseling only drops to 68.1%"*).
+  2. `hitl_approval_node` persists the `PENDING_APPROVAL` row with `graph_thread_id` and pauses via `interrupt()`. When an `APPROVER` hits `POST /api/approvals/{id}/approve`, the API atomically transitions Postgres state and calls `graph.ainvoke(Command(resume={"decision": "APPROVED", "edited_message": ...}), config={"configurable": {"thread_id": graph_thread_id}})`.
+  3. Max **2 LLM calls** (down from 3 redundant blocking calls), fully async, crash-recoverable across container restarts.
+
+---
+
+## 7. Streaming Voice Agent LLD (`src/voice/`)
+
+### 7.1 Session Lifecycle & Security
+- `POST /api/voice/sessions` (`APPROVER` / `ADMIN` JWT required):
+  1. Atomically transitions `interventions`: `APPROVED → IN_PROGRESS` (returns `409 Conflict` if not `APPROVED` or already active — works across multi-worker pods because lock is in Postgres!).
+  2. Inserts `voice_sessions(status='ACTIVE')`, mints short-lived signed `ws_token` (5m TTL, scoped to `session_id`).
+- `WS /ws/voice/{session_id}?token=...`: Validates `ws_token`, instantiates isolated `VoiceSession` object (zero module-level mutable state, zero disk temp files!).
+
+### 7.2 Bidirectional WebSocket Wire Protocol (`src/voice/protocol.py`)
+- **Client → Server:**
+  - **Binary frames:** Raw 16kHz, 16-bit signed LE mono PCM chunks (20–40ms frames from browser `AudioWorklet`).
+  - **JSON control frames:**
+    - `{"type": "text_turn", "text": "..."}` *(accessibility & mic-less testing on identical state machine)*
+    - `{"type": "barge_in"}` *(client manual interrupt)*
+    - `{"type": "hangup"}` *(clean call termination)*
+- **Server → Client:**
+  - **Binary frames:** Chunked TTS audio (MP3/PCM frames) streamed per sentence as LLM tokens complete.
+  - **JSON event frames:**
+    - `{"type": "session_ready", "session_id": "...", "customer_name": "...", "max_turns": 6, "stage": "opening"}`
+    - `{"type": "agent_audio_start", "turn": 1, "text": "..."}` *(emitted BEFORE audio plays, not after!)*
+    - `{"type": "agent_audio_end", "turn": 1}`
+    - `{"type": "audio_clear"}` *(tells browser Web Audio queue to flush immediately on barge-in)*
+    - `{"type": "user_transcript_final", "turn": 1, "text": "...", "asr_ms": 210}`
+    - `{"type": "intent_detected", "turn": 1, "intent": "accept_offer", "stage": "offer_presented"}`
+    - `{"type": "metrics", "turn": 1, "asr_ms": 210, "llm_ms": 340, "tts_first_byte_ms": 190}`
+    - `{"type": "error", "code": "...", "message": "...", "recoverable": true}`
+    - `{"type": "call_ended", "outcome": "accepted_payment_holiday", "escalate": false, "turns_taken": 3, "duration_sec": 42.6}`
+
+### 7.3 Voice Engine Correctness Fixes
+- **VAD (`vad.py`):** Silero VAD (or `webrtcvad`) with adaptive noise floor, 650ms end-of-utterance silence trigger, and **15s max-silence timeout** (prompts once *"Are you still there?"*, ends gracefully on 2nd timeout — never deadlocks).
+- **Barge-In:** While `tts_task` is running, incoming client speech exceeding VAD threshold cancels `tts_task`, emits `audio_clear`, and starts capturing the user's interrupting utterance.
+- **ASR (`asr.py`):** In-memory `io.BytesIO` WAV header + PCM buffer → async Groq `whisper-large-v3-turbo` (supports English + Hinglish auto-detect, removes `"PICT, Aarush, Rahul"` demo prompt).
+- **Fixed `quality_check`:** Explicitly allowlists single-word valid intents (`yes`, `yeah`, `yep`, `no`, `nope`, `ok`, `okay`, `sure`, `haan`, `nahi`, `stop`, `help`, `transfer`) and checks ASR `no_speech_prob` / `avg_logprob` instead of `<2 words`.
+- **Unified State Machine (`state_machine.py`):**
+  - Stages: `opening → offer_presented → clarification_or_tips → closing`.
+  - Keeps **full `(role, content)` conversation history** (both agent & customer turns!).
+  - Fixes `escalate`: `distressed`, `dispute`, `request_human`, `legal_threat` ALWAYS map to `escalate=True`.
+  - Fixes outcome naming: dynamically reflects actual intervention (`accepted_payment_holiday`, `accepted_restructuring`, `counsellor_requested`, `resolved`, `escalated`, `no_answer`).
+  - Fixes turn counting: increments on turn entry, never off-by-one.
+- **Guardrails (`guardrails.py`):** User transcript passed strictly in `user` role message (prompt-injection boundary); system prompt binds an allowlist of approved offer terms (no hallucinated interest rates/waivers); post-generation regex + number/PII check regenerates **once** with a strict corrective prompt before falling back to a clean transfer & stage termination.
+- **Telephony Interface (`twilio_adapter.py`):** Clean `TwilioMediaStreamsAdapter` translating Twilio μ-law 8kHz base64 WebSocket media frames ↔ 16kHz PCM16 into the exact same `VoiceSession`.
+
+---
+
+## 8. FastAPI REST / SSE / Auth Contract (`src/api/`)
+
+All endpoints return strict Pydantic schemas, proper HTTP status codes (`200/201/400/401/403/404/409/422/503`), and `X-Correlation-ID` header.
+
+| Method | Path | Role | Description |
+|---|---|---|---|
+| `GET` | `/api/health` / `/api/ready` | Public | Liveness & deep readiness (PG, Cassandra, Redis, Kafka, EWS bundle) |
+| `POST` | `/api/auth/login` · `/refresh` · `GET /me` | Public / Any | JWT login (dev seeds 3 demo accounts: `analyst@`, `approver@`, `admin@`) |
+| `POST` | `/api/ingest` | `ANALYST+` | Validates `TelemetryRecord46`, produces to `telemetry.weekly.raw` (`202 Accepted`) |
+| `POST` | `/api/stream/replay` | `ANALYST+` | Starts/stops controlled Kafka replay from held-out test set |
+| `GET` | `/api/stream` | `ANALYST+` | Async Redis Pub/Sub SSE stream (lightweight delta events + 15s keepalive) |
+| `GET` | `/api/dashboard/stats` | `ANALYST+` | Real SQL portfolio KPIs, tier counts, channel mix, resolution/acceptance rates |
+| `GET` | `/api/dashboard/shocks` | `ANALYST+` | Real `external_shock_flag=1` & `shock_type` breakdown by actual `geography_zone` |
+| `GET` | `/api/models/report` | `ANALYST+` | Serves `reports/metrics.json` (ROC/PR, calibration bins, AUC by week, ablations) |
+| `GET` | `/api/customers` | `ANALYST+` | Paginated, sortable, filterable watchlist (`tier`, `shock_type`, `geography`, `q`, `limit`, `offset`) |
+| `GET` | `/api/customers/{id}` | `ANALYST+` | Full profile, real compliance flags, Cassandra 12w history, latest EWS score + SHAP + attention |
+| `GET` | `/api/customers/{id}/journey` | `ANALYST+` | **Read-only** historical weekly score timeline + traces (never mutates DB!) |
+| `POST` | `/api/customers/{id}/score/what-if` | `ANALYST+` | Live counterfactual re-scoring via `ScorerService` with editable feature overrides |
+| `POST` | `/api/customers/{id}/transactions/analyze` | `ANALYST+` | Classifies & aggregates raw txns → canonical EWS features → live score preview |
+| `GET` | `/api/approvals` | `ANALYST+` | Paginated interventions filtered by `status` (`PENDING_APPROVAL`, `APPROVED`, `EXECUTED`, `FAILED`, `REJECTED`, `HARD_STOPPED`, `ALL`) + summary counts |
+| `POST` | `/api/approvals/{id}/approve` | `APPROVER+` | Atomic `PENDING_APPROVAL → APPROVED`, optional edited copy, resumes LangGraph `interrupt()` |
+| `POST` | `/api/approvals/{id}/reject` | `APPROVER+` | Atomic `PENDING_APPROVAL → REJECTED` with required `reason`, resumes LangGraph |
+| `POST` | `/api/approvals/{id}/retry` | `APPROVER+` | Atomic `FAILED → APPROVED` + re-emit to `interventions.events` |
+| `GET` | `/api/audit` | `ANALYST+` | Paginated immutable `audit_events` + intervention/voice outcomes |
+| `POST` | `/api/voice/sessions` | `APPROVER+` | Atomic `APPROVED → IN_PROGRESS`, returns `session_id` + `ws_token` |
+| `POST` | `/api/voice/sessions/{session_id}/end` | `APPROVER+` | Terminates active call cleanly |
+| `WS` | `/ws/voice/{session_id}` | `ws_token` | Bidirectional streaming voice session |
+
+---
+
+## 9. Peak Enterprise Frontend UI/UX LLD (`frontend/`)
+
+### 9.1 Design System ("Quiet Precision Fintech")
+Borrow `prathameshk421/delinquency-ews`'s high-trust visual discipline and elevate it to Bloomberg/Stripe-Dashboard grade:
+- **Brand:** **Early Signal** (100% consistent across title, favicon SVG, topbar, empty states; remove all fake Barclays/Santander/NamitaEngine strings).
+- **Color Tokens (`src/styles/tokens.css`):**
+  - Light mode: crisp `#F8FAFC` canvas, `#FFFFFF` elevated cards with `1px solid #E2E8F0` hairline borders, `#0F172A` primary ink, `#475569` secondary ink.
+  - Dark mode (default toggleable `auto / light / dark`): deep `#0B0F19` obsidian canvas, `#111827` surface cards with `1px solid rgba(148,163,184,0.14)`, `#F8FAFC` crisp ink.
+  - **Single Precision Accent:** Indigo/Cobalt (`#4F46E5` light / `#6366F1` dark) for active nav, focus rings, and primary actions.
+  - **Semantic Risk Palette ONLY for Risk Data:** High `#DC2626` (subtle tinted surface), Medium `#D97706`, Low `#059669`.
+- **Typography & Micro-craft:**
+  - `Inter` (UI) + `JetBrains Mono` (customer IDs, INR currency, probabilities, SHAP log-odds, latencies) with `font-variant-numeric: tabular-nums` everywhere numbers align.
+  - Zero decorative `animate-bounce` / excessive pulsing / cheesy card lift transforms; full `@media (prefers-reduced-motion: reduce)` support.
+  - Full mobile responsiveness (collapsible slide-over drawer under `md`), accessible dialogs (`role="dialog"`, Escape + backdrop close, focus trap), zero `window.alert()`, React `ErrorBoundary`, 404 route.
+
+### 9.2 Consolidated 6-Workspace Information Architecture
+1. **Live Operations (`/`):**
+   - Header bar: Kafka/Workers health pill, SSE connection status (`Connected` / `Reconnecting`), `Start / Pause Replay` control (with rate selector).
+   - Live scored stream table + **interactive 11-stage ML & Agentic Pipeline Inspector** (click any scored row to inspect exact ms timing + values across `Kafka Ingest → Cassandra 12w Seek → Causal Trends → RBI Rules → LightGBM TreeSHAP → Seq Window → AttnGRU → Meta-Stacker → Platt Calibration → Policy Gate → LangGraph HITL`).
+   - Right rail: Real-time Shock & High-Risk Alert feed (clicking opens Customer 360).
+2. **Watchlist (`/watchlist`):**
+   - Top 4 real KPI cards (Total Monitored, High/Medium Tier Exposure in INR, Pending Approvals, Resolution/Acceptance Rate — 100% from `/api/dashboard/stats`).
+   - Real Shock Breakdown strip (actual `geography_zone` × `shock_type` from `/api/dashboard/shocks`).
+   - Fast server-paginated, sortable customer table with search, tier pills, shock filter, and week-over-week risk delta (`▲ +14.2pp` / `▼ -4.1pp`).
+3. **Customer 360 (`/customers/:id`):**
+   - Persistent header: Customer profile, real compliance badge strip (`KYC Valid` / `Fraud Clear` / `NPA Clear` / `No Restructuring` — red alert banner if any hard-stop is true), calibrated risk score gauge + tier + quick action (`View Approval` / `Start Voice Call`).
+   - **4 clean tabs:**
+     - **Risk & Explainability:** Multi-week calibrated probability trajectory (real Cassandra/PG data — zero `Math.random()`!), LightGBM vs AttnGRU probability comparison, horizontal TreeSHAP + IG log-odds waterfall chart, and per-week Attention-GRU weight heatmap.
+     - **What-If Simulator:** Interactive sliders/inputs for key levers (`salary_delay_days`, `avg_daily_balance_inr`, `emi_amount_inr`, `upi_to_lending_apps_count`, `credit_card_utilization_pct`, `savings_drawdown_pct`) calling `POST /api/customers/{id}/score/what-if` live, showing before/after probability & tier shift in `<50ms` + one-click relief presets (*Payment Holiday*, *30% Restructuring*, *Counseling*).
+     - **Agentic Case & Journey:** Deterministic compliance audit checklist, LangGraph stress diagnosis, **Counterfactual Relief Comparison Table** (projected risk drop per eligible offer), outreach draft, and read-only week-by-week Journey timeline replay.
+     - **Transaction Intelligence:** Paste/select customer transactions → live classification table + 12-week behavioral velocity trends → "Apply to EWS Score" preview.
+4. **Approvals & Audit (`/approvals`):**
+   - Real status tabs (`Pending Approval`, `Approved`, `In Progress`, `Executed`, `Failed`, `Rejected`, `Hard-Stopped`, `All`) + dedicated **Audit Log** tab.
+   - Split-pane or modal reviewer showing ML drivers, counterfactual risk reduction, editable outreach script, explicit confirmation step, disabled loading state, inline error banner (never silent fail!), Retry button on `FAILED`, and direct Launch Voice Studio button on approved voice cases.
+5. **Browser Voice Studio (`/voice/:sessionId`):**
+   - Mic permission check + live Canvas audio level waveform + VAD/Push-to-Talk toggle + **Barge-In** visual indicator + Mute / Hang Up controls.
+   - Real-time scrolling dialogue transcript (with per-turn intent badges, stage progress stepper, and ASR/LLM/TTS latency pills in ms).
+   - Built-in **Text-Turn input box** at bottom so operators/evaluators without a mic can drive the exact same voice agent state machine seamlessly.
+   - Clean post-call summary card with real wall-clock duration, turns taken, outcome, escalation status, and working Back to `/approvals` link.
+6. **Model Report (`/models`):**
+   - Ported from `delinquency-ews`: Holdout model comparison table (LGB vs AttnGRU vs 0.6/0.4 Baseline vs History-Aware Calibrated Stacker), ROC & PR curves, Reliability/Calibration diagram (`ECE 0.0039`), AUC-by-Week chart, Cost-Matrix Tier performance, and Rule Prefilter vs LightGBM Cascade ablation.

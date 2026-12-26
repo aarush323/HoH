@@ -1,43 +1,134 @@
-import { Routes, Route, useLocation } from 'react-router-dom'
-import NavBar from './components/NavBar'
-import Dashboard from './pages/Dashboard'
-import IngestionStream from './pages/IngestionStream'
-import PortfolioInsights from './pages/PortfolioInsights'
-import ShockEvents from './pages/ShockEvents'
-import Outreach from './pages/Outreach'
-import Landing from './pages/Landing'
-import Journey from './pages/Journey'
-import CustomerDetailDashboard from './pages/CustomerDetailDashboard'
-import ApprovalQueue from './pages/ApprovalQueue'
-import BehaviouralFeatures from './pages/BehaviouralFeatures'
-import VoiceCall from './pages/VoiceCall'
-import { LiveFeedProvider } from './context/LiveFeedContext'
+/**
+ * Early Signal — application root.
+ * Provider stack: QueryClient → Auth → (authed) LiveStream → Router.
+ * The 6 workspaces live under AppShell as lazy chunks; Wave 4 fills them in.
+ */
 
-export default function App() {
-  const location = useLocation()
-  const isLanding = location.pathname === '/'
+import { Suspense, lazy } from 'react';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { BrowserRouter, Route, Routes, Link } from 'react-router-dom';
+import { queryClient } from './api/hooks';
+import { AuthProvider, useAuth } from './auth/AuthContext';
+import { RequireAuth } from './auth/guards';
+import { LiveStreamProvider } from './realtime/LiveStreamContext';
+import { AppShell, ErrorBoundary, EmptyState, SkeletonCard } from './components';
+import LoginPage from './auth/LoginPage';
 
+/* ---------- Lazy workspace chunks ---------- */
+
+const LiveOps = lazy(() => import('./pages/LiveOps'));
+const Watchlist = lazy(() => import('./pages/Watchlist'));
+const Customer360 = lazy(() => import('./pages/Customer360'));
+const Approvals = lazy(() => import('./pages/Approvals'));
+const VoiceStudio = lazy(() => import('./pages/VoiceStudio'));
+const ModelReport = lazy(() => import('./pages/ModelReport'));
+
+function RouteFallback(): React.JSX.Element {
   return (
-    <div className={`min-h-screen ${isLanding ? 'bg-white' : 'bg-[#f9f9f9]'}`}>
-      {!isLanding && <NavBar />}
-      <main className={isLanding ? '' : 'pt-24 pb-12 px-6 max-w-screen-2xl mx-auto'}>
-        <LiveFeedProvider>
-          <Routes>
-            <Route path="/" element={<Landing />} />
-            <Route path="/dashboard" element={<Dashboard />} />
-            <Route path="/live" element={<IngestionStream />} />
-            <Route path="/customer/:customerId" element={<CustomerDetailDashboard />} />
-            <Route path="/customer-detail/:customerId" element={<CustomerDetailDashboard />} />
-            <Route path="/portfolio" element={<PortfolioInsights />} />
-            <Route path="/shocks" element={<ShockEvents />} />
-            <Route path="/outreach" element={<Outreach />} />
-            <Route path="/approvals" element={<ApprovalQueue />} />
-            <Route path="/voice-call/:pendingId" element={<VoiceCall />} />
-            <Route path="/journey/:id" element={<Journey />} />
-            <Route path="/behaviour" element={<BehaviouralFeatures />} />
-          </Routes>
-        </LiveFeedProvider>
-      </main>
+    <div aria-busy="true">
+      <div className="skeleton title" />
+      <div className="grid g3" style={{ marginTop: 18 }}>
+        <SkeletonCard />
+        <SkeletonCard />
+        <SkeletonCard />
+      </div>
     </div>
-  )
+  );
+}
+
+function NotFound(): React.JSX.Element {
+  return (
+    <EmptyState
+      title="Page not found"
+      hint="The workspace you're looking for doesn't exist. Head back to Live Ops."
+      action={
+        <Link to="/" className="btn">
+          Back to Live Ops
+        </Link>
+      }
+    />
+  );
+}
+
+/** Authenticated layout: live stream is mounted only once authed (never before). */
+function AuthedLayout(): React.JSX.Element {
+  const { status } = useAuth();
+  return (
+    <LiveStreamProvider key={status === 'authenticated' ? 'live' : 'off'}>
+      <AppShell />
+    </LiveStreamProvider>
+  );
+}
+
+export default function App(): React.JSX.Element {
+  return (
+    <QueryClientProvider client={queryClient}>
+      <AuthProvider>
+        <BrowserRouter>
+          <ErrorBoundary>
+            <Routes>
+              <Route path="/login" element={<LoginPage />} />
+              <Route
+                element={
+                  <RequireAuth>
+                    <AuthedLayout />
+                  </RequireAuth>
+                }
+              >
+                <Route
+                  index
+                  element={
+                    <Suspense fallback={<RouteFallback />}>
+                      <LiveOps />
+                    </Suspense>
+                  }
+                />
+                <Route
+                  path="watchlist"
+                  element={
+                    <Suspense fallback={<RouteFallback />}>
+                      <Watchlist />
+                    </Suspense>
+                  }
+                />
+                <Route
+                  path="customers/:id"
+                  element={
+                    <Suspense fallback={<RouteFallback />}>
+                      <Customer360 />
+                    </Suspense>
+                  }
+                />
+                <Route
+                  path="approvals"
+                  element={
+                    <Suspense fallback={<RouteFallback />}>
+                      <Approvals />
+                    </Suspense>
+                  }
+                />
+                <Route
+                  path="voice/:sessionId"
+                  element={
+                    <Suspense fallback={<RouteFallback />}>
+                      <VoiceStudio />
+                    </Suspense>
+                  }
+                />
+                <Route
+                  path="models"
+                  element={
+                    <Suspense fallback={<RouteFallback />}>
+                      <ModelReport />
+                    </Suspense>
+                  }
+                />
+                <Route path="*" element={<NotFound />} />
+              </Route>
+            </Routes>
+          </ErrorBoundary>
+        </BrowserRouter>
+      </AuthProvider>
+    </QueryClientProvider>
+  );
 }

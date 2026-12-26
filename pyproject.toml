@@ -1,0 +1,86 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "early-signal"
+version = "2.0.0"
+description = "Early Signal (HoH v2) — enterprise pre-delinquency early warning and agentic intervention platform"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Proprietary" }
+authors = [{ name = "Early Signal Engineering" }]
+keywords = ["risk", "early-warning", "delinquency", "kafka", "lightgbm", "langgraph"]
+classifiers = [
+  "Programming Language :: Python :: 3.12",
+  "Private :: Do Not Upload",
+]
+# Runtime dependencies are pinned in requirements.txt (single source of truth
+# shared by Docker builds); see also the optional groups below.
+dependencies = []
+
+[project.optional-dependencies]
+ml = ["lightgbm>=4.3,<5", "shap>=0.45,<1", "torch>=2.4,<3", "scikit-learn>=1.4,<2"]
+voice = ["edge-tts>=6.1,<8", "silero-vad>=5.1,<7", "webrtcvad-wheels>=2.0.14,<3"]
+telephony = ["twilio>=9.0,<10"]
+dev = ["pytest>=7.4,<9", "pytest-asyncio>=0.23,<1", "pytest-cov>=5.0,<8", "ruff>=0.6"]
+
+[tool.setuptools.packages.find]
+include = ["src", "src.*"]
+namespaces = true
+
+[tool.pytest.ini_options]
+minversion = "7.4"
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-ra"
+markers = [
+  "integration: requires live Postgres/Cassandra/Redis/Kafka (docker compose)",
+  "slow: long-running ML or end-to-end test",
+]
+filterwarnings = [
+  "ignore::DeprecationWarning:cassandra.*",
+  "ignore::DeprecationWarning:passlib.*",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+exclude = [
+  ".git",
+  ".venv",
+  "venv",
+  ".reference",
+  "node_modules",
+  "dist",
+  "build",
+  "artifacts",
+  "frontend",
+  "app",
+  "db",
+  "graph",
+  "voice_agent",
+  "txn_intelligence",
+  "pipeline",
+  "scripts",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "C4", "SIM", "PIE"]
+ignore = ["E501", "B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["B011", "SIM117"]
+"src/domain/schemas.py" = ["B008"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.coverage.run]
+source = ["src"]
+omit = ["src/ml/ews/*", "tests/*"]
+
+[tool.coverage.report]
+exclude_lines = ["pragma: no cover", "raise NotImplementedError", "if TYPE_CHECKING:"]

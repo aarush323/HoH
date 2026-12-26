@@ -1,9 +1,74 @@
+# =============================================================================
+# Docker build context exclusions for Early Signal (HoH v2)
+# Goal: small, secret-free, deterministic images — never bake the 26 MB CSV,
+# reference repos, node_modules, or local audio into a runtime image.
+# =============================================================================
+
+# --- VCS / CI ---------------------------------------------------------------
 .git
+.gitignore
+.github
 .axolotl
+
+# --- Secrets & local env ----------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+
+# --- Reference material / agent scratch -------------------------------------
+.reference
+reference
+docs
+
+# --- Large data & replay fixtures (mount at runtime instead) ----------------
+pipeline/pre_delinquency_dataset.csv
+pipeline/*.csv
+data
+*.parquet
+*.feather
+
+# --- Frontend build inputs/outputs ------------------------------------------
 frontend/node_modules
 frontend/dist
+node_modules
+dist
+build
+
+# --- Python bytecode, envs, caches ------------------------------------------
 **/__pycache__
-**/*.pyc
-.env
+**/*.py[cod]
+.venv
+venv
+env
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.pyright
+.coverage
+coverage.xml
+htmlcov
+
+# --- Audio / generated media ------------------------------------------------
+*.wav
+*.mp3
+*.m4a
+*.ogg
+*.flac
+*.mp4
+
+# --- Logs & runtime junk ----------------------------------------------------
 *.log
 agent_output_fallback.log
+temp_user_audio.wav
+.volumes
+cassandra_data
+postgres_data
+
+# --- Legacy prototype code that is deleted in Wave 5 (kept out of images) ---
+voice_agent
+txn_intelligence
+
+# --- Tests / local dev tooling (not required at runtime) --------------------
+tests
+run_demo.sh

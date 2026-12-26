@@ -1,35 +1,75 @@
-# Core Framework & API
-fastapi
-uvicorn
-python-dotenv
-langgraph
-langchain
-langchain-groq
-langchain-cerebras
-groq
+# =============================================================================
+# Early Signal (HoH v2) — Python 3.12 runtime dependencies
+# -----------------------------------------------------------------------------
+# Install:   python -m pip install -r requirements.txt
+# CPU torch: the extra index below installs the CPU wheel (no CUDA payload).
+# Secrets:   none. Configure via environment variables / .env (see .env.example).
+# Removed:   sounddevice, pygame (edge audio), kafka-python (replaced by aiokafka),
+#            pydub (no subprocess/manual audio slicing).
+# =============================================================================
 
-# Database & Storage
-psycopg2-binary
-sqlalchemy
-cassandra-driver
-redis
-
-# Data Science & ML
-pandas
-numpy
-scikit-learn
-lightgbm
-shap
-joblib
 --extra-index-url https://download.pytorch.org/whl/cpu
-torch
 
-# Streaming & Pipeline
-kafka-python
-httpx
+# --- Web / API tier ----------------------------------------------------------
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+python-multipart>=0.0.9,<1
+pydantic>=2.9,<3
+pydantic-settings>=2.4,<3
+python-dotenv>=1.0,<2
+httpx>=0.27,<1
 
-# Voice Agent & Audio
-edge-tts
-pygame
-sounddevice
-pydub
+# --- Auth / RBAC -------------------------------------------------------------
+pyjwt>=2.8,<3
+passlib[bcrypt]>=1.7.4,<2
+
+# --- Observability -----------------------------------------------------------
+structlog>=24.1,<26
+prometheus-client>=0.20,<1
+
+# --- PostgreSQL (OLTP system of record + LangGraph checkpoints) --------------
+sqlalchemy>=2.0.30,<2.1
+alembic>=1.13,<2
+psycopg[binary,pool]>=3.2,<4
+asyncpg>=0.29,<1
+
+# --- Cassandra (time-series feature store) -----------------------------------
+cassandra-driver>=3.29,<4
+
+# --- Redis (SSE pub/sub, versioned cache, idempotency locks) -----------------
+redis>=5.0,<6
+
+# --- Kafka (KRaft event backbone) --------------------------------------------
+aiokafka>=0.10,<1
+
+# --- Machine learning (EWS bundle: LightGBM + AttnGRU + stacker + calibration) 
+numpy>=1.26,<3
+pandas>=2.2,<3
+scikit-learn>=1.4,<2
+lightgbm>=4.3,<5
+shap>=0.45,<1
+joblib>=1.4,<2
+matplotlib>=3.8,<4
+torch>=2.4,<3
+
+# --- LLM + agentic orchestration (Groq -> Cerebras -> template fallback) -----
+langgraph>=0.2,<2
+langchain-core>=0.3,<2
+langchain-groq>=0.2,<2
+langchain-cerebras>=0.2,<2
+groq>=0.9,<1
+langgraph-checkpoint-postgres>=2.0,<4
+
+# --- Streaming voice (browser AudioWorklet / telephony; no host audio devices) 
+edge-tts>=6.1,<8
+webrtcvad-wheels>=2.0.14,<3   # import name: webrtcvad (fallback VAD)
+silero-vad>=5.1,<7            # primary VAD (torch-based)
+
+# --- Optional enterprise adapters -------------------------------------------
+# Twilio WhatsApp / Media Streams adapter (import-guarded when absent).
+twilio>=9.0,<10
+
+# --- Test / quality ----------------------------------------------------------
+pytest>=7.4,<9
+pytest-asyncio>=0.23,<1
+pytest-cov>=5.0,<8

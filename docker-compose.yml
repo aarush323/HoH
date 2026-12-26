@@ -1,114 +1,315 @@
-version: '3.8'
+# Early Signal (HoH v2) — Enterprise docker-compose topology (LLD §1, HLD §4)
+# Kafka KRaft (zero Zookeeper) · Cassandra 4.1 · Postgres 16 · Redis 7.2
+# migrator -> api + 3 workers -> frontend (Nginx reverse proxy)
+name: early-signal
+
+x-backend-env: &backend-env
+  # --- Postgres ---
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_USER: ${POSTGRES_USER:-early_signal}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-early_signal}
+  POSTGRES_DB: ${POSTGRES_DB:-early_signal}
+  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-early_signal}:${POSTGRES_PASSWORD:-early_signal}@postgres:5432/${POSTGRES_DB:-early_signal}
+  DATABASE_URL_ASYNC: postgresql+asyncpg://${POSTGRES_USER:-early_signal}:${POSTGRES_PASSWORD:-early_signal}@postgres:5432/${POSTGRES_DB:-early_signal}
+  # --- Cassandra ---
+  # NOTE: do NOT set CASSANDRA_CONTACT_POINTS as a plain string — src.core.config
+  # parses that field as a JSON list and would crash. CASSANDRA_HOSTS is the
+  # string-consumer convention (storage + workers); foundation defaults to ["cassandra"].
+  CASSANDRA_HOSTS: cassandra
+  CASSANDRA_PORT: "9042"
+  CASSANDRA_KEYSPACE: predelinquency
+  # --- Kafka (KRaft) ---
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+  KAFKA_HOST_BOOTSTRAP_SERVERS: localhost:9093
+  # --- Redis ---
+  REDIS_URL: redis://redis:6379/0
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  # --- App ---
+  ENV: ${ENV:-dev}
+  DEMO_MODE: ${DEMO_MODE:-true}
+  JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me}
+  JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-60}
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:5173}
+  OMP_NUM_THREADS: "1"
+  PYTHONUNBUFFERED: "1"
+  MODEL_VERSION: ${MODEL_VERSION:-ews-v1.0.0}
+  # --- Optional external providers (empty -> explicit SIMULATED result) ---
+  GROQ_API_KEY: ${GROQ_API_KEY:-}
+  GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
+  GROQ_ASR_MODEL: ${GROQ_ASR_MODEL:-whisper-large-v3-turbo}
+  CEREBRAS_API_KEY: ${CEREBRAS_API_KEY:-}
+  CEREBRAS_MODEL: ${CEREBRAS_MODEL:-llama3.1-70b}
+  TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+  TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+  TWILIO_WHATSAPP_FROM: ${TWILIO_WHATSAPP_FROM:-}
+  RESEND_API_KEY: ${RESEND_API_KEY:-}
+  SMTP_HOST: ${SMTP_HOST:-}
+  SMTP_PORT: ${SMTP_PORT:-587}
+  SMTP_USERNAME: ${SMTP_USERNAME:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-no-reply@earlysignal.local}
 
 services:
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.5.0
-    environment:
-      ZOOKEEPER_CLIENT_PORT: 2181
-      ZOOKEEPER_TICK_TIME: 2000
-    ports:
-      - "2181:2181"
-    networks:
-      - predelinquency_net
-
+  # ------------------------------------------------------------------ Kafka
   kafka:
-    image: confluentinc/cp-kafka:7.5.0
-    depends_on:
-      - zookeeper
+    image: confluentinc/cp-kafka:7.7.7
+    container_name: earlysignal-kafka
     ports:
-      - "9093:9093"
+      - "9093:9093" # host-facing listener (internal 9092 stays container-only)
     environment:
-      KAFKA_BROKER_ID: 1
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:9093
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
-    networks:
-      - predelinquency_net
-
-  redis:
-    image: redis:7.2
-    ports:
-      - "6379:6379"
-    networks:
-      - predelinquency_net
-
-  postgres:
-    image: postgres:15
-    ports:
-      - "5433:5432"
-    environment:
-      POSTGRES_DB: pre_delinquency
-      POSTGRES_USER: admin
-      POSTGRES_PASSWORD: admin123
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29094
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,HOST://0.0.0.0:9093,CONTROLLER://0.0.0.0:29094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,HOST://localhost:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_NUM_PARTITIONS: "6"
+      KAFKA_LOG_RETENTION_HOURS: "168"
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:-MkU3OEVBNTcwNTJENDM2Qk}
     volumes:
-      - pg_data:/var/lib/postgresql/data
-    networks:
-      - predelinquency_net
+      - kafka_data:/var/lib/kafka/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U admin -d pre_delinquency"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
-  api:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_started
-      kafka:
-        condition: service_started
-    environment:
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: 5432
-      POSTGRES_USER: admin
-      POSTGRES_PASSWORD: admin123
-      REDIS_HOST: redis
-      REDIS_PORT: 6379
-      CASSANDRA_HOST: cassandra
-      CASSANDRA_PORT: 9042
-      CASSANDRA_KEYSPACE: predelinquency
-    ports:
-      - "8000:8000"
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 >/dev/null 2>&1"]
       interval: 10s
-      timeout: 5s
+      timeout: 10s
       retries: 12
-      start_period: 120s
+      start_period: 30s
     networks:
       - predelinquency_net
 
+  # -------------------------------------------------------------- Cassandra
   cassandra:
     image: cassandra:4.1
+    container_name: earlysignal-cassandra
     ports:
       - "9042:9042"
     environment:
       CASSANDRA_CLUSTER_NAME: predelinquency
-      CASSANDRA_NUM_TOKENS: 256
+      CASSANDRA_NUM_TOKENS: "256"
+      CASSANDRA_DC: datacenter1
+      CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+      CASSANDRA_RPC_ADDRESS: 0.0.0.0
       HEAP_NEWSIZE: 128M
       MAX_HEAP_SIZE: 512M
-      CASSANDRA_RPC_ADDRESS: 0.0.0.0
-      CASSANDRA_BROADCAST_RPC_ADDRESS: 127.0.0.1
     volumes:
       - cassandra_data:/var/lib/cassandra
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'describe cluster' 127.0.0.1 9042 >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 120s
     networks:
       - predelinquency_net
+
+  # --------------------------------------------------------------- Postgres
+  postgres:
+    image: postgres:16-alpine
+    container_name: earlysignal-postgres
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-early_signal}
+      POSTGRES_USER: ${POSTGRES_USER:-early_signal}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-early_signal}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=256MB
+    volumes:
+      - pg_data:/var/lib/postgresql/data
     healthcheck:
-      test: [ "CMD", "cqlsh", "-e", "describe keyspaces" ]
-      interval: 30s
-      timeout: 10s
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-early_signal} -d ${POSTGRES_DB:-early_signal}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - predelinquency_net
+
+  # ------------------------------------------------------------------ Redis
+  redis:
+    image: redis:7.2-alpine
+    container_name: earlysignal-redis
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
       retries: 10
+    networks:
+      - predelinquency_net
+
+  # --------------------------------------------------------------- Migrator
+  migrator:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    image: earlysignal-backend:latest
+    container_name: earlysignal-migrator
+    command: ["python", "scripts/migrate.py"]
+    environment: *backend-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      cassandra:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - predelinquency_net
+
+  # -------------------------------------------------------------- API Tier
+  api:
+    image: earlysignal-backend:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: earlysignal-api
+    command: ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment: *backend-env
+    ports:
+      - "8000:8000"
+    volumes:
+      # Replay streams the local dataset; keep it out of the image, mount read-only for API replay.
+      - ./pipeline/pre_delinquency_dataset.csv:/app/pipeline/pre_delinquency_dataset.csv:ro
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      cassandra:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    networks:
+      - predelinquency_net
+
+  # --------------------------------------------------------- Worker Tier
+  scoring-worker:
+    image: earlysignal-backend:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: earlysignal-scoring-worker
+    command: ["python", "-m", "src.streaming.scoring_worker"]
+    environment: *backend-env
+    ports:
+      - "9101:9101" # Prometheus /metrics
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      cassandra:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - predelinquency_net
+
+  agent-worker:
+    image: earlysignal-backend:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: earlysignal-agent-worker
+    command: ["python", "-m", "src.streaming.agent_worker"]
+    environment: *backend-env
+    ports:
+      - "9102:9102" # Prometheus /metrics
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - predelinquency_net
+
+  dispatch-worker:
+    image: earlysignal-backend:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: earlysignal-dispatch-worker
+    command: ["python", "-m", "src.streaming.dispatch_worker"]
+    environment: *backend-env
+    ports:
+      - "9103:9103" # Prometheus /metrics
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - predelinquency_net
+
+  # -------------------------------------------------------------- Frontend
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    image: earlysignal-frontend:latest
+    container_name: earlysignal-frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      api:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:80/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    networks:
+      - predelinquency_net
 
 volumes:
   pg_data:
   cassandra_data:
-
+  kafka_data:
+  redis_data:
 
 networks:
   predelinquency_net:

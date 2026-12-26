@@ -1,0 +1,161 @@
+"""``/api/auth`` — JWT login, refresh and identity (LLD §8)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, Request
+
+from .._compat import maybe_await, role_level, role_value, setting, to_dict
+from ..auth import (
+    authenticate,
+    create_access_token,
+    create_refresh_token,
+    decode_token,
+    get_current_principal,
+    principal_from_claims,
+    require_role,
+)
+from ..deps import get_app_settings, get_users_repo_optional
+from ..errors import Unauthorized
+from ..schemas import LoginRequest, MeResponse, RefreshRequest, TokenResponse, UserOut
+
+router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+_PERMISSIONS: dict[str, list[str]] = {
+    "ANALYST": [
+        "dashboard:read",
+        "customers:read",
+        "models:read",
+        "whatif:run",
+        "ingest:write",
+        "stream:read",
+        "audit:read",
+    ],
+    "APPROVER": ["approvals:write", "voice:write"],
+    "ADMIN": ["admin:manage", "policy:write", "dlq:read"],
+}
+
+
+def permissions_for(role: Any) -> list[str]:
+    level = role_level(role)
+    granted: list[str] = []
+    for name, level_for_name in (("ANALYST", 1), ("APPROVER", 2), ("ADMIN", 3)):
+        if level >= level_for_name:
+            granted.extend(_PERMISSIONS[name])
+    return granted
+
+
+def _user_out(user: dict[str, Any]) -> UserOut:
+    data = to_dict(user)
+    return UserOut(
+        id=str(data.get("id") or data.get("user_id") or data.get("email") or "unknown"),
+        email=str(data.get("email") or ""),
+        full_name=data.get("full_name") or data.get("name"),
+        role=role_value(data.get("role") or "ANALYST"),
+        is_active=bool(data.get("is_active", True)),
+    )
+
+
+def _token_pair(user: dict[str, Any], settings: Any) -> dict[str, Any]:
+    user_id = str(user.get("id") or user.get("user_id") or user.get("email"))
+    email = str(user.get("email") or "")
+    role = role_value(user.get("role") or "ANALYST")
+    minutes = int(setting(settings, "jwt_expire_minutes", default=60) or 60)
+    return {
+        "access_token": create_access_token(user_id, email, role, settings=settings),
+        "refresh_token": create_refresh_token(user_id, email, role, settings=settings),
+        "expires_in": minutes * 60,
+        "user": _user_out({**user, "id": user_id, "email": email, "role": role}),
+    }
+
+
+@router.post("/login", response_model=TokenResponse)
+async def login(
+    body: LoginRequest,
+    request: Request,
+    users_repo: Any | None = Depends(get_users_repo_optional),
+) -> TokenResponse:
+    settings = get_app_settings(request)
+    user = await authenticate(
+        body.email,
+        body.password,
+        users_repo=users_repo,
+        settings=settings,
+    )
+    return TokenResponse(**_token_pair(user, settings))
+
+
+@router.post("/refresh", response_model=TokenResponse)
+async def refresh(
+    body: RefreshRequest,
+    request: Request,
+    users_repo: Any | None = Depends(get_users_repo_optional),
+) -> TokenResponse:
+    settings = get_app_settings(request)
+    claims = decode_token(body.refresh_token, settings=settings, expected_type="refresh")
+    principal = principal_from_claims(claims)
+
+    user: dict[str, Any] = {
+        "id": principal.user_id,
+        "email": principal.email,
+        "role": principal.role,
+        "is_active": True,
+    }
+    lookup = getattr(users_repo, "get_by_id", None) or getattr(users_repo, "get", None)
+    if callable(lookup):
+        try:
+            stored = to_dict(await maybe_await(lookup(principal.user_id)))
+        except Exception:  # role change / deletion mid-session
+            stored = {}
+        if stored:
+            if not bool(stored.get("is_active", True)):
+                raise Unauthorized("Account is disabled", code="account_disabled")
+            user.update({key: value for key, value in stored.items() if value is not None})
+    return TokenResponse(**_token_pair(user, settings))
+
+
+@router.get("/me", response_model=MeResponse)
+async def me(
+    request: Request,
+    principal: Any = Depends(require_role("ANALYST")),
+    users_repo: Any | None = Depends(get_users_repo_optional),
+) -> MeResponse:
+    user: dict[str, Any] = {
+        "id": principal.user_id,
+        "email": principal.email,
+        "role": principal.role,
+        "is_active": True,
+    }
+    lookup = getattr(users_repo, "get_by_id", None) or getattr(users_repo, "get", None)
+    if callable(lookup):
+        try:
+            stored = to_dict(await maybe_await(lookup(principal.user_id)))
+        except Exception:
+            stored = {}
+        if stored:
+            user.update({key: value for key, value in stored.items() if value is not None})
+    return MeResponse(
+        user=_user_out(user),
+        permissions=permissions_for(user.get("role") or principal.role),
+    )
+
+
+@router.get("/principal", response_model=MeResponse)
+async def principal_info(
+    request: Request,
+    principal: Any = Depends(get_current_principal),
+) -> MeResponse:
+    """Alias of ``/me`` for clients holding only the bearer principal."""
+
+    return MeResponse(
+        user=_user_out(
+            {
+                "id": principal.user_id,
+                "email": principal.email,
+                "role": principal.role,
+                "is_active": True,
+            }
+        ),
+        permissions=permissions_for(principal.role),
+    )

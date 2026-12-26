@@ -1,0 +1,567 @@
+"""EWS ScorerService — serving-time scorer for one customer-week (LLD §5.1).
+
+Ported from the reference repo's ``inference.py`` scoring pipeline and adapted
+to the Early Signal domain contracts (``src/domain/schemas.py``):
+
+    history (<=12 weeks, ASC) -> causal trend features -> category codec
+      -> RBI rule prefilter audit -> LightGBM + TreeSHAP -> causal 12w window
+      -> AttnGRU (strict eval) -> history-aware meta-learner -> calibrator
+      -> cost-based tier -> additive explanation + timed 11-stage trace.
+
+Environment guards are set before any ``lightgbm``/``torch`` import (OpenMP
+deadlock protection, see ``src/ml/ews/__init__.py``).
+"""
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
+import json
+import time
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Callable
+
+import joblib
+import numpy as np
+import pandas as pd
+import torch
+
+from src.domain.enums import (InterventionMethod, RiskTier, ScoringStage,
+                              Severity, StageStatus)
+from src.domain.schemas import Attribution, FiredRule, ScoreResult, StageTrace
+
+from .ews import _compat
+from .ews import config as C
+from .ews import data as ews_data
+from .ews import explain, features, prefilter, sequence, stacking
+
+MODEL_VERSION = "ews-stacked-v1"
+
+# Counterfactual edit fields: any numeric canonical column may be overridden;
+# these week-on-week velocity columns are recomputed to stay consistent.
+_DERIVED_VELOCITY = {
+    "avg_daily_balance_inr": "balance_velocity",
+    "salary_delay_days": "salary_delay_delta",
+    "upi_to_lending_apps_count": "upi_lending_delta",
+    "savings_drawdown_pct": "savings_drawdown_velocity",
+}
+
+# Exact relief-to-feature mappings (LLD §5.1 simulate_relief).
+RESTRUCTURING_EMI_CUT = 0.70
+
+STAGE_TITLES = {
+    ScoringStage.KAFKA_INGEST: "Weekly record received",
+    ScoringStage.CASSANDRA_WINDOW: "Causal history window assembled",
+    ScoringStage.CAUSAL_TRENDS: "Feature engineering",
+    ScoringStage.RBI_RULES: "Early-warning rules",
+    ScoringStage.LIGHTGBM: "LightGBM (current standing)",
+    ScoringStage.SEQUENCE_WINDOW: "Behaviour sequence assembled",
+    ScoringStage.ATTENTION_GRU: "Attention-GRU (behaviour over time)",
+    ScoringStage.META_STACKER: "Meta-learner fuses both models",
+    ScoringStage.CALIBRATION: "Probability calibration",
+    ScoringStage.POLICY_GATE: "Risk tier",
+    ScoringStage.LANGGRAPH_HITL: "Explanation & policy handoff",
+}
+
+# Internal step statuses -> canonical StageStatus values.
+_STAGE_STATUS = {
+    "ok": StageStatus.OK,
+    "flag": StageStatus.DEGRADED,
+    "skipped": StageStatus.SKIPPED,
+    "error": StageStatus.ERROR,
+}
+
+
+class ScorerService:
+    """Loads the EWS artifact bundle once and scores customer-weeks.
+
+    Parameters
+    ----------
+    artifact_dir:
+        Directory holding ``bundle.joblib``, ``lgb_model.txt`` and
+        ``seq_model.pt``. Defaults to ``ews.config.ARTIFACT_DIR``.
+    history_loader:
+        Optional callable ``(customer_id, observation_week) -> DataFrame`` or a
+        storage object exposing ``fetch_latest_window(customer_id,
+        observation_week)`` (e.g. ``CassandraStore``), used by
+        :meth:`score_customer_week`.
+    demo_mode:
+        When true, missing artifacts do not raise at construction (the score
+        call itself will). Defaults to the ``DEMO_MODE`` env var.
+    """
+
+    def __init__(self, artifact_dir: str | Path | None = None,
+                 history_loader: Callable | Any | None = None,
+                 demo_mode: bool | None = None):
+        self.artifact_dir = Path(artifact_dir) if artifact_dir else Path(C.ARTIFACT_DIR)
+        self.history_loader = history_loader
+        self.demo_mode = (demo_mode if demo_mode is not None
+                          else os.environ.get("DEMO_MODE", "").strip().lower() in {"1", "true", "yes"})
+        self._metrics_cache: dict | None = None
+
+        required = ["bundle.joblib", "lgb_model.txt", "seq_model.pt"]
+        missing = [f for f in required if not (self.artifact_dir / f).exists()]
+        if missing:
+            msg = (f"EWS artifacts missing in {self.artifact_dir}: {missing}. "
+                   f"Train with `python3 scripts/train_ews.py` or point "
+                   f"artifact_dir at a valid bundle.")
+            if self.demo_mode:
+                self._load_error: str | None = msg
+                return
+            raise RuntimeError(msg)
+        self._load_error = None
+        self._load_artifacts()
+        if not self.demo_mode:
+            self._warm_up()
+
+    # ------------------------------------------------------------- loading
+    def _load_artifacts(self) -> None:
+        torch.set_num_threads(1)
+        _compat.register_legacy_aliases()  # reference bundles pickle as ews.*
+        b = joblib.load(self.artifact_dir / "bundle.joblib")
+        self.bundle = b
+
+        import lightgbm as lgb  # env guards already set by src.ml.ews
+
+        self.booster = lgb.Booster(model_file=str(self.artifact_dir / "lgb_model.txt"))
+        # Startup integrity assertions (LLD §5.1 #2).
+        scaler_cols = list(b["scaler"].cols)
+        if scaler_cols != list(C.SEQ_COLS):
+            raise RuntimeError(
+                f"Bundle/scaler column mismatch: scaler.cols != ews.config.SEQ_COLS "
+                f"({len(scaler_cols)} vs {len(C.SEQ_COLS)} cols)")
+        booster_cols = list(self.booster.feature_name())
+        if set(b["tab_cols"]) != set(booster_cols):
+            raise RuntimeError(
+                f"Bundle/tab_cols do not match booster feature names "
+                f"(only {len(set(b['tab_cols']) & set(booster_cols))}/"
+                f"{len(booster_cols)} shared)")
+        # Predict on the booster's own column order regardless of bundle order.
+        self._booster_cols = booster_cols
+
+        self.seq = sequence.ARCHS[b["arch"]](
+            len(b["seq_cols"]), hidden=b["seq_hidden"], dropout=b["seq_dropout"])
+        self.seq.load_state_dict(torch.load(
+            self.artifact_dir / "seq_model.pt", map_location="cpu", weights_only=True))
+        self.seq.eval()  # strictly .eval() forever — never .train() during scoring
+
+        self.scaler = b["scaler"]
+        self.codec = b["codec"]
+        self.meta = b["meta"]
+        self.calibrator = b["calibrator"]
+        self.thresholds = dict(b["thresholds"])
+        self.medium_thr = float(self.thresholds["medium"])
+        self.high_thr = float(self.thresholds["high"])
+
+    def _warm_up(self) -> None:
+        """Touch torch + LightGBM once so the first live request isn't slow."""
+        try:
+            test_customers = self.bundle.get("test_customers") or []
+            if not test_customers or not Path(C.DATA_PATH).exists():
+                return
+            panel = ews_data.load_panel()
+            hist = panel[panel[C.ID] == test_customers[0]]
+            if len(hist):
+                self.score_raw(hist)
+        except Exception:  # pragma: no cover - warm-up must never break init
+            pass
+
+    # ------------------------------------------------------------ helpers
+    def tier_of(self, p: float) -> str:
+        return "High" if p >= self.high_thr else "Medium" if p >= self.medium_thr else "Low"
+
+    def model_metrics(self) -> dict:
+        """Contents of ``reports/metrics.json`` (training/eval report)."""
+        if self._metrics_cache is None:
+            path = Path(C.REPORT_DIR) / "metrics.json"
+            self._metrics_cache = json.loads(path.read_text())
+        return self._metrics_cache
+
+    # -------------------------------------------------- history preparation
+    def _prepare_history(self, hist_df: pd.DataFrame,
+                         customer_id: str | None = None) -> pd.DataFrame:
+        if hist_df is None or len(hist_df) == 0:
+            raise ValueError("hist_df must contain at least one week of history")
+        df = hist_df.copy(deep=True)  # never mutate the caller's frame
+        if C.ID not in df.columns:
+            if customer_id is None:
+                raise ValueError("hist_df has no customer_id column and none was supplied")
+            df[C.ID] = customer_id
+        if C.WEEK_IDX not in df.columns:
+            # Derive the 0-based causal position from the week timeline.
+            if C.WEEK in df.columns:
+                if not pd.api.types.is_datetime64_any_dtype(df[C.WEEK]):
+                    df[C.WEEK] = pd.to_datetime(df[C.WEEK])
+                df = df.sort_values([C.ID, C.WEEK], kind="stable")
+            df[C.WEEK_IDX] = df.groupby(C.ID, sort=False).cumcount()
+        df[C.WEEK_IDX] = df[C.WEEK_IDX].astype(int)
+        df = df.sort_values([C.ID, C.WEEK_IDX], kind="stable")
+        for c in C.CAT_COLS:
+            if c in df.columns:
+                df[c] = df[c].fillna("none").astype(str)
+        if "weeks_to_emi_due" not in df.columns or "emi_offset" not in df.columns:
+            ews_data.add_emi_schedule(df)
+        missing = sorted(
+            set(C.STATIC_NUM_COLS + C.CAT_COLS + C.BEHAVIOURAL + ["weeks_to_emi_due"])
+            - set(df.columns))
+        if missing:
+            raise ValueError(f"hist_df is missing required canonical columns: {missing}")
+        # The causal window never needs more than the last SEQ_LEN weeks.
+        if len(df) > C.SEQ_LEN:
+            df = df.iloc[-C.SEQ_LEN:]
+        return df.reset_index(drop=True)
+
+    def _apply_overrides(self, hist: pd.DataFrame,
+                         overrides: dict[str, float] | None) -> pd.DataFrame:
+        """Counterfactual overrides on the LAST row only, causally.
+
+        ``hist`` is already a private copy; the caller's frame is never mutated.
+        """
+        if not overrides:
+            return hist
+        before = hist.iloc[-1].to_dict()
+        col_pos = {c: i for i, c in enumerate(hist.columns)}
+
+        def set_last(col: str, value: float) -> None:
+            # Widen integer columns that receive fractional edits so the write
+            # can't raise on pandas 3's dtype-strict assignment.
+            if pd.api.types.is_integer_dtype(hist[col].dtype):
+                hist[col] = hist[col].astype("float64")
+            hist.iat[-1, col_pos[col]] = float(value)
+
+        ignored = []
+        for k, v in overrides.items():
+            if k in col_pos:
+                set_last(k, float(v))
+            else:
+                ignored.append(k)
+        # Keep week-on-week velocity features consistent with the edited value.
+        for src, dst in _DERIVED_VELOCITY.items():
+            if src in overrides and dst in col_pos:
+                prev = hist[src].iloc[-2] if len(hist) > 1 else hist[src].iloc[-1]
+                set_last(dst, float(hist[src].iloc[-1]) - float(prev))
+        if "avg_daily_balance_inr" in overrides and "available_funds_inr" in col_pos:
+            set_last("available_funds_inr", max(
+                0.0, float(before.get("available_funds_inr", 0.0))
+                + float(overrides["avg_daily_balance_inr"]) - float(before["avg_daily_balance_inr"])))
+        if ignored:
+            # Surface (but do not fail on) unknown override keys.
+            hist.attrs["ignored_overrides"] = ignored
+        return hist
+
+    # ---------------------------------------------------------------- core
+    def score_raw(self, hist_df: pd.DataFrame, overrides: dict[str, float] | None = None,
+                  explain_seq: bool = True, customer_id: str | None = None,
+                  observation_week: date | None = None) -> dict:
+        """Full pipeline over a causal history window; returns the rich result
+        dict (everything the API/UI needs) plus the validated ``ScoreResult``
+        under ``"result"``."""
+        if self._load_error:
+            raise RuntimeError(self._load_error)
+        b = self.bundle
+        hist = self._prepare_history(hist_df, customer_id)
+        hist = self._apply_overrides(hist, overrides)
+
+        steps: list[dict] = []
+        t0 = time.perf_counter()
+        clock = t0
+
+        def step(stage: ScoringStage, what: str, data: dict, status: str = "ok"):
+            nonlocal clock
+            now = time.perf_counter()
+            steps.append({"stage": stage, "what": what, "status": status,
+                          "ms": round((now - clock) * 1000, 3), "data": data})
+            clock = now
+
+        # 1-2. Ingest / history window ------------------------------------
+        cur = hist.iloc[-1]
+        w = int(cur[C.WEEK_IDX])
+        week = (pd.Timestamp(cur[C.WEEK]).date() if C.WEEK in hist.columns
+                else (observation_week or date.today()))
+        cid = str(cur[C.ID])
+        step(ScoringStage.KAFKA_INGEST, STAGE_TITLES[ScoringStage.KAFKA_INGEST],
+             {"customer_id": cid, "week": str(week), "week_number": w + 1,
+              "weeks_of_history": int(len(hist)),
+              "overrides": {k: float(v) for k, v in (overrides or {}).items()}})
+        n_real_all = int(min(len(hist), C.SEQ_LEN))
+        step(ScoringStage.CASSANDRA_WINDOW, STAGE_TITLES[ScoringStage.CASSANDRA_WINDOW],
+             {"weeks_fetched": int(len(hist)), "window_weeks": n_real_all,
+              "ending_week": str(week), "chronological": True})
+
+        # 3. Feature engineering (causal trends) --------------------------
+        feats = b["codec"].transform(features.add_trend_features(hist))
+        row = feats.iloc[[-1]]
+        step(ScoringStage.CAUSAL_TRENDS, STAGE_TITLES[ScoringStage.CAUSAL_TRENDS],
+             {"tabular_features": len(b["tab_cols"]), "sequence_features": len(b["seq_cols"]),
+              "trend_cols": len(C.TREND_COLS), "causal_only": True})
+
+        # 4. Rule pre-filter (audit only — everyone is still scored) ------
+        rules = []
+        for name, (col, op, thr) in prefilter.RULES.items():
+            v = float(cur[col])
+            fired = v >= thr if op == ">=" else v <= thr
+            rules.append({"rule": name, "field": explain.label(col), "feature": col,
+                          "value": round(v, 3), "op": op, "threshold": thr, "fired": bool(fired)})
+        fired_names = [r["rule"] for r in rules if r["fired"]]
+        step(ScoringStage.RBI_RULES, STAGE_TITLES[ScoringStage.RBI_RULES],
+             {"rules": rules, "fired": len(fired_names), "fired_names": fired_names,
+              "gate": "route" if fired_names else "would skip"},
+             status="flag" if fired_names else "ok")
+
+        # 5. LightGBM + exact TreeSHAP ------------------------------------
+        # One pred_contrib pass yields the raw margin (sum of SHAP + bias);
+        # sigmoid of it IS the LightGBM probability (verified against predict()).
+        X = row[self._booster_cols]
+        contrib = self.booster.predict(X, pred_contrib=True, num_threads=1)[0]
+        margin = float(contrib.sum())
+        p_lgb = float(1.0 / (1.0 + np.exp(-margin)))
+        raw_row = cur.to_dict()
+        raw_row.update({c: row[c].iloc[0] for c in b["tab_cols"] if c not in raw_row})
+        lgb_f, bias = explain.lgb_factors(contrib, b["tab_cols"], raw_row)
+        step(ScoringStage.LIGHTGBM, STAGE_TITLES[ScoringStage.LIGHTGBM],
+             {"probability": round(p_lgb, 4), "log_odds": round(float(contrib.sum()), 4),
+              "baseline_log_odds": round(bias, 4),
+              "shap_sum_check": round(float(contrib[:-1].sum() + bias), 4),
+              "top_drivers": [{"feature": f["feature"], "label": f["label"],
+                               "value": f["value"], "shap": round(f["contribution"], 3)}
+                              for f in lgb_f[:5]]})
+
+        # 6. Causal sequence window ---------------------------------------
+        Xw, Mw, _, _ = features.build_windows(hist, b["scaler"], b["seq_len"])
+        x, m = Xw[-1], Mw[-1]
+        n_real = int(m.sum())
+        week_numbers = list(range(w - n_real + 2, w + 2))
+        step(ScoringStage.SEQUENCE_WINDOW, STAGE_TITLES[ScoringStage.SEQUENCE_WINDOW],
+             {"shape": [int(x.shape[0]), int(x.shape[1])],
+              "real_weeks": week_numbers, "padded_weeks": int(b["seq_len"] - n_real)})
+
+        # 7. AttnGRU (strict eval + inference mode) ------------------------
+        with torch.inference_mode():
+            logit_g, attn = self.seq(torch.from_numpy(x[None]), torch.from_numpy(m[None]),
+                                     return_attn=True)
+        p_gru = float(torch.sigmoid(logit_g)[0])
+        attn = attn[0].float().numpy() if attn is not None else np.zeros(len(m), dtype=float)
+        step(ScoringStage.ATTENTION_GRU, STAGE_TITLES[ScoringStage.ATTENTION_GRU],
+             {"probability": round(p_gru, 4), "log_odds": round(float(logit_g[0]), 4),
+              "attention": [{"week": wk, "weight": round(float(a), 4)}
+                            for wk, a in zip(week_numbers, attn[-n_real:])],
+              "eval_mode": not self.seq.training})
+
+        # 8. History-aware meta-learner -----------------------------------
+        Z = stacking.meta_features([p_lgb], [p_gru], [w])
+        s = float(b["meta"].predict_proba(Z)[0, 1])
+        coef = dict(zip(stacking.META_FEATURES, b["meta"].coef_[0]))
+        bias_m = float(b["meta"].intercept_[0])
+        early = w < stacking.EARLY_WEEKS
+        w_lgb = coef["lgb_logit"] + (coef["lgb_logit x early"] if early else 0.0)
+        w_gru = coef["gru_logit"] + (coef["gru_logit x early"] if early else 0.0)
+        step(ScoringStage.META_STACKER, STAGE_TITLES[ScoringStage.META_STACKER],
+             {"terms": [{"name": n, "x": round(float(v), 4), "coef": round(float(coef[n]), 4)}
+                        for n, v in zip(stacking.META_FEATURES, Z[0])],
+              "bias": round(bias_m, 4), "p_stacked": round(s, 4),
+              "effective_weight_lgb": round(float(w_lgb), 3),
+              "effective_weight_gru": round(float(w_gru), 3), "early_history": early})
+
+        # 9. Calibration ----------------------------------------------------
+        risk = float(b["calibrator"].predict([s])[0])
+        step(ScoringStage.CALIBRATION, STAGE_TITLES[ScoringStage.CALIBRATION],
+             {"method": b["calibrator"].kind, "before": round(s, 4), "after": round(risk, 4)})
+
+        # 10. Cost-based tier -----------------------------------------------
+        tier = self.tier_of(risk)
+        step(ScoringStage.POLICY_GATE, STAGE_TITLES[ScoringStage.POLICY_GATE],
+             {"risk": round(risk, 4), "tier": tier,
+              "medium_threshold": round(self.medium_thr, 4),
+              "high_threshold": round(self.high_thr, 4),
+              "cost_fn": self.thresholds.get("cost_fn"), "cost_fp": self.thresholds.get("cost_fp")},
+             status="flag" if tier != "Low" else "ok")
+
+        # 11. Explanation + policy handoff ----------------------------------
+        seq_f: list[dict] = []
+        week_imp: list[dict] = []
+        if explain_seq:
+            attr = explain.integrated_gradients(self.seq, x, m)
+            seq_f = explain.seq_factors(attr, b["seq_cols"], cur)
+            per_week = np.abs(attr).sum(1)[-n_real:]
+            tot = per_week.sum() or 1.0
+            week_imp = [{"week": wk, "ig_share": float(v / tot), "attention": float(a)}
+                        for wk, v, a in zip(week_numbers, per_week, attn[-n_real:])]
+            week_imp.sort(key=lambda d: -d["ig_share"])
+        combined: dict[str, dict] = {}
+        for f, wt, src, key in ([(f, w_lgb, "LightGBM", "shap") for f in lgb_f]
+                                + [(f, w_gru, "GRU", "ig") for f in seq_f]):
+            c = combined.setdefault(f["feature"], {**f, "contribution": 0.0,
+                                                   "shap": None, "ig": None, "sources": []})
+            c["contribution"] += float(wt * f["contribution"])
+            c[key] = float(f["contribution"])
+            c["sources"].append(src)
+        combined = sorted(combined.values(), key=lambda d: -abs(d["contribution"]))
+        for c in combined:
+            c["direction"] = "increases_risk" if c["contribution"] > 0 else "decreases_risk"
+        step(ScoringStage.LANGGRAPH_HITL, STAGE_TITLES[ScoringStage.LANGGRAPH_HITL],
+             {"explain_seq": explain_seq,
+              "top_reasons": [{"feature": c["feature"], "label": c["label"],
+                               "effect": round(c["contribution"], 3), "sources": c["sources"]}
+                              for c in combined[:5]],
+              "handoff": "policy engine" if tier != "Low" else "monitor only"})
+
+        result = self._to_score_result(
+            cid=cid, week=week, w=w, risk=risk, tier=tier, p_lgb=p_lgb, p_gru=p_gru,
+            stack_raw=s, combined=combined, rules=rules, fired_names=fired_names,
+            attn=attn, n_real=n_real, steps=steps)
+        return {
+            "customer_id": cid, "week_idx": w, "week": str(week),
+            "risk": round(risk, 4), "tier": tier,
+            "p_lgb": round(p_lgb, 4), "p_gru": round(p_gru, 4), "stack_raw": round(s, 4),
+            "weights": {"lgb": float(w_lgb), "gru": float(w_gru), "early_history": early},
+            "thresholds": {"medium": self.medium_thr, "high": self.high_thr},
+            "factors": {"combined": combined[:8], "lgb": lgb_f, "gru": seq_f},
+            "week_importance": week_imp,
+            "prefilter": {"passed": bool(fired_names), "rules_fired": fired_names,
+                          "cascade_runs_gru": p_lgb >= b.get("cascade_threshold", 0.0)},
+            "overrides": {k: float(v) for k, v in (overrides or {}).items()},
+            "steps": steps,
+            "total_ms": round((time.perf_counter() - t0) * 1000, 2),
+            "result": result,
+        }
+
+    # -------------------------------------------------------------- output
+    def _to_score_result(self, *, cid, week, w, risk, tier, p_lgb, p_gru, stack_raw,
+                         combined, rules, fired_names, attn, n_real, steps) -> ScoreResult:
+        attributions = []
+        for i, c in enumerate(combined[:8]):
+            attributions.append(Attribution(
+                feature=str(c["feature"])[:64],
+                display_name=str(c.get("label"))[:128],
+                feature_value=(None if isinstance(c.get("value"), str) else float(c.get("value"))),
+                shap_value=(round(c["shap"], 6) if c.get("shap") is not None else None),
+                ig_value=(round(c["ig"], 6) if c.get("ig") is not None else None),
+                log_odds_contribution=round(float(c["contribution"]), 6),
+                rank=i + 1,
+            ))
+        fired = []
+        for r in rules:
+            if not r["fired"]:
+                continue
+            fired.append(FiredRule(
+                rule_id=str(r["rule"])[:64],
+                rule_name=str(r["field"])[:200],
+                description=f"{r['field']} {r['op']} {r['threshold']}"[:500],
+                severity=Severity.MEDIUM,
+                feature=str(r["feature"])[:64],
+                observed_value=float(r["value"]),
+                threshold=float(r["threshold"]),
+            ))
+        traces = [StageTrace(stage=s["stage"], duration_ms=float(s["ms"]),
+                             status=_STAGE_STATUS[s["status"]],
+                             detail=str(s["what"])[:500]) for s in steps]
+        return ScoreResult(
+            customer_id=cid,
+            observation_week=week if isinstance(week, date) else pd.Timestamp(week).date(),
+            week_idx=w,
+            model_version=MODEL_VERSION,
+            risk_score=round(float(risk), 6),
+            risk_tier=RiskTier(tier),
+            lgb_prob=round(float(p_lgb), 6),
+            gru_prob=round(float(p_gru), 6),
+            meta_raw_prob=round(float(stack_raw), 6),
+            top_factors=attributions,
+            fired_rules=fired,
+            attention_weights=[round(float(a), 6) for a in attn[-n_real:]],
+            stages=traces,
+        )
+
+    # ------------------------------------------------------------ public API
+    def score_from_history(self, hist_df: pd.DataFrame,
+                           overrides: dict[str, float] | None = None,
+                           explain_seq: bool = True,
+                           customer_id: str | None = None,
+                           observation_week: date | None = None) -> ScoreResult:
+        """Score one customer-week from a chronological (ASC) history window.
+
+        ``hist_df`` holds the canonical 46-col CSV / Cassandra columns for the
+        <=12 weeks ending at the target week. Counterfactual ``overrides`` are
+        applied to the last row only and never mutate the input frame.
+        """
+        return self.score_raw(hist_df, overrides=overrides, explain_seq=explain_seq,
+                              customer_id=customer_id,
+                              observation_week=observation_week)["result"]
+
+    def score_customer_week(self, customer_id: str, observation_week: Any,
+                            overrides: dict[str, float] | None = None,
+                            explain_seq: bool = True,
+                            history_loader: Callable | Any | None = None) -> ScoreResult:
+        """Fetch the causal window via the injected history loader and score it.
+
+        ``history_loader`` may be a callable ``(customer_id, observation_week)
+        -> DataFrame`` or a storage object with ``fetch_latest_window`` (e.g.
+        ``CassandraStore``), so ``src/streaming/scoring_worker.py`` can call
+        ``service.score_customer_week(cid, week)`` (loader injected at init) or
+        ``service.score_from_history(store.fetch_latest_window(cid, week))``.
+        """
+        loader = history_loader or self.history_loader
+        if loader is None:
+            raise RuntimeError(
+                "No history loader configured. Pass history_loader= to "
+                "ScorerService(...) or score_customer_week(...).")
+        if hasattr(loader, "fetch_latest_window"):
+            hist = loader.fetch_latest_window(customer_id, observation_week)
+        elif callable(loader):
+            hist = loader(customer_id, observation_week)
+        else:
+            raise TypeError(f"Unsupported history loader: {type(loader)!r}")
+        week = (observation_week if isinstance(observation_week, date)
+                else pd.Timestamp(observation_week).date()
+                if observation_week is not None else None)
+        return self.score_from_history(hist, overrides=overrides, explain_seq=explain_seq,
+                                       customer_id=str(customer_id), observation_week=week)
+
+    # ------------------------------------------------- counterfactual relief
+    def simulate_relief(self, hist_df: pd.DataFrame,
+                        method: InterventionMethod | str) -> dict:
+        """Deterministic what-if: apply one relief intervention to the last week
+        and re-score (explain_seq=False for speed). Exact LLD §5.1 mappings."""
+        m = method.value if isinstance(method, InterventionMethod) else str(method)
+        base = hist_df.iloc[-1]
+
+        if m == InterventionMethod.PAYMENT_HOLIDAY.value:
+            overrides = {
+                "emi_due_this_week": 0.0,
+                "emi_amount_inr": 0.0,
+                "net_cashflow_ratio": float(base["net_cashflow_ratio"])
+                + float(base["emi_to_income_ratio"]),
+                "available_funds_inr": float(base["available_funds_inr"])
+                + float(base["emi_amount_inr"]),
+            }
+        elif m == InterventionMethod.RESTRUCTURING.value:
+            overrides = {
+                "emi_amount_inr": float(base["emi_amount_inr"]) * RESTRUCTURING_EMI_CUT,
+                "emi_to_income_ratio": float(base["emi_to_income_ratio"]) * RESTRUCTURING_EMI_CUT,
+                "net_cashflow_ratio": float(base["net_cashflow_ratio"])
+                + 0.30 * float(base["emi_to_income_ratio"]),
+            }
+        elif m == InterventionMethod.FINANCIAL_COUNSELING.value:
+            overrides = {
+                "discretionary_spend_inr": float(base["discretionary_spend_inr"]) * 0.75,
+                "upi_to_lending_apps_count": 0.0,
+                "gambling_lottery_spend_inr": 0.0,
+            }
+        else:
+            raise ValueError(f"No relief mapping for intervention method {m!r}")
+
+        before = self.score_raw(hist_df, explain_seq=False)
+        after = self.score_raw(hist_df, overrides=overrides, explain_seq=False)
+        risk_before = float(before["risk"])
+        risk_after = float(after["risk"])
+        return {
+            "method": m,
+            "risk_before": risk_before,
+            "risk_after": risk_after,
+            "risk_delta_pct": (round((risk_after - risk_before) / risk_before * 100, 2)
+                               if risk_before > 0 else 0.0),
+            "risk_delta_pp": round((risk_after - risk_before) * 100, 2),
+            "new_tier": after["tier"],
+        }

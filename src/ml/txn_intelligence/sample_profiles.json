@@ -1,0 +1,1234 @@
+{
+  "gig_worker_rahul": {
+    "customer_id": "C001",
+    "name": "Rahul S.",
+    "profile": "Gig Worker - Ola/Uber Driver",
+    "description": "Primary income from ride-sharing, irregular salary",
+    "transactions_by_week": {
+      "2026-W01": [
+        {
+          "merchant": "OLA",
+          "amount": 3200
+        },
+        {
+          "merchant": "FUEL",
+          "amount": 800
+        },
+        {
+          "merchant": "SWIGGY",
+          "amount": 450
+        }
+      ],
+      "2026-W02": [
+        {
+          "merchant": "UBER",
+          "amount": 2800
+        },
+        {
+          "merchant": "FUEL",
+          "amount": 750
+        },
+        {
+          "merchant": "ZOMATO",
+          "amount": 380
+        }
+      ],
+      "2026-W03": [
+        {
+          "merchant": "RAPIDO",
+          "amount": 1900
+        },
+        {
+          "merchant": "FUEL",
+          "amount": 900
+        },
+        {
+          "merchant": "SPOTIFY",
+          "amount": 199
+        }
+      ],
+      "2026-W04": [
+        {
+          "merchant": "OLA",
+          "amount": 4100
+        },
+        {
+          "merchant": "FUEL",
+          "amount": 850
+        },
+        {
+          "merchant": "JIO",
+          "amount": 299
+        }
+      ],
+      "2026-W05": [
+        {
+          "merchant": "UBER",
+          "amount": 2200
+        },
+        {
+          "merchant": "FUEL",
+          "amount": 700
+        },
+        {
+          "merchant": "SWIGGY",
+          "amount": 520
+        }
+      ],
+      "2026-W06": [
+        {
+          "merchant": "RAPIDO",
+          "amount": 3500
+        },
+        {
+          "merchant": "FUEL",
+          "amount": 950
+        },
+        {
+          "merchant": "NETFLIX",
+          "amount": 499
+        }
+      ],
+      "2026-W07": [
+        {
+          "merchant": "OLA",
+          "amount": 2900
+        },
+        {
+          "merchant": "FUEL",
+          "amount": 800
+        },
+        {
+          "merchant": "ZOMATO",
+          "amount": 410
+        }
+      ],
+      "2026-W08": [
+        {
+          "merchant": "UBER",
+          "amount": 3800
+        },
+        {
+          "merchant": "FUEL",
+          "amount": 880
+        },
+        {
+          "merchant": "MYNTRA",
+          "amount": 1200
+        }
+      ],
+      "2026-W09": [
+        {
+          "merchant": "RAPIDO",
+          "amount": 2400
+        },
+        {
+          "merchant": "FUEL",
+          "amount": 720
+        },
+        {
+          "merchant": "SWIGGY",
+          "amount": 390
+        }
+      ],
+      "2026-W10": [
+        {
+          "merchant": "OLA",
+          "amount": 3100
+        },
+        {
+          "merchant": "FUEL",
+          "amount": 850
+        },
+        {
+          "merchant": "JIO",
+          "amount": 299
+        }
+      ],
+      "2026-W11": [
+        {
+          "merchant": "UBER",
+          "amount": 2700
+        },
+        {
+          "merchant": "FUEL",
+          "amount": 780
+        },
+        {
+          "merchant": "SPOTIFY",
+          "amount": 199
+        }
+      ],
+      "2026-W12": [
+        {
+          "merchant": "RAPIDO",
+          "amount": 3300
+        },
+        {
+          "merchant": "FUEL",
+          "amount": 900
+        },
+        {
+          "merchant": "ZOMATO",
+          "amount": 450
+        }
+      ]
+    }
+  },
+  "salaried_priya": {
+    "customer_id": "C002",
+    "name": "Priya M.",
+    "profile": "Salaried - IT Professional",
+    "description": "Stable monthly salary, controlled spending",
+    "transactions_by_week": {
+      "2026-W01": [
+        {
+          "merchant": "SALARY",
+          "amount": 85000
+        },
+        {
+          "merchant": "HDFC EMI",
+          "amount": 25000
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 2500
+        }
+      ],
+      "2026-W02": [
+        {
+          "merchant": "SWIGGY",
+          "amount": 800
+        },
+        {
+          "merchant": "NETFLIX",
+          "amount": 499
+        },
+        {
+          "merchant": "AMAZON",
+          "amount": 1500
+        }
+      ],
+      "2026-W03": [
+        {
+          "merchant": "ELECTRICITY",
+          "amount": 1800
+        },
+        {
+          "merchant": "BROADBAND",
+          "amount": 999
+        },
+        {
+          "merchant": "ZOMATO",
+          "amount": 650
+        }
+      ],
+      "2026-W04": [
+        {
+          "merchant": "MUTUAL FUND",
+          "amount": 10000
+        },
+        {
+          "merchant": "SWIGGY",
+          "amount": 700
+        },
+        {
+          "merchant": "SPOTIFY",
+          "amount": 199
+        }
+      ],
+      "2026-W05": [
+        {
+          "merchant": "SALARY",
+          "amount": 85000
+        },
+        {
+          "merchant": "HDFC EMI",
+          "amount": 25000
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 2800
+        }
+      ],
+      "2026-W06": [
+        {
+          "merchant": "INSURANCE",
+          "amount": 5000
+        },
+        {
+          "merchant": "AMAZON",
+          "amount": 3200
+        },
+        {
+          "merchant": "SWIGGY",
+          "amount": 900
+        }
+      ],
+      "2026-W07": [
+        {
+          "merchant": "ELECTRICITY",
+          "amount": 1650
+        },
+        {
+          "merchant": "SWIGGY",
+          "amount": 750
+        },
+        {
+          "merchant": "NETFLIX",
+          "amount": 499
+        }
+      ],
+      "2026-W08": [
+        {
+          "merchant": "SALARY",
+          "amount": 85000
+        },
+        {
+          "merchant": "HDFC EMI",
+          "amount": 25000
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 2600
+        }
+      ],
+      "2026-W09": [
+        {
+          "merchant": "MUTUAL FUND",
+          "amount": 10000
+        },
+        {
+          "merchant": "FLIPKART",
+          "amount": 2100
+        },
+        {
+          "merchant": "ZOMATO",
+          "amount": 680
+        }
+      ],
+      "2026-W10": [
+        {
+          "merchant": "BROADBAND",
+          "amount": 999
+        },
+        {
+          "merchant": "SWIGGY",
+          "amount": 820
+        },
+        {
+          "merchant": "SPOTIFY",
+          "amount": 199
+        }
+      ],
+      "2026-W11": [
+        {
+          "merchant": "SALARY",
+          "amount": 85000
+        },
+        {
+          "merchant": "HDFC EMI",
+          "amount": 25000
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 2400
+        }
+      ],
+      "2026-W12": [
+        {
+          "merchant": "ELECTRICITY",
+          "amount": 1900
+        },
+        {
+          "merchant": "AMAZON",
+          "amount": 1800
+        },
+        {
+          "merchant": "SWIGGY",
+          "amount": 710
+        }
+      ]
+    }
+  },
+  "gambler_vicky": {
+    "customer_id": "C003",
+    "name": "Vicky K.",
+    "profile": "High Risk - Gambling Activity",
+    "description": "Escalating gambling transactions, declining salary",
+    "transactions_by_week": {
+      "2026-W01": [
+        {
+          "merchant": "SALARY",
+          "amount": 35000
+        },
+        {
+          "merchant": "DREAM11",
+          "amount": 2000
+        },
+        {
+          "merchant": "BETWAY",
+          "amount": 1500
+        }
+      ],
+      "2026-W02": [
+        {
+          "merchant": "SALARY",
+          "amount": 32000
+        },
+        {
+          "merchant": "DREAM11",
+          "amount": 5000
+        },
+        {
+          "merchant": "BETWAY",
+          "amount": 3000
+        }
+      ],
+      "2026-W03": [
+        {
+          "merchant": "SALARY",
+          "amount": 35000
+        },
+        {
+          "merchant": "CASINO",
+          "amount": 8000
+        },
+        {
+          "merchant": "BETWAY",
+          "amount": 4500
+        }
+      ],
+      "2026-W04": [
+        {
+          "merchant": "DREAM11",
+          "amount": 12000
+        },
+        {
+          "merchant": "LOTTERY",
+          "amount": 5000
+        },
+        {
+          "merchant": "ATM",
+          "amount": 10000
+        }
+      ],
+      "2026-W05": [
+        {
+          "merchant": "SALARY",
+          "amount": 28000
+        },
+        {
+          "merchant": "BETWAY",
+          "amount": 8000
+        },
+        {
+          "merchant": "POKER",
+          "amount": 6000
+        }
+      ],
+      "2026-W06": [
+        {
+          "merchant": "DREAM11",
+          "amount": 15000
+        },
+        {
+          "merchant": "CASINO",
+          "amount": 12000
+        },
+        {
+          "merchant": "ATM",
+          "amount": 15000
+        }
+      ],
+      "2026-W07": [
+        {
+          "merchant": "SALARY",
+          "amount": 25000
+        },
+        {
+          "merchant": "BETWAY",
+          "amount": 10000
+        },
+        {
+          "merchant": "LOTTERY",
+          "amount": 8000
+        }
+      ],
+      "2026-W08": [
+        {
+          "merchant": "DREAM11",
+          "amount": 18000
+        },
+        {
+          "merchant": "RUMMY",
+          "amount": 9000
+        },
+        {
+          "merchant": "ATM",
+          "amount": 12000
+        }
+      ],
+      "2026-W09": [
+        {
+          "merchant": "SALARY",
+          "amount": 22000
+        },
+        {
+          "merchant": "BETWAY",
+          "amount": 15000
+        },
+        {
+          "merchant": "CASINO",
+          "amount": 10000
+        }
+      ],
+      "2026-W10": [
+        {
+          "merchant": "DREAM11",
+          "amount": 25000
+        },
+        {
+          "merchant": "POKER",
+          "amount": 15000
+        },
+        {
+          "merchant": "ATM",
+          "amount": 20000
+        }
+      ],
+      "2026-W11": [
+        {
+          "merchant": "SALARY",
+          "amount": 18000
+        },
+        {
+          "merchant": "BETWAY",
+          "amount": 20000
+        },
+        {
+          "merchant": "LOTTERY",
+          "amount": 12000
+        }
+      ],
+      "2026-W12": [
+        {
+          "merchant": "DREAM11",
+          "amount": 30000
+        },
+        {
+          "merchant": "CASINO",
+          "amount": 25000
+        },
+        {
+          "merchant": "ATM",
+          "amount": 25000
+        }
+      ]
+    }
+  },
+  "luxury_spender_amit": {
+    "customer_id": "C004",
+    "name": "Amit J.",
+    "profile": "High Spender - Luxury",
+    "description": "High income but increasing luxury spending",
+    "transactions_by_week": {
+      "2026-W01": [
+        {
+          "merchant": "SALARY",
+          "amount": 150000
+        },
+        {
+          "merchant": "TANISHQ",
+          "amount": 25000
+        },
+        {
+          "merchant": "AMAZON",
+          "amount": 5000
+        }
+      ],
+      "2026-W02": [
+        {
+          "merchant": "SALARY",
+          "amount": 150000
+        },
+        {
+          "merchant": "FLIPKART",
+          "amount": 15000
+        },
+        {
+          "merchant": "NETFLIX",
+          "amount": 499
+        }
+      ],
+      "2026-W03": [
+        {
+          "merchant": "TANISHQ",
+          "amount": 50000
+        },
+        {
+          "merchant": "AMAZON",
+          "amount": 8000
+        },
+        {
+          "merchant": "SWIGGY",
+          "amount": 2000
+        }
+      ],
+      "2026-W04": [
+        {
+          "merchant": "SALARY",
+          "amount": 150000
+        },
+        {
+          "merchant": "ROLEX",
+          "amount": 150000
+        },
+        {
+          "merchant": "MYNTRA",
+          "amount": 25000
+        }
+      ],
+      "2026-W05": [
+        {
+          "merchant": "LUXURY CAR",
+          "amount": 500000
+        },
+        {
+          "merchant": "TANISHQ",
+          "amount": 75000
+        },
+        {
+          "merchant": "AMAZON",
+          "amount": 12000
+        }
+      ],
+      "2026-W06": [
+        {
+          "merchant": "SALARY",
+          "amount": 150000
+        },
+        {
+          "merchant": "DIOR",
+          "amount": 45000
+        },
+        {
+          "merchant": "FLIPKART",
+          "amount": 18000
+        }
+      ],
+      "2026-W07": [
+        {
+          "merchant": "TANISHQ",
+          "amount": 100000
+        },
+        {
+          "merchant": "GUCCI",
+          "amount": 85000
+        },
+        {
+          "merchant": "SWIGGY",
+          "amount": 3500
+        }
+      ],
+      "2026-W08": [
+        {
+          "merchant": "SALARY",
+          "amount": 150000
+        },
+        {
+          "merchant": "AMAZON",
+          "amount": 22000
+        },
+        {
+          "merchant": "NETFLIX",
+          "amount": 499
+        }
+      ],
+      "2026-W09": [
+        {
+          "merchant": "HERMES",
+          "amount": 120000
+        },
+        {
+          "merchant": "MYNTRA",
+          "amount": 35000
+        },
+        {
+          "merchant": "AMAZON",
+          "amount": 15000
+        }
+      ],
+      "2026-W10": [
+        {
+          "merchant": "SALARY",
+          "amount": 150000
+        },
+        {
+          "merchant": "PRADA",
+          "amount": 95000
+        },
+        {
+          "merchant": "FLIPKART",
+          "amount": 20000
+        }
+      ],
+      "2026-W11": [
+        {
+          "merchant": "TANISHQ",
+          "amount": 150000
+        },
+        {
+          "merchant": "CAR",
+          "amount": 300000
+        },
+        {
+          "merchant": "AMAZON",
+          "amount": 18000
+        }
+      ],
+      "2026-W12": [
+        {
+          "merchant": "SALARY",
+          "amount": 150000
+        },
+        {
+          "merchant": "ROLEX",
+          "amount": 250000
+        },
+        {
+          "merchant": "SWIGGY",
+          "amount": 4000
+        }
+      ]
+    }
+  },
+  "struggling_family": {
+    "customer_id": "C005",
+    "name": "Sunita R.",
+    "profile": "Struggling - High Lending App Usage",
+    "description": "Multiple lending apps, financial stress indicators",
+    "transactions_by_week": {
+      "2026-W01": [
+        {
+          "merchant": "SALARY",
+          "amount": 28000
+        },
+        {
+          "merchant": "CRED",
+          "amount": 5000
+        },
+        {
+          "merchant": "KREDITBEE",
+          "amount": 3000
+        }
+      ],
+      "2026-W02": [
+        {
+          "merchant": "CRED",
+          "amount": 8000
+        },
+        {
+          "merchant": "CASHE",
+          "amount": 5000
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 3500
+        }
+      ],
+      "2026-W03": [
+        {
+          "merchant": "SALARY",
+          "amount": 26000
+        },
+        {
+          "merchant": "KREDITBEE",
+          "amount": 7000
+        },
+        {
+          "merchant": "SLICE",
+          "amount": 4000
+        }
+      ],
+      "2026-W04": [
+        {
+          "merchant": "CRED",
+          "amount": 10000
+        },
+        {
+          "merchant": "EARLYSALARY",
+          "amount": 6000
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 3200
+        }
+      ],
+      "2026-W05": [
+        {
+          "merchant": "SALARY",
+          "amount": 24000
+        },
+        {
+          "merchant": "CRED",
+          "amount": 12000
+        },
+        {
+          "merchant": "KREDITBEE",
+          "amount": 8000
+        }
+      ],
+      "2026-W06": [
+        {
+          "merchant": "CASHE",
+          "amount": 10000
+        },
+        {
+          "merchant": "SLICE",
+          "amount": 7000
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 3000
+        }
+      ],
+      "2026-W07": [
+        {
+          "merchant": "SALARY",
+          "amount": 22000
+        },
+        {
+          "merchant": "CRED",
+          "amount": 15000
+        },
+        {
+          "merchant": "KREDITBEE",
+          "amount": 9000
+        }
+      ],
+      "2026-W08": [
+        {
+          "merchant": "EARLYSALARY",
+          "amount": 12000
+        },
+        {
+          "merchant": "CASHE",
+          "amount": 8000
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 2800
+        }
+      ],
+      "2026-W09": [
+        {
+          "merchant": "SALARY",
+          "amount": 20000
+        },
+        {
+          "merchant": "CRED",
+          "amount": 18000
+        },
+        {
+          "merchant": "SLICE",
+          "amount": 10000
+        }
+      ],
+      "2026-W10": [
+        {
+          "merchant": "KREDITBEE",
+          "amount": 15000
+        },
+        {
+          "merchant": "CASHE",
+          "amount": 12000
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 2500
+        }
+      ],
+      "2026-W11": [
+        {
+          "merchant": "SALARY",
+          "amount": 18000
+        },
+        {
+          "merchant": "CRED",
+          "amount": 20000
+        },
+        {
+          "merchant": "EARLYSALARY",
+          "amount": 15000
+        }
+      ],
+      "2026-W12": [
+        {
+          "merchant": "CRED",
+          "amount": 25000
+        },
+        {
+          "merchant": "KREDITBEE",
+          "amount": 18000
+        },
+        {
+          "merchant": "SLICE",
+          "amount": 12000
+        }
+      ]
+    }
+  },
+  "mixed_income_kiran": {
+    "customer_id": "C006",
+    "name": "Kiran P.",
+    "profile": "Mixed Income - Part-time Gig",
+    "description": "Primary salary + side gig income, moderate risk",
+    "transactions_by_week": {
+      "2026-W01": [
+        {
+          "merchant": "SALARY",
+          "amount": 45000
+        },
+        {
+          "merchant": "UBER",
+          "amount": 3500
+        },
+        {
+          "merchant": "SWIGGY",
+          "amount": 800
+        }
+      ],
+      "2026-W02": [
+        {
+          "merchant": "SALARY",
+          "amount": 45000
+        },
+        {
+          "merchant": "OLA",
+          "amount": 2800
+        },
+        {
+          "merchant": "ZOMATO",
+          "amount": 650
+        }
+      ],
+      "2026-W03": [
+        {
+          "merchant": "UBER",
+          "amount": 4200
+        },
+        {
+          "merchant": "RAPIDO",
+          "amount": 2500
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 3000
+        }
+      ],
+      "2026-W04": [
+        {
+          "merchant": "SALARY",
+          "amount": 45000
+        },
+        {
+          "merchant": "OLA",
+          "amount": 3100
+        },
+        {
+          "merchant": "AMAZON",
+          "amount": 2500
+        }
+      ],
+      "2026-W05": [
+        {
+          "merchant": "UBER",
+          "amount": 5500
+        },
+        {
+          "merchant": "SWIGGY",
+          "amount": 1200
+        },
+        {
+          "merchant": "FLIPKART",
+          "amount": 4000
+        }
+      ],
+      "2026-W06": [
+        {
+          "merchant": "SALARY",
+          "amount": 45000
+        },
+        {
+          "merchant": "OLA",
+          "amount": 3800
+        },
+        {
+          "merchant": "ZOMATO",
+          "amount": 900
+        }
+      ],
+      "2026-W07": [
+        {
+          "merchant": "RAPIDO",
+          "amount": 4500
+        },
+        {
+          "merchant": "URBANCOMPANY",
+          "amount": 2000
+        },
+        {
+          "merchant": "NETFLIX",
+          "amount": 499
+        }
+      ],
+      "2026-W08": [
+        {
+          "merchant": "SALARY",
+          "amount": 45000
+        },
+        {
+          "merchant": "UBER",
+          "amount": 3200
+        },
+        {
+          "merchant": "SWIGGY",
+          "amount": 750
+        }
+      ],
+      "2026-W09": [
+        {
+          "merchant": "OLA",
+          "amount": 4800
+        },
+        {
+          "merchant": "RAPIDO",
+          "amount": 2100
+        },
+        {
+          "merchant": "AMAZON",
+          "amount": 3500
+        }
+      ],
+      "2026-W10": [
+        {
+          "merchant": "SALARY",
+          "amount": 45000
+        },
+        {
+          "merchant": "UBER",
+          "amount": 3600
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 2800
+        }
+      ],
+      "2026-W11": [
+        {
+          "merchant": "OLA",
+          "amount": 5200
+        },
+        {
+          "merchant": "SWIGGY",
+          "amount": 1800
+        },
+        {
+          "merchant": "FLIPKART",
+          "amount": 2200
+        }
+      ],
+      "2026-W12": [
+        {
+          "merchant": "SALARY",
+          "amount": 45000
+        },
+        {
+          "merchant": "UBER",
+          "amount": 4000
+        },
+        {
+          "merchant": "ZOMATO",
+          "amount": 850
+        }
+      ]
+    }
+  },
+  "minimal_tracking": {
+    "customer_id": "C007",
+    "name": "Raj M.",
+    "profile": "Low Risk - Minimal Activity",
+    "description": "Stable income, essential spending only",
+    "transactions_by_week": {
+      "2026-W01": [
+        {
+          "merchant": "SALARY",
+          "amount": 65000
+        },
+        {
+          "merchant": "EMI",
+          "amount": 15000
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 4000
+        }
+      ],
+      "2026-W02": [
+        {
+          "merchant": "EMI",
+          "amount": 15000
+        },
+        {
+          "merchant": "ELECTRICITY",
+          "amount": 2000
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 3800
+        }
+      ],
+      "2026-W03": [
+        {
+          "merchant": "SALARY",
+          "amount": 65000
+        },
+        {
+          "merchant": "EMI",
+          "amount": 15000
+        },
+        {
+          "merchant": "BROADBAND",
+          "amount": 999
+        }
+      ],
+      "2026-W04": [
+        {
+          "merchant": "EMI",
+          "amount": 15000
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 4200
+        },
+        {
+          "merchant": "WATER",
+          "amount": 450
+        }
+      ],
+      "2026-W05": [
+        {
+          "merchant": "SALARY",
+          "amount": 65000
+        },
+        {
+          "merchant": "EMI",
+          "amount": 15000
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 3900
+        }
+      ],
+      "2026-W06": [
+        {
+          "merchant": "EMI",
+          "amount": 15000
+        },
+        {
+          "merchant": "ELECTRICITY",
+          "amount": 2200
+        },
+        {
+          "merchant": "INSURANCE",
+          "amount": 3000
+        }
+      ],
+      "2026-W07": [
+        {
+          "merchant": "SALARY",
+          "amount": 65000
+        },
+        {
+          "merchant": "EMI",
+          "amount": 15000
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 4100
+        }
+      ],
+      "2026-W08": [
+        {
+          "merchant": "EMI",
+          "amount": 15000
+        },
+        {
+          "merchant": "BROADBAND",
+          "amount": 999
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 3700
+        }
+      ],
+      "2026-W09": [
+        {
+          "merchant": "SALARY",
+          "amount": 65000
+        },
+        {
+          "merchant": "EMI",
+          "amount": 15000
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 4000
+        }
+      ],
+      "2026-W10": [
+        {
+          "merchant": "EMI",
+          "amount": 15000
+        },
+        {
+          "merchant": "ELECTRICITY",
+          "amount": 2100
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 3800
+        }
+      ],
+      "2026-W11": [
+        {
+          "merchant": "SALARY",
+          "amount": 65000
+        },
+        {
+          "merchant": "EMI",
+          "amount": 15000
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 3950
+        }
+      ],
+      "2026-W12": [
+        {
+          "merchant": "EMI",
+          "amount": 15000
+        },
+        {
+          "merchant": "WATER",
+          "amount": 450
+        },
+        {
+          "merchant": "GROCERY",
+          "amount": 4050
+        }
+      ]
+    }
+  }
+}
