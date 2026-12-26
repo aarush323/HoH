@@ -765,10 +765,10 @@ def test_deployment_exposes_only_frontend_and_trusts_edge_proxy() -> None:
         "127.0.0.1:${DISPATCH_WORKER_HOST_PORT:-9103}:9103",
     ):
         assert binding in compose, binding
-    assert '"${FRONTEND_HOST_PORT:-3000}:80"' in compose
+    assert '"${FRONTEND_HOST_PORT:-3000}:8080"' in compose
     assert '"--proxy-headers", "--forwarded-allow-ips", "*", "--no-server-header"' in compose
-    assert compose.count("no-new-privileges:true") == 5
-    assert compose.count("cap_drop:\n      - ALL") == 5
+    assert compose.count("no-new-privileges:true") == 6
+    assert compose.count("cap_drop:\n      - ALL") == 6
     assert "condition: service_healthy" in _compose_service_block(compose, "frontend")
 
     nginx = (ROOT / "nginx" / "default.conf").read_text(encoding="utf-8")
@@ -810,6 +810,11 @@ def test_deployment_exposes_only_frontend_and_trusts_edge_proxy() -> None:
     assert "libgomp1" in runtime_stage
     frontend_dockerfile = (ROOT / "Dockerfile.frontend").read_text(encoding="utf-8")
     assert "nginx/security-headers.inc /etc/nginx/security-headers.inc" in frontend_dockerfile
+    assert "nginxinc/nginx-unprivileged:1.27-alpine" in frontend_dockerfile
+    assert "USER 101:101" in frontend_dockerfile
+    assert "EXPOSE 8080" in frontend_dockerfile
+    assert "listen 8080;" in nginx
+    assert "listen 80;" not in nginx
 
 
 # ---------------------------------------------------------------------------
@@ -1111,3 +1116,83 @@ def test_batch_021_deployment_restart_grace_health_and_loadline_docs(monkeypatch
         "GET `/health`",
     ):
         assert stale not in loadline
+
+
+# ---------------------------------------------------------------------------
+# Batch 022: poll-loop fault tolerance, atomic init, Compose resource/log hardening
+# ---------------------------------------------------------------------------
+def test_batch_022_fault_tolerant_workers_and_hardened_runtime() -> None:
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    active = "\n".join(
+        line for line in compose.splitlines() if not line.strip().startswith("#")
+    )
+    assert "x-logging: &default-logging" in active
+    assert 'max-size: "10m"' in active
+    assert 'max-file: "3"' in active
+    services = (
+        "kafka",
+        "cassandra",
+        "postgres",
+        "redis",
+        "migrator",
+        "api",
+        "scoring-worker",
+        "agent-worker",
+        "dispatch-worker",
+        "frontend",
+    )
+    for service in services:
+        block = _compose_service_block(compose, service)
+        assert "logging: *default-logging" in block, service
+        limits = block.split("deploy:", 1)[1].split("networks:", 1)[0]
+        assert "resources:" in limits and "limits:" in limits, service
+        assert "cpus:" in limits and "memory:" in limits, service
+
+    redis = _compose_service_block(compose, "redis")
+    assert "--appendonly" in redis and "--appendfsync" in redis and "everysec" in redis
+    assert "--maxmemory-policy" in redis and "noeviction" in redis
+    assert "allkeys-lru" not in redis
+
+    frontend = _compose_service_block(compose, "frontend")
+    assert "no-new-privileges:true" in frontend
+    assert "cap_drop:\n      - ALL" in frontend
+    assert "${FRONTEND_HOST_PORT:-3000}:8080" in frontend
+    assert "127.0.0.1:8080/" in frontend
+
+    nginx = (ROOT / "nginx" / "default.conf").read_text(encoding="utf-8")
+    assert "listen 8080;" in nginx
+    dockerfile = (ROOT / "Dockerfile.frontend").read_text(encoding="utf-8")
+    assert "FROM nginxinc/nginx-unprivileged:1.27-alpine AS runtime" in dockerfile
+    assert "USER 101:101" in dockerfile
+    assert "EXPOSE 8080" in dockerfile
+    assert "http://127.0.0.1:8080/" in dockerfile
+    assert "FROM nginx:" not in dockerfile
+
+    kafka_base = (SRC / "streaming" / "kafka_base.py").read_text(encoding="utf-8")
+    for token in (
+        "candidate = AIOKafkaProducer(**kwargs)",
+        "record_kafka_poll_failure",
+        "record_kafka_consumer_reconnect",
+        "worker_poll_recovered",
+        "_reconnect_consumer",
+        'snapshot.get("status") != "ok"',
+    ):
+        assert token in kafka_base, token
+    assert '_handle_poll_failure' in kafka_base
+    assert 'if path in ("/ready", "/readyz"):' in kafka_base
+    assert '"503 Service Unavailable"' in kafka_base
+    assert "self._producer = AIOKafkaProducer(**kwargs)" not in kafka_base
+
+    store = (SRC / "storage" / "cassandra" / "store.py").read_text(encoding="utf-8")
+    assert "cluster = Cluster(" in store
+    assert "cluster.shutdown()" in store
+    assert "self._prepared = prepared" in store
+
+    main = (SRC / "api" / "main.py").read_text(encoding="utf-8")
+    assert 'checks["kafka"] = _kafka' in main
+    assert "from ..streaming.kafka_base import get_producer" in main
+
+    settings = Settings(_env_file=None)
+    assert settings.kafka_poll_error_backoff_ms == 500
+    assert settings.kafka_poll_error_max_backoff_ms == 10_000
+    assert settings.kafka_consumer_reconnect_failures == 5

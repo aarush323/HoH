@@ -23,6 +23,14 @@ Kafka KRaft
 
 Container services: `kafka`, `cassandra`, `postgres`, `redis`, `migrator` (one-shot Alembic + CQL + topics + RBAC seed), `api`, `scoring-worker`, `agent-worker`, `dispatch-worker`, `frontend`.
 
+## Runtime resilience and deployment hardening
+
+- **Fault-tolerant Kafka workers** — manual commits, retry/DLQ routing, transient poll failures handled with jittered exponential backoff (`KAFKA_POLL_ERROR_BACKOFF_MS`, `KAFKA_POLL_ERROR_MAX_BACKOFF_MS`), owned-consumer recreation after `KAFKA_CONSUMER_RECONNECT_FAILURES`, stop-aware sleeps, and graceful drain.
+- **Separate liveness and readiness** — worker `HealthServer` serves `/health`/`/healthz` (liveness) and `/ready`/`/readyz` (`503` while degraded/starting/stopping); API `/api/ready` always includes Kafka even after a boot-time producer failure and retries producer start lazily.
+- **Atomic initialization** — Kafka producer start and Cassandra cluster/statement preparation clean up failed candidates so retries do not leak clients; metrics track poll failures and reconnects.
+- **Durable Redis** — AOF (`appendonly yes`, `appendfsync everysec`) with `maxmemory-policy noeviction` so idempotency, rate-limit, replay-dedup, and SSE state keys are never silently evicted.
+- **Hardened containers** — per-service CPU/memory limits, JSON log rotation (`10m`, 3 files), and a non-root unprivileged Nginx edge (`nginx-unprivileged:1.27-alpine`, UID/GID 101, internal port `8080`, `cap_drop: ALL`, `no-new-privileges`); only the frontend edge is published publicly.
+
 ## Stack
 
 | Layer | Technology |
@@ -42,9 +50,10 @@ docker compose up --build -d  # 10 services; migrator runs schema + seeds RBAC
 ./run_demo.sh status
 ```
 
-- UI: http://localhost:3000
+- UI (edge): http://localhost:3000
 - API docs: http://localhost:8000/api/docs
-- Health: http://localhost:8000/api/health · Readiness: http://localhost:8000/api/ready
+- API health: http://localhost:8000/api/health · readiness: http://localhost:8000/api/ready
+- Worker health/readiness: `http://127.0.0.1:9101` (scoring), `9102` (agent), `9103` (dispatch) — `/health`, `/ready`, `/metrics`
 
 Demo accounts (seeded when `SEED_DEMO_USERS=true`, password `EarlySignal!123`):
 
@@ -77,7 +86,7 @@ artifacts/       trained EWS bundle (bundle.joblib, lgb_model.txt, seq_model.pt)
 reports/         metrics.json (holdout AUC, calibration, ablations)
 frontend/        React SPA (Live Ops, Watchlist, Customer 360, Approvals, Voice Studio, Model Report)
 tests/           unit + integration contract suites
-docs/            HLD.md, LLD.md, SWARM_PLAN.md
+docs/            HLD.md, LLD.md, LOADLINE.md, SWARM_PLAN.md, governance/ (PROGRESS, ADRs, task pool)
 ```
 
 ## Tests
@@ -93,3 +102,4 @@ cd frontend && npm test && npm run build
 - **Zero fake data** — every KPI, chart, and stream row comes from real storage/ML/SSE/WebSocket data.
 - **Edge-native voice** — audio stays in browser AudioWorklets and memory; no temp WAV files or server-side audio devices.
 - **Single source of truth** — domain enums, event topics, schemas, and configuration live in `src/domain` and `src/core`.
+- **Fault tolerance by construction** — transient Kafka/broker failures degrade readiness without failing liveness, owned consumers reconnect with bounded backoff, failed client initialization is atomic, and container/runtime limits plus log rotation prevent noisy-neighbor and disk-fill outages.

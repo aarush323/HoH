@@ -8,6 +8,7 @@
 2. **Infra services** — Kafka KRaft (no Zookeeper), Cassandra 4.1, Postgres 16, and Redis 7.2. Loadline discovers the application from `build` + HTTP healthcheck, not from broker images.
 3. **Compose project isolation** — no fixed `container_name` is set on any service. The Compose project name defaults to `early-signal` and can be overridden with `COMPOSE_PROJECT_NAME`; every host port binding defaults to the loopback host port below and can be overridden with a `<SERVICE>_HOST_PORT` env var (`KAFKA_HOST_PORT`, `CASSANDRA_HOST_PORT`, `POSTGRES_HOST_PORT`, `REDIS_HOST_PORT`, `API_HOST_PORT`, `SCORING_WORKER_HOST_PORT`, `AGENT_WORKER_HOST_PORT`, `DISPATCH_WORKER_HOST_PORT`, `FRONTEND_HOST_PORT`). Override both to run parallel projects without project or port collisions.
 4. **No Loadline-specific hacks** in the HoH codebase — the compose topology is the same topology used for local and production-like runs.
+5. **Hardened runtime defaults** — the frontend edge maps `${FRONTEND_HOST_PORT:-3000}` to internal unprivileged Nginx port `8080` (UID/GID 101, capabilities dropped), all services have CPU/memory limits and rotated JSON logs, and Redis keeps AOF durability with `noeviction`. Worker containers expose liveness `/health` and readiness `/ready` on their settings-driven ports (`9101`–`9103`); API `/api/ready` reports dependency readiness including Kafka.
 
 ## Commands (from Loadline repo)
 

@@ -583,3 +583,136 @@ def test_txn_intelligence_offloads_synchronous_pipeline(monkeypatch: pytest.Monk
     )
     assert result == {"count": 2}
     assert worker_threads and worker_threads[0] != threading.get_ident()
+
+
+def test_kafka_producer_start_failure_is_atomic_and_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    instances: list[Any] = []
+
+    class FlakyProducer:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.start_calls = 0
+            self.stop_calls = 0
+            self.fail_start = not instances
+            instances.append(self)
+
+        async def start(self) -> "FlakyProducer":
+            self.start_calls += 1
+            if self.fail_start:
+                raise ConnectionError("broker unavailable")
+            return self
+
+        async def stop(self) -> None:
+            self.stop_calls += 1
+
+        async def flush(self) -> None:
+            return None
+
+    monkeypatch.setattr(kafka_base, "AIOKAFKA_AVAILABLE", True)
+    monkeypatch.setattr(kafka_base, "AIOKafkaProducer", FlakyProducer)
+
+    async def scenario() -> kafka_base.IdempotentProducer:
+        producer = kafka_base.IdempotentProducer(
+            settings=Settings(_env_file=None)
+        )
+        with pytest.raises(ConnectionError):
+            await producer.start()
+        assert producer.started is False
+        assert producer.raw is None
+        assert instances[0].stop_calls == 1
+
+        await producer.start()
+        assert producer.started is True
+        assert producer.raw is instances[1]
+        assert instances[0].start_calls == 1
+        assert instances[1].start_calls == 1
+        await producer.stop()
+        assert instances[1].stop_calls == 1
+        return producer
+
+    asyncio.run(scenario())
+
+
+def test_cassandra_connect_and_prepare_failures_do_not_leak_clusters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from src.storage.cassandra.store import CassandraStore
+
+    state = {"mode": "connect", "clusters": []}
+
+    class FakeSession:
+        def __init__(self, fail_prepare: bool = False) -> None:
+            self.fail_prepare = fail_prepare
+            self.default_timeout = None
+            self.prepared: list[str] = []
+
+        def prepare(self, statement: str) -> Any:
+            if self.fail_prepare:
+                raise RuntimeError("prepare failed")
+            self.prepared.append(statement)
+            return object()
+
+    class FakeCluster:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.shutdown_called = False
+            state["clusters"].append(self)
+
+        def connect(self, keyspace: str) -> FakeSession:
+            if state["mode"] == "connect":
+                raise ConnectionError("cassandra unreachable")
+            return FakeSession(fail_prepare=state["mode"] == "prepare")
+
+        def shutdown(self) -> None:
+            self.shutdown_called = True
+
+    auth = types.ModuleType("cassandra.auth")
+    auth.PlainTextAuthProvider = lambda **kwargs: object()
+    cluster_module = types.ModuleType("cassandra.cluster")
+    cluster_module.Cluster = FakeCluster
+    policies = types.ModuleType("cassandra.policies")
+    policies.DCAwareRoundRobinPolicy = lambda **kwargs: object()
+    policies.TokenAwarePolicy = lambda policy: policy
+    package = types.ModuleType("cassandra")
+    package.__path__ = []
+    monkeypatch.setitem(sys.modules, "cassandra", package)
+    monkeypatch.setitem(sys.modules, "cassandra.auth", auth)
+    monkeypatch.setitem(sys.modules, "cassandra.cluster", cluster_module)
+    monkeypatch.setitem(sys.modules, "cassandra.policies", policies)
+
+    store = object.__new__(CassandraStore)
+    store.contact_points = ["c1"]
+    store.port = 9042
+    store.keyspace = "ks"
+    store._username = None
+    store._password = None
+    store._connect_timeout = 1
+    store._request_timeout = 2
+    store._cluster = None
+    store._session = None
+    store._prepared = {}
+    store._connect_lock = threading.Lock()
+
+    with pytest.raises(ConnectionError):
+        store._ensure_session()
+    assert store._cluster is None and store._session is None
+    assert state["clusters"][0].shutdown_called is True
+
+    state["mode"] = "prepare"
+    with pytest.raises(RuntimeError):
+        store._ensure_session()
+    assert store._cluster is None and store._session is None
+    assert state["clusters"][1].shutdown_called is True
+
+    state["mode"] = "ok"
+    session = store._ensure_session()
+    assert store._session is session
+    assert store._cluster is state["clusters"][2]
+    assert len(store._prepared) == 6
+    assert store._ensure_session() is session
+    assert len(state["clusters"]) == 3

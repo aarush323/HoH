@@ -11,11 +11,11 @@ The tree below is the final migrated layout. It is the target for parallel agent
 ### Canonical Directory Tree
 ```text
 HoH/
-├── docker-compose.yml                 # KRaft Kafka, Cassandra 4.1, Postgres 16, Redis 7.2, migrator, api, 3 workers, frontend; internal ports loopback-only; no fixed container_name
+├── docker-compose.yml                 # KRaft Kafka, Cassandra 4.1, Postgres 16, Redis 7.2 (AOF/noeviction), migrator, api, 3 workers, frontend; loopback-only internal ports; resource limits + log rotation; no fixed container_name
 ├── Dockerfile.backend                 # Multi-stage deps->runtime, non-root appuser, no compilers in runtime, no CSV baked in
-├── Dockerfile.frontend                # Multi-stage Node 22 build -> Nginx Alpine reverse proxy
+├── Dockerfile.frontend                # Multi-stage Node 22 build -> nginx-unprivileged:1.27-alpine (UID/GID 101, internal port 8080)
 ├── nginx/
-│   ├── default.conf                   # Static SPA + /api (SSE buffering off, keepalive) + /ws upgrade + /metrics 404
+│   ├── default.conf                   # Static SPA + /api (SSE buffering off, keepalive) + /ws upgrade + /metrics 404; listens on 8080
 │   └── security-headers.inc           # Shared CSP/security headers included by locations that set add_header
 ├── pyproject.toml / requirements.txt  # Pinned versions (incl. optional twilio, langgraph-checkpoint-postgres, silero-vad)
 ├── .env.example                       # Complete documented env vars (zero hardcoded secrets)
@@ -52,7 +52,7 @@ HoH/
 │   │   │       └── dashboard.py       # Shared metric SQL fragments + one-statement full_snapshot (zero fake constants)
 │   │   ├── cassandra/
 │   │   │   ├── migrations/001_init.cql # DESC-clustered time-series schema
-│   │   │   └── store.py               # Process-wide singleton session + prepared statements (zero DDL at runtime)
+│   │   │   └── store.py               # Process-wide singleton session + prepared statements; atomic connect/prepare cleanup (zero DDL at runtime)
 │   │   └── redis/
 │   │       └── client.py              # Async redis client (Pub/Sub SSE, versioned cache, atomic SADD/locks, socket timeouts)
 │   ├── ml/
@@ -93,7 +93,7 @@ HoH/
 │   │   ├── session.py                 # Per-call VoiceSession (zero globals, barge-in cancellation, latency telemetry)
 │   │   └── twilio_adapter.py          # Clean TwilioMediaStreamsAdapter sharing VoiceSession
 │   ├── streaming/
-│   │   ├── kafka_base.py              # Idempotent Kafka producer, manual-commit consumer base, retry + DLQ publisher
+│   │   ├── kafka_base.py              # Idempotent producer, manual-commit consumer base, retry/DLQ, poll-failure backoff + reconnect, health/ready server
 │   │   ├── ports.py                   # Narrow dependency protocols + contract normalisation for workers
 │   │   ├── wiring.py                  # Production adapters/composition root (no reflection probing)
 │   │   ├── scoring_worker.py          # telemetry.weekly.raw -> Cassandra + EWS + PG -> risk.scored + Redis PubSub
@@ -473,7 +473,7 @@ All endpoints return strict Pydantic schemas, proper HTTP status codes (`200/201
 
 | Method | Path | Role | Description |
 |---|---|---|---|
-| `GET` | `/api/health` / `/api/ready` | Public | Liveness & deep readiness (PG, Cassandra, Redis, Kafka, EWS bundle) |
+| `GET` | `/api/health` / `/api/ready` | Public | Liveness & deep readiness (PG, Cassandra, Redis, Kafka always registered; lazy producer retry, EWS bundle) |
 | `POST` | `/api/auth/login` · `/refresh` · `GET /me` | Public / Any | JWT login (dev seeds 3 demo accounts: `analyst@`, `approver@`, `admin@`) |
 | `POST` | `/api/ingest` | `ANALYST+` | Validates `TelemetryRecord46`, produces to `telemetry.weekly.raw` (`202 Accepted`) |
 | `POST` | `/api/stream/replay` | `ANALYST+` | Starts/stops controlled Kafka replay from held-out test set |
@@ -494,6 +494,20 @@ All endpoints return strict Pydantic schemas, proper HTTP status codes (`200/201
 | `POST` | `/api/voice/sessions` | `APPROVER+` | Atomic `APPROVED → IN_PROGRESS`, returns `session_id` + `ws_token` |
 | `POST` | `/api/voice/sessions/{session_id}/end` | `APPROVER+` | Terminates active call cleanly |
 | `WS` | `/ws/voice/{session_id}` | `ws_token` | Bidirectional streaming voice session |
+
+### 8.1 Runtime Fault Tolerance & Deployment Invariants
+
+| Concern | Implemented contract |
+|---|---|
+| Producer startup | `IdempotentProducer.start()` builds a local candidate, stops it on failure, and assigns `_producer`/`_started` only after success; injected producers still start explicitly. |
+| Worker poll errors | `KafkaWorker.run()` catches non-cancellation exceptions from `poll_once()`, increments `_poll_failures`/`_consecutive_poll_failures`, records `kafka_poll_failures_total{worker,error_type}`, and backs off using `KAFKA_POLL_ERROR_BACKOFF_MS` → `KAFKA_POLL_ERROR_MAX_BACKOFF_MS` jittered, capped at 20 exponent steps. Backoff sleeps wait on the stop event, so SIGTERM exits promptly. |
+| Consumer reconnect | Owned consumers are stopped and recreated after `KAFKA_CONSUMER_RECONNECT_FAILURES` consecutive poll failures; failed reconnects record `kafka_consumer_reconnects_total{outcome="failed"}` and retry on the next failure; success increments the counter, resets consecutive failures, and logs. Injected consumers are never recreated. |
+| Health semantics | `health_snapshot()` reports `starting`/`ok`/`degraded`/`stopping`, `ready`, `poll_failures`, `consecutive_poll_failures`, `consumer_reconnects`, `last_poll_error_type`, and `last_poll_error_at`. `HealthServer` `/health`/`/healthz` always return `200` liveness; `/ready`/`/readyz` return `503 Service Unavailable` unless status is `ok`. |
+| Cassandra init | Cluster/session/statement preparation uses locals; any connect/prepare exception shuts down the candidate cluster before re-raising. State is assigned only after all six statements prepare. |
+| API Kafka readiness | Readiness always registers a Kafka check via `app.state.kafka_producer` or the canonical lazy singleton; a boot-time start failure surfaces as not-ready without removing the check, and later route use can retry startup. |
+| Redis durability | Compose runs Redis with `--appendonly yes --appendfsync everysec --maxmemory 256mb --maxmemory-policy noeviction`; safety-critical keys (idempotency, rate limit, dedup, SSE fan-out) are never opportunistically evicted. |
+| Container hardening | All 10 services declare JSON log rotation (`max-size: 10m`, `max-file: 3`) and CPU/memory limits. Frontend runs `nginxinc/nginx-unprivileged:1.27-alpine` as `USER 101:101`, listens on `8080` (`FRONTEND_HOST_PORT:-3000:8080`), drops all capabilities, and sets `no-new-privileges`. |
+| Guards | `tests/unit/test_architecture.py` enforces Compose limits/logging, Redis policy, frontend image/port/security, worker resilience tokens, atomic producer/Cassandra sources, API readiness wiring, and Settings defaults; `test_hardening.py` and `test_kafka_workers.py` exercise failure/retry/reconnect/readiness behavior. |
 
 ---
 

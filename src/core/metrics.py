@@ -43,6 +43,8 @@ __all__ = [
     "KAFKA_HANDLER_FAILURES_TOTAL",
     "KAFKA_COMMIT_FAILURES_TOTAL",
     "KAFKA_DLQ_PUBLISH_FAILURES_TOTAL",
+    "KAFKA_POLL_FAILURES_TOTAL",
+    "KAFKA_CONSUMER_RECONNECTS_TOTAL",
     "SSE_PUBLISH_FAILURES_TOTAL",
     "SSE_CLIENTS",
     "SSE_EVENTS_DROPPED_TOTAL",
@@ -69,6 +71,8 @@ __all__ = [
     "record_kafka_handler_failure",
     "record_kafka_commit_failure",
     "record_kafka_dlq_publish_failure",
+    "record_kafka_poll_failure",
+    "record_kafka_consumer_reconnect",
     "record_sse_publish_failure",
     "record_sse_drop",
     "set_sse_clients",
@@ -299,6 +303,18 @@ KAFKA_DLQ_PUBLISH_FAILURES_TOTAL = Counter(
     labelnames=("worker", "topic"),
 )
 
+KAFKA_POLL_FAILURES_TOTAL = Counter(
+    f"{PREFIX}_kafka_poll_failures_total",
+    "Kafka worker poll/getmany failures by error type.",
+    labelnames=("worker", "error_type"),
+)
+
+KAFKA_CONSUMER_RECONNECTS_TOTAL = Counter(
+    f"{PREFIX}_kafka_consumer_reconnects_total",
+    "Kafka worker consumer reconnect attempts by outcome.",
+    labelnames=("worker", "outcome"),
+)
+
 SSE_PUBLISH_FAILURES_TOTAL = Counter(
     f"{PREFIX}_sse_publish_failures_total",
     "Best-effort SSE publication failures.",
@@ -380,6 +396,18 @@ def record_kafka_commit_failure(*, worker: str) -> None:
 def record_kafka_dlq_publish_failure(*, worker: str, topic: str) -> None:
     """Count one DLQ publication failure."""
     KAFKA_DLQ_PUBLISH_FAILURES_TOTAL.labels(worker=worker, topic=topic).inc()
+
+
+def record_kafka_poll_failure(*, worker: str, error_type: str) -> None:
+    """Count one Kafka poll/getmany failure."""
+    KAFKA_POLL_FAILURES_TOTAL.labels(
+        worker=worker, error_type=error_type[:120]
+    ).inc()
+
+
+def record_kafka_consumer_reconnect(*, worker: str, outcome: str = "ok") -> None:
+    """Count one Kafka consumer reconnect attempt."""
+    KAFKA_CONSUMER_RECONNECTS_TOTAL.labels(worker=worker, outcome=outcome).inc()
 
 
 def record_sse_publish_failure(*, worker: str) -> None:

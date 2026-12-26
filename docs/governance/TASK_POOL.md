@@ -30,6 +30,7 @@ Priority: P0 highest architectural entropy, P1 next, P2 polish.
 | FE-002 | P1 | Frontend | Voice token policy, decode race, Customer360 baseline, shared labels/formatting, dead assets | done |
 | OPS-001 | P1 | Deployment | Restart policies, stop grace, worker healthchecks, env evaluation, LOADLINE alignment | done |
 | PEND-001 | blocked | Config | Remove legacy env aliases after confirming deployment callers | pending confirmation |
-| OPS-002 | P2 | Deployment | Redis eviction policy: `allkeys-lru` may evict idempotency/rate-limit keys; decide `noeviction` vs `volatile-lru`/separate DB | pending confirmation |
-| OPS-003 | P2 | Deployment | Per-service container resource limits/reservations require deployment hardware profile | pending confirmation |
-| OPS-004 | P2 | Deployment | Frontend container hardening (root Nginx, no `cap_drop`/`no-new-privileges`) requires nginx image/user decision | pending confirmation |
+| OPS-002 | P2 | Deployment | Redis eviction policy: configured AOF `everysec` + `maxmemory 256mb` + `noeviction` so safety-critical keys are never evicted | done |
+| OPS-003 | P2 | Deployment | Per-service CPU/memory limits and rotated JSON logs (`10m` x 3) across all Compose services | done |
+| OPS-004 | P2 | Deployment | Frontend on `nginx-unprivileged` UID/GID 101 internal port 8080, caps dropped, `no-new-privileges` | done |
+| RES-001 | P1 | Reliability | Kafka worker poll backoff/reconnect, degraded health vs readiness, atomic producer/Cassandra init, API Kafka readiness | done |

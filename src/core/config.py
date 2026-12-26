@@ -177,6 +177,9 @@ class Settings(BaseSettings):
     kafka_max_retry_attempts: int = Field(default=3, ge=1, le=20)
     kafka_retry_backoff_ms: int = Field(default=250, ge=10)
     kafka_retry_max_delay_ms: int = Field(default=5000, ge=10)
+    kafka_poll_error_backoff_ms: int = Field(default=500, ge=10)
+    kafka_poll_error_max_backoff_ms: int = Field(default=10_000, ge=10)
+    kafka_consumer_reconnect_failures: int = Field(default=5, ge=1)
     kafka_producer_linger_ms: int = Field(default=10, ge=0, le=1000)
     kafka_producer_compression: Literal[
         "none", "gzip", "snappy", "lz4", "zstd"
@@ -381,6 +384,10 @@ class Settings(BaseSettings):
         if self.kafka_retry_max_delay_ms < self.kafka_retry_backoff_ms:
             raise ValueError(
                 "KAFKA_RETRY_MAX_DELAY_MS must be >= KAFKA_RETRY_BACKOFF_MS"
+            )
+        if self.kafka_poll_error_max_backoff_ms < self.kafka_poll_error_backoff_ms:
+            raise ValueError(
+                "KAFKA_POLL_ERROR_MAX_BACKOFF_MS must be >= KAFKA_POLL_ERROR_BACKOFF_MS"
             )
         if self.kafka_security_protocol.startswith("SASL"):
             if not self.kafka_sasl_username or not self.kafka_sasl_password:

@@ -24,6 +24,7 @@ import abc
 import asyncio
 import contextlib
 import json
+import random
 import signal
 import time
 import uuid
@@ -47,8 +48,10 @@ from src.core.metrics import (
     observe_kafka_processing,
     record_dlq_event,
     record_kafka_commit_failure,
+    record_kafka_consumer_reconnect,
     record_kafka_consumed,
     record_kafka_dlq_publish_failure,
+    record_kafka_poll_failure,
     record_kafka_handler_failure,
     record_kafka_produced,
     record_retry,
@@ -270,7 +273,15 @@ class IdempotentProducer:
             if self._compression_type:
                 kwargs["compression_type"] = self._compression_type
             kwargs.update(self._settings.kafka_security_kwargs)
-            self._producer = AIOKafkaProducer(**kwargs)
+            candidate = AIOKafkaProducer(**kwargs)
+            try:
+                await candidate.start()
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await candidate.stop()
+                raise
+            self._producer = candidate
+        else:
             await self._producer.start()
         self._started = True
         return self
@@ -398,8 +409,13 @@ class HealthServer:
                 path = parts[1].split("?", 1)[0]
             status = "200 OK"
             content_type = "application/json"
-            if path in ("/health", "/healthz", "/ready", "/readyz", "/"):
+            if path in ("/health", "/healthz", "/"):
                 body = json_dumps(self._worker.health_snapshot()).encode("utf-8")
+            elif path in ("/ready", "/readyz"):
+                snapshot = self._worker.health_snapshot()
+                if snapshot.get("status") != "ok":
+                    status = "503 Service Unavailable"
+                body = json_dumps(snapshot).encode("utf-8")
             elif path == "/metrics":
                 content_type = metrics_content_type()
                 body = metrics_payload()
@@ -472,6 +488,11 @@ class KafkaWorker(abc.ABC):
         self._started_at: datetime | None = None
         self._messages_processed = 0
         self._messages_dlq = 0
+        self._poll_failures = 0
+        self._consecutive_poll_failures = 0
+        self._consumer_reconnects = 0
+        self._last_poll_error_type: str | None = None
+        self._last_poll_error_at: datetime | None = None
 
     # -- lifecycle ---------------------------------------------------------
     @property
@@ -484,14 +505,32 @@ class KafkaWorker(abc.ABC):
         self._stop_event.set()
 
     def health_snapshot(self) -> dict[str, Any]:
+        if self.stopping:
+            status = "stopping"
+        elif self._consecutive_poll_failures > 0:
+            status = "degraded"
+        elif not self._started:
+            status = "starting"
+        else:
+            status = "ok"
         return {
-            "status": "stopping" if self.stopping else "ok",
+            "status": status,
+            "ready": status == "ok",
             "worker": self.name,
             "topics": list(self.topics),
             "group_id": self.group_id,
             "started_at": self._started_at.isoformat() if self._started_at else None,
             "messages_processed": self._messages_processed,
             "messages_dlq": self._messages_dlq,
+            "poll_failures": self._poll_failures,
+            "consecutive_poll_failures": self._consecutive_poll_failures,
+            "consumer_reconnects": self._consumer_reconnects,
+            "last_poll_error_type": self._last_poll_error_type,
+            "last_poll_error_at": (
+                self._last_poll_error_at.isoformat()
+                if self._last_poll_error_at
+                else None
+            ),
             "kafka_bootstrap_servers": self.settings.kafka_bootstrap_servers,
         }
 
@@ -585,7 +624,20 @@ class KafkaWorker(abc.ABC):
         )
         try:
             while not self.stopping:
-                await self.poll_once()
+                try:
+                    await self.poll_once()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - transient broker/client failures
+                    await self._handle_poll_failure(exc)
+                else:
+                    if self._consecutive_poll_failures:
+                        self.log.info(
+                            "worker_poll_recovered",
+                            worker=self.name,
+                            previous_failures=self._consecutive_poll_failures,
+                        )
+                        self._consecutive_poll_failures = 0
         except asyncio.CancelledError:
             raise
         finally:
@@ -599,6 +651,82 @@ class KafkaWorker(abc.ABC):
             )
 
     # -- polling -----------------------------------------------------------
+    def _poll_backoff_seconds(self) -> float:
+        base_ms = self.settings.kafka_poll_error_backoff_ms
+        max_ms = self.settings.kafka_poll_error_max_backoff_ms
+        exponent = max(0, self._consecutive_poll_failures - 1)
+        delay_ms = min(max_ms, base_ms * (2 ** min(exponent, 20)))
+        return (delay_ms / 1000.0) * random.uniform(0.5, 1.0)
+
+    async def _sleep_unless_stopping(self, delay: float) -> None:
+        if delay <= 0 or self.stopping:
+            return
+        if self._stop_event is None:
+            self._stop_event = asyncio.Event()
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
+
+    async def _reconnect_consumer(self) -> None:
+        if not self._owns_consumer or self.stopping:
+            return
+        self.log.warning(
+            "worker_consumer_reconnecting",
+            worker=self.name,
+            consecutive_failures=self._consecutive_poll_failures,
+        )
+        old_consumer = self._consumer
+        if old_consumer is not None:
+            with contextlib.suppress(Exception):
+                await old_consumer.stop()
+        self._consumer = None
+        try:
+            consumer = self._build_consumer()
+            await consumer.start()
+        except Exception as exc:  # noqa: BLE001 - retry on next poll failure
+            record_kafka_consumer_reconnect(worker=self.name, outcome="failed")
+            self.log.error(
+                "worker_consumer_reconnect_failed",
+                worker=self.name,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            return
+        self._consumer = consumer
+        self._consumer_reconnects += 1
+        self._consecutive_poll_failures = 0
+        record_kafka_consumer_reconnect(worker=self.name, outcome="ok")
+        self.log.info(
+            "worker_consumer_reconnected",
+            worker=self.name,
+            consumer_reconnects=self._consumer_reconnects,
+        )
+
+    async def _handle_poll_failure(self, exc: BaseException) -> None:
+        error_type = type(exc).__name__
+        self._poll_failures += 1
+        self._consecutive_poll_failures += 1
+        self._last_poll_error_type = error_type
+        self._last_poll_error_at = utcnow()
+        record_kafka_poll_failure(worker=self.name, error_type=error_type)
+        delay = self._poll_backoff_seconds()
+        self.log.warning(
+            "worker_poll_failed",
+            worker=self.name,
+            consecutive_failures=self._consecutive_poll_failures,
+            error_type=error_type,
+            error=str(exc),
+            retry_in_ms=round(delay * 1000, 1),
+        )
+        if (
+            self._owns_consumer
+            and self._consecutive_poll_failures
+            >= self.settings.kafka_consumer_reconnect_failures
+        ):
+            await self._reconnect_consumer()
+        await self._sleep_unless_stopping(delay)
+
     async def poll_once(self) -> int:
         if self._consumer is None:
             raise RuntimeError(f"{self.name}: consumer is not initialised")

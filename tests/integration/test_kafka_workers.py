@@ -169,6 +169,7 @@ class FakeConsumer:
     async def getmany(self, timeout_ms: int = 0, max_records: int = 1) -> dict[Any, list[Any]]:
         if self.batches:
             return self.batches.pop(0)
+        await asyncio.sleep(0)
         return {}
 
     async def commit(self, offsets: Mapping[Any, Any]) -> None:
@@ -1300,3 +1301,174 @@ async def test_cassandra_adapter_maps_real_store_signatures() -> None:
     assert store.snapshots == [{"customer_id": "C00001", "week_idx": 0}]
     assert store.traces[0]["model_version"] == "m1"
     assert store.traces[0]["stages"] == [{"stage": "cassandra_seek"}]
+
+
+# ---------------------------------------------------------------------------
+# Poll-loop fault tolerance: backoff, degraded health, consumer reconnect
+# ---------------------------------------------------------------------------
+class ScriptedPollConsumer(FakeConsumer):
+    def __init__(
+        self,
+        batches: list[dict[Any, list[Any]]] | None = None,
+        *,
+        failures_before_success: int = 0,
+        always_fail: bool = False,
+    ) -> None:
+        super().__init__(batches)
+        self.failures_before_success = failures_before_success
+        self.always_fail = always_fail
+        self.poll_attempts = 0
+
+    async def getmany(
+        self, timeout_ms: int = 0, max_records: int = 1
+    ) -> dict[Any, list[Any]]:
+        self.poll_attempts += 1
+        if self.always_fail:
+            raise ConnectionError("broker unavailable")
+        if self.failures_before_success > 0:
+            self.failures_before_success -= 1
+            raise ConnectionError("transient poll failure")
+        return await super().getmany(timeout_ms=timeout_ms, max_records=max_records)
+
+
+class PollLoopWorker(KafkaWorker):
+    name = "test-poll-loop-worker"
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.topics = (TOPIC_TELEMETRY_RAW,)
+        self.group_id = "test-poll-loop-group"
+        self.handled_offsets: list[int] = []
+        self.scripted: list[Any] = list(kwargs.pop("scripted_consumers", []))
+
+    async def handle(self, ctx: MessageContext, value: Any) -> None:
+        self.handled_offsets.append(ctx.offset)
+
+
+class OwnedConsumerWorker(PollLoopWorker):
+    def __init__(self, consumers: list[Any], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._consumers = list(consumers)
+        self.builds = 0
+
+    def _build_consumer(self) -> Any:
+        self.builds += 1
+        return self._consumers.pop(0)
+
+
+async def _wait_until(predicate, timeout: float = 2.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not met before timeout")
+
+
+async def test_worker_poll_failures_back_off_then_recover_and_consume() -> None:
+    message = FakeMessage({"event_id": "evt-recovered"}, offset=6)
+    consumer = ScriptedPollConsumer([batch(message)], failures_before_success=2)
+    producer = FakeProducer()
+    settings = make_worker_settings(
+        kafka_poll_error_backoff_ms=10,
+        kafka_poll_error_max_backoff_ms=10,
+        kafka_consumer_reconnect_failures=10,
+    )
+    worker = PollLoopWorker(
+        consumer=consumer,
+        producer=producer,
+        settings=settings,
+        retry_policy=RetryPolicy(attempts=3, base_delay=0.0, max_delay=0.0),
+        logger=NullLogger(),
+        install_signal_handlers=False,
+    )
+    task = asyncio.create_task(worker.run())
+    try:
+        await _wait_until(
+            lambda: worker.handled_offsets == [6]
+            and worker.health_snapshot()["consecutive_poll_failures"] == 0
+        )
+        snapshot = worker.health_snapshot()
+        assert snapshot["status"] == "ok"
+        assert snapshot["ready"] is True
+        assert snapshot["poll_failures"] == 2
+        assert snapshot["consecutive_poll_failures"] == 0
+        assert snapshot["last_poll_error_type"] == "ConnectionError"
+        assert snapshot["consumer_reconnects"] == 0
+        assert consumer.committed_offsets() == [7]
+    finally:
+        worker.request_stop()
+        await asyncio.wait_for(task, timeout=2)
+    assert consumer.stopped is True
+
+
+async def test_worker_recreates_owned_consumer_after_threshold_failures() -> None:
+    message = FakeMessage({"event_id": "evt-after-reconnect"}, offset=9)
+    first = ScriptedPollConsumer(always_fail=True)
+    second = ScriptedPollConsumer([batch(message)])
+    producer = FakeProducer()
+    settings = make_worker_settings(
+        kafka_poll_error_backoff_ms=10,
+        kafka_poll_error_max_backoff_ms=10,
+        kafka_consumer_reconnect_failures=2,
+    )
+    worker = OwnedConsumerWorker(
+        [first, second],
+        producer=producer,
+        settings=settings,
+        retry_policy=RetryPolicy(attempts=3, base_delay=0.0, max_delay=0.0),
+        logger=NullLogger(),
+        install_signal_handlers=False,
+    )
+    task = asyncio.create_task(worker.run())
+    try:
+        await _wait_until(
+            lambda: worker.handled_offsets == [9]
+            and worker.health_snapshot()["consumer_reconnects"] == 1
+        )
+        snapshot = worker.health_snapshot()
+        assert snapshot["status"] == "ok"
+        assert snapshot["poll_failures"] == 2
+        assert snapshot["consumer_reconnects"] == 1
+        assert worker.builds == 2
+        assert first.stopped is True
+        assert second.started is True
+        assert second.committed_offsets() == [10]
+    finally:
+        worker.request_stop()
+        await asyncio.wait_for(task, timeout=2)
+
+
+async def test_worker_health_server_separates_liveness_from_readiness() -> None:
+    class StubWorker:
+        def __init__(self) -> None:
+            self.log = NullLogger()
+            self.status = "degraded"
+
+        def health_snapshot(self) -> dict[str, Any]:
+            return {"status": self.status, "ready": self.status == "ok"}
+
+    stub = StubWorker()
+    server = kafka_base.HealthServer(stub, 0, host="127.0.0.1")  # type: ignore[arg-type]
+    await server.start()
+
+    async def request(path: str) -> str:
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        writer.write(
+            f"GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode()
+        )
+        await writer.drain()
+        raw = await asyncio.wait_for(reader.read(), timeout=2)
+        writer.close()
+        await writer.wait_closed()
+        return raw.decode("utf-8").splitlines()[0]
+
+    try:
+        assert "200" in await request("/health")
+        assert "503" in await request("/ready")
+        assert "503" in await request("/readyz")
+        stub.status = "ok"
+        assert "200" in await request("/ready")
+        assert "200" in await request("/healthz")
+    finally:
+        await server.stop()

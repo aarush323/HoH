@@ -260,3 +260,27 @@ Known violations at baseline:
   LOADLINE alignment. Pending product decisions recorded for Redis eviction
   (`OPS-002`), resource limits (`OPS-003`), and frontend container hardening
   (`OPS-004`).
+
+
+## Batch 022 resilience and runtime hardening (`RES-001`, `OPS-002`, `OPS-003`, `OPS-004`)
+
+- `KafkaWorker` now owns fault-tolerant polling: transient `poll_once()`
+  failures increment poll counters/metrics and sleep with jittered exponential
+  backoff (stop-aware); repeated failures stop/recreate owned consumers with
+  reconnect metrics; health snapshots expose `starting`/`ok`/`degraded`/
+  `stopping` plus error/reconnect fields. `HealthServer` keeps `/health`
+  liveness `200` and makes `/ready` return `503` when not `ok`.
+- `IdempotentProducer.start()` and `CassandraStore._ensure_session()` use
+  atomic candidate initialization: failed clients are stopped/shut down and
+  state is assigned only after success. API readiness always registers its
+  Kafka check and can retry lazy producer startup after boot failure.
+- Compose hardening: Redis AOF `everysec` + `maxmemory 256mb` + `noeviction`;
+  JSON log rotation (`10m` x 3) and CPU/memory limits on all 10 services;
+  frontend `nginxinc/nginx-unprivileged:1.27-alpine` UID/GID 101 listening on
+  internal `8080` with `${FRONTEND_HOST_PORT:-3000}:8080`, `cap_drop: ALL`,
+  and `no-new-privileges`.
+- Guards/tests: architecture suite (`31 passed`) enforces resilience tokens,
+  Compose limits/logging/Redis policy/frontend hardening, atomic init sources,
+  API Kafka readiness wiring, and Settings defaults; Kafka worker and hardening
+  suites cover backoff/recovery/reconnect, liveness/readiness, and failed-start
+  cleanup; full backend suite `363 passed`.

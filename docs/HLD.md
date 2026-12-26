@@ -203,22 +203,30 @@ sequenceDiagram
 ## 4. Enterprise Infrastructure & Service Architecture
 
 ### Container Topology (`docker-compose.yml`)
-Every component runs containerized with healthchecks and non-root application users; all internal host ports bind to `127.0.0.1` and only the frontend edge (`3000:80`) is publicly exposed:
+Every component runs containerized with healthchecks, resource limits, rotated JSON logs, and non-root application users; all internal host ports bind to `127.0.0.1` and only the frontend edge (`3000:8080`) is publicly exposed:
 
 | Service | Image / Build | Purpose | Ports (Container / Host Binding) |
 |---|---|---|---|
 | `kafka` | `confluentinc/cp-kafka:7.7.x` (KRaft) | Event backbone (`telemetry.weekly.raw`, `risk.scored`, `interventions.events`, `predelinquency.dlq`) — **no Zookeeper** | `9092` internal / `127.0.0.1:9093` host |
 | `cassandra` | `cassandra:4.1` | Time-series feature store (`CLUSTERING ORDER BY observation_week DESC`) | `9042` / `127.0.0.1:9042` |
 | `postgres` | `postgres:16-alpine` | OLTP system of record + LangGraph checkpointer + RBAC | `5432` / `127.0.0.1:5433` |
-| `redis` | `redis:7.2-alpine` | Async Pub/Sub SSE bus, versioned risk cache, dedup/idempotency | `6379` / `127.0.0.1:6379` |
+| `redis` | `redis:7.2-alpine` | Async Pub/Sub SSE bus, versioned risk cache, dedup/idempotency; AOF `everysec`, `maxmemory 256mb`, `noeviction` | `6379` / `127.0.0.1:6379` |
 | `migrator` | `Dockerfile.backend` (multi-stage, non-root, caps dropped) | Runs Alembic Postgres migrations, Cassandra CQL migrations, and idempotent Kafka topic creation (`partitions=6`, retention configs) before workers/API boot | — |
 | `api` | `Dockerfile.backend` (multi-stage, non-root, caps dropped) | FastAPI REST + SSE + WebSocket Voice Gateway + EWS What-If + Auth; trusts loopback edge proxy headers | `8000` / `127.0.0.1:8000` |
 | `scoring-worker` | `Dockerfile.backend` (non-root, caps dropped) | Consumes `telemetry.weekly.raw` → Cassandra + EWS Scorer + Postgres → `risk.scored` | Health + metrics `9101` / `127.0.0.1:9101` |
 | `agent-worker` | `Dockerfile.backend` (non-root, caps dropped) | Consumes `risk.scored` → PolicyEngine + LangGraph HITL → `interventions.events` | Health + metrics `9102` / `127.0.0.1:9102` |
 | `dispatch-worker` | `Dockerfile.backend` (non-root, caps dropped) | Consumes `interventions.events` (`APPROVED`) → Twilio WhatsApp / Email adapters | Health + metrics `9103` / `127.0.0.1:9103` |
-| `frontend` | `Dockerfile.frontend` (multi-stage Node → Nginx) | **Only public listener** (`3000:80`): Vite bundle + Nginx `/api/*` (SSE buffering off, upstream keepalive) + `/ws/*`; owns CSP/security headers; `/metrics` returns 404 | `80` / `3000` |
+| `frontend` | `Dockerfile.frontend` (multi-stage Node → `nginx-unprivileged` UID 101) | **Only public listener** (`3000:8080`): non-root Vite bundle + Nginx `/api/*` (SSE buffering off, upstream keepalive) + `/ws/*`; owns CSP/security headers; `/metrics` returns 404; caps dropped, `no-new-privileges` | `8080` / `3000` |
 
 Every long-running service (`kafka`, `cassandra`, `postgres`, `redis`, `api`, the three workers, `frontend`) uses `restart: unless-stopped`, an explicit `stop_grace_period` sized for clean shutdown, and a service healthcheck (`api` probes `/api/health`; workers probe their `HealthServer` `/health` endpoints; `migrator` is a one-shot `restart: "no"` job gated by `service_completed_successfully`). Services omit fixed `container_name` values; the Compose project name (`COMPOSE_PROJECT_NAME`, default `early-signal`) and every loopback host port (`*_HOST_PORT`, defaults shown above) are env-overridable so parallel Loadline/Compose projects can isolate project names and ports while service DNS names stay stable in-network. Uvicorn runs with a 25s graceful-shutdown timeout inside the API's 30s stop window so SSE/WebSocket connections drain cleanly.
+
+Additionally, every service declares `deploy.resources.limits` (CPU + memory) and inherits `x-logging` JSON-file rotation (`max-size: 10m`, `max-file: 3`, 10 services total) to prevent noisy-neighbor CPU/memory exhaustion and unbounded container log growth. Redis persists AOF with `appendfsync everysec` and refuses eviction (`noeviction`) because silent eviction of idempotency, rate-limit, replay-dedup, or SSE keys would corrupt safety guarantees; capacity should be sized rather than allowing silent key loss.
+
+### Runtime Resilience & Health Semantics
+- **Kafka producer startup** is atomic: a failed `AIOKafkaProducer.start()` stops the candidate and leaves the wrapper unstarted/retryable instead of caching a half-started client. The API readiness probe always includes Kafka, and route-time producer access can retry lazy startup after a boot-time failure.
+- **Kafka worker poll loop** catches transient `getmany()`/broker failures, increments `kafka_poll_failures_total{worker,error_type}`, records consecutive failures, sleeps with jittered exponential backoff disabled immediately on stop, and recreates owned consumers after `KAFKA_CONSUMER_RECONNECT_FAILURES` (`kafka_consumer_reconnects_total{worker,outcome}`). Successful polls log recovery and reset degradation.
+- **Health vs readiness** — workers report `starting`/`ok`/`degraded`/`stopping` with `poll_failures`, `consecutive_poll_failures`, `consumer_reconnects`, `last_poll_error_type`, and `last_poll_error_at`. `/health`/`/healthz` remain liveness `200`; `/ready`/`/readyz` return `503` unless `status == ok`, so orchestrators can stop routing work without killing a recovering pod.
+- **Cassandra initialization** is atomic: failed connect or statement preparation shuts down the newly created cluster before re-raising, and only assigns session/prepared state after full success, preventing leaked connections on retries.
 
 ---
 
@@ -235,7 +243,7 @@ Every long-running service (`kafka`, `cassandra`, `postgres`, `redis`, `api`, th
 | SSE fan-out per connected dashboard client | `< 20 ms` | `< 50 ms` | Async `redis.asyncio` Pub/Sub broadcasting delta JSON (0 Postgres queries per client per tick) |
 
 ### Reliability, Security & Observability
-- **Delivery Semantics:** At-least-once Kafka processing with **idempotent storage upserts** (`(customer_id, observation_week)` PKs in Cassandra & Postgres; deterministic `idempotency_key` on external channel dispatches). Poison pills fail after 3 exponential backoff attempts to `predelinquency.dlq` without blocking partition progress.
+- **Delivery Semantics:** At-least-once Kafka processing with **idempotent storage upserts** (`(customer_id, observation_week)` PKs in Cassandra & Postgres; deterministic `idempotency_key` on external channel dispatches). Poison pills fail after 3 exponential backoff attempts to `predelinquency.dlq` without blocking partition progress. Worker poll failures use bounded jittered exponential backoff, automatic owned-consumer reconnect, degraded readiness, and graceful drain; failed producer/Cassandra initialization cleans up candidates atomically.
 - **RBAC Security Model:**
   - JWT access + refresh tokens (`HS256`/`RS256` from env secret) with 3 roles:
     - `ANALYST`: Read dashboards/customers/models, run What-If simulations, trigger telemetry replay in dev/staging.
@@ -245,12 +253,12 @@ Every long-running service (`kafka`, `cassandra`, `postgres`, `redis`, `api`, th
   - Strict CORS allowlist from `CORS_ORIGINS` env var; rate-limiting middleware on auth and expensive mutation/what-if endpoints.
 - **Observability:**
   - `structlog` JSON logging with `correlation_id` propagated from Kafka message headers → workers → Postgres audit log → HTTP responses.
-  - Real `/api/health` & `/api/ready` endpoints checking Postgres, Cassandra, Redis, Kafka broker metadata, and loaded ML bundle version.
-  - Prometheus `/metrics` endpoint on API & workers (scoring latency histogram, DLQ counter, LLM fallback counter, active WebSocket voice sessions, per-turn voice ASR/LLM/TTS latency); public Nginx rejects `/metrics` on the edge while internal metrics bind loopback-only.
+  - Real `/api/health` & `/api/ready` endpoints checking Postgres, Cassandra, Redis, Kafka broker metadata (always registered; lazy producer retry supported), and loaded ML bundle version.
+  - Prometheus `/metrics` endpoint on API & workers (scoring latency histogram, DLQ counter, poll failure/reconnect counters, LLM fallback counter, active WebSocket voice sessions, per-turn voice ASR/LLM/TTS latency); public Nginx rejects `/metrics` on the edge while internal metrics bind loopback-only. Worker `HealthServer` exposes `/health` (liveness), `/ready` (`503` while degraded), and `/metrics`.
 - **Production Hardening & Latency Boundaries:**
   - **Edge proxy trust:** Nginx overwrites `X-Forwarded-For` with `$remote_addr` on `/api` and `/ws`, Uvicorn runs `--proxy-headers --forwarded-allow-ips * --no-server-header`, and only the frontend edge is exposed publicly; rate-limit identity and logs see the real client IP.
   - **Edge security:** shared `nginx/security-headers.inc` CSP/security headers on every location with `add_header`, server tokens off, 4 MB body cap, immutable hashed assets + no-cache index, SSE `proxy_buffering off`/`X-Accel-Buffering no`.
-  - **Runtime isolation:** backend services run non-root with `cap_drop: [ALL]` and `no-new-privileges`; backend image is multi-stage with no compiler toolchain or dataset CSVs in runtime.
-  - **Container lifecycle:** long-running services restart `unless-stopped` with explicit `stop_grace_period`; graceful shutdown drains Kafka in-flight work and commits offsets before exit, and Uvicorn bounds API shutdown at 25s. Worker `/health` endpoints on ports 9101–9103 validate worker liveness; `.env.example` parses through the canonical `Settings` model, Compose backend env keys are checked against `Settings`, and worker healthcheck ports are guarded against `Settings` defaults.
+  - **Runtime isolation:** backend services and the frontend edge (`nginx-unprivileged`, UID/GID 101) run non-root with `cap_drop: [ALL]` and `no-new-privileges`; backend image is multi-stage with no compiler toolchain or dataset CSVs in runtime. Every service has CPU/memory limits and rotated JSON logs.
+  - **Container lifecycle:** long-running services restart `unless-stopped` with explicit `stop_grace_period`; graceful shutdown drains Kafka in-flight work and commits offsets before exit, and Uvicorn bounds API shutdown at 25s. Worker `/health` endpoints on ports 9101–9103 validate worker liveness and `/ready` reflects poll-loop degradation; `.env.example` parses through the canonical `Settings` model, Compose backend env keys are checked against `Settings`, and worker healthcheck ports are guarded against `Settings` defaults. Redis uses AOF durability with `noeviction`, all services enforce resource limits and log rotation, and the frontend runs unprivileged on an internal `8080` port.
   - **Hot-path shaping:** dashboard `full_snapshot` is one SQL statement over shared metric fragments (~2.2x lower measured latency); watchlist fetches page and total in one query via `count(*) OVER ()`; independent customer-detail/journey reads run concurrently; synchronous ML/Cassandra work is offloaded from the event loop.
   - **Architecture enforcement:** `tests/unit/test_architecture.py`, `tests/support.py`, and `tests/unit/test_repo_latency.py` guard layer direction, canonical helpers/fixtures, deployment exposure/headers, and SQL query-shape regressions.

@@ -178,13 +178,25 @@ def _register_checks(app: FastAPI) -> None:
     if redis_client is not None:
         checks["redis"] = redis_client.ping
 
-    producer = getattr(app.state, "kafka_producer", None)
-    if producer is not None:
-        def _kafka() -> Any:
-            started = bool(producer.started)
-            return {"ok": started, "detail": "producer started" if started else "producer not started"}
+    def _kafka() -> Any:
+        producer = getattr(app.state, "kafka_producer", None)
+        if producer is None:
+            try:
+                from ..streaming.kafka_base import get_producer
 
-        checks["kafka"] = _kafka
+                producer = get_producer()
+            except Exception as exc:  # noqa: BLE001 - probe must never raise
+                return {
+                    "ok": False,
+                    "detail": f"producer unavailable: {exc.__class__.__name__}",
+                }
+        started = bool(getattr(producer, "started", False))
+        return {
+            "ok": started,
+            "detail": "producer started" if started else "producer not started",
+        }
+
+    checks["kafka"] = _kafka
 
     scorer = getattr(app.state, "scorer", None)
     if scorer is not None:

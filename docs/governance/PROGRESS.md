@@ -489,7 +489,34 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
   project/port configs; architecture suite `30 passed`; full backend suite
   `357 passed`; `git diff --check` clean.
 
+### Batch 022 — Worker resilience, atomic client init, runtime hardening (`RES-001`, `OPS-002`, `OPS-003`, `OPS-004`)
+- Made Kafka worker polling fault tolerant: transient poll/getmany failures are
+  caught with jittered exponential backoff (`KAFKA_POLL_ERROR_BACKOFF_MS` →
+  `KAFKA_POLL_ERROR_MAX_BACKOFF_MS`), stop-aware sleeps, owned-consumer
+  recreation after `KAFKA_CONSUMER_RECONNECT_FAILURES`, degraded health state,
+  readiness `503` while liveness stays `200`, recovery logging, and new
+  Prometheus counters `kafka_poll_failures_total` /
+  `kafka_consumer_reconnects_total`.
+- Made `IdempotentProducer.start()` atomic (failed candidates are stopped and
+  never cached; injected producers start explicitly) and Cassandra store
+  initialization atomic (failed connect/prepare shuts down the candidate cluster
+  and leaves no partial prepared state).
+- Kept API Kafka readiness registered even after boot-time producer failure and
+  allowed lazy producer startup retry from the canonical singleton.
+- Completed deployment decisions: Redis AOF (`everysec`) with
+  `maxmemory 256mb` + `noeviction` (`OPS-002`); CPU/memory limits on all 10
+  Compose services (`OPS-003`); JSON log rotation (`10m` x 3) on all services;
+  frontend moved to `nginx-unprivileged:1.27-alpine` UID/GID 101 on internal
+  port `8080` with caps dropped and `no-new-privileges` (`OPS-004`).
+- Added regression tests for poll backoff/recovery/reconnect, health/readiness
+  separation, atomic producer/Cassandra failure cleanup, and expanded
+  architecture guards for resilience sources, Compose limits/logging, Redis
+  policy, and frontend hardening (`ADR-0023`).
+- Updated README, HLD, LLD, LOADLINE, architecture baseline, and replaced stale
+  legacy `docs/TECHNICAL.md` with a current architecture pointer/summary.
+- Verification: `docker compose config -q` valid; architecture suite `31 passed`;
+  full backend suite `363 passed`; `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
-1. Remaining deferred item: pending legacy env alias retirement (`PEND-001`) and
-   pending deployment product decisions (`OPS-002`–`OPS-004`).
+1. Remaining deferred item: pending legacy env alias retirement (`PEND-001`).

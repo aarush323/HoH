@@ -147,7 +147,7 @@ class CassandraStore:
                 if self._username and self._password
                 else None
             )
-            self._cluster = Cluster(
+            cluster = Cluster(
                 contact_points=self.contact_points,
                 port=self.port,
                 load_balancing_policy=TokenAwarePolicy(DCAwareRoundRobinPolicy(local_dc="datacenter1")),
@@ -156,9 +156,19 @@ class CassandraStore:
                 connect_timeout=self._connect_timeout,
                 control_connection_timeout=self._connect_timeout,
             )
-            self._session = self._cluster.connect(self.keyspace)
-            self._session.default_timeout = float(self._request_timeout)
-            self._prepare_statements()
+            try:
+                session = cluster.connect(self.keyspace)
+                session.default_timeout = float(self._request_timeout)
+                prepared = self._prepare_statements(session)
+            except BaseException:
+                try:
+                    cluster.shutdown()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+            self._cluster = cluster
+            self._session = session
+            self._prepared = prepared
             logger.info(
                 "cassandra_connected",
                 contact_points=self.contact_points,
@@ -167,43 +177,39 @@ class CassandraStore:
             )
             return self._session
 
-    def _prepare_statements(self) -> None:
-        """All CQL lives here, prepared exactly once. No DDL, no f-strings."""
-        session = self._session
-
-        self._prepared["upsert_snapshot"] = session.prepare(
-            "INSERT INTO weekly_feature_snapshots ("
-            + ", ".join(SNAPSHOT_COLUMNS)
-            + ") VALUES (" + ", ".join(["?"] * len(SNAPSHOT_COLUMNS)) + ")"
-        )
-
-        self._prepared["latest_window"] = session.prepare(
-            "SELECT " + ", ".join(WINDOW_COLUMNS)
-            + " FROM weekly_feature_snapshots WHERE customer_id = ? LIMIT ?"
-        )
-
-        self._prepared["latest_window_causal"] = session.prepare(
-            "SELECT " + ", ".join(WINDOW_COLUMNS)
-            + " FROM weekly_feature_snapshots WHERE customer_id = ? AND observation_week <= ? LIMIT ?"
-        )
-
-        self._prepared["insert_score_trace"] = session.prepare(
-            "INSERT INTO score_traces_by_customer "
-            "(customer_id, observation_week, scored_at, model_version, total_ms, stages_json, attention_weights_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)"
-        )
-
-        self._prepared["select_score_traces"] = session.prepare(
-            "SELECT customer_id, observation_week, scored_at, model_version, total_ms, "
-            "stages_json, attention_weights_json FROM score_traces_by_customer "
-            "WHERE customer_id = ? LIMIT ?"
-        )
-
-        self._prepared["insert_raw_txn"] = session.prepare(
-            "INSERT INTO raw_transactions_by_customer "
-            "(customer_id, txn_timestamp, txn_id, merchant, mcc, amount_inr, category, classification_source, confidence) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        )
+    def _prepare_statements(self, session: Any) -> dict[str, Any]:
+        """Prepare all CQL once against an explicit session. No DDL, no f-strings."""
+        prepared = {
+            "upsert_snapshot": session.prepare(
+                "INSERT INTO weekly_feature_snapshots ("
+                + ", ".join(SNAPSHOT_COLUMNS)
+                + ") VALUES (" + ", ".join(["?"] * len(SNAPSHOT_COLUMNS)) + ")"
+            ),
+            "latest_window": session.prepare(
+                "SELECT " + ", ".join(WINDOW_COLUMNS)
+                + " FROM weekly_feature_snapshots WHERE customer_id = ? LIMIT ?"
+            ),
+            "latest_window_causal": session.prepare(
+                "SELECT " + ", ".join(WINDOW_COLUMNS)
+                + " FROM weekly_feature_snapshots WHERE customer_id = ? AND observation_week <= ? LIMIT ?"
+            ),
+            "insert_score_trace": session.prepare(
+                "INSERT INTO score_traces_by_customer "
+                "(customer_id, observation_week, scored_at, model_version, total_ms, stages_json, attention_weights_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)"
+            ),
+            "select_score_traces": session.prepare(
+                "SELECT customer_id, observation_week, scored_at, model_version, total_ms, "
+                "stages_json, attention_weights_json FROM score_traces_by_customer "
+                "WHERE customer_id = ? LIMIT ?"
+            ),
+            "insert_raw_txn": session.prepare(
+                "INSERT INTO raw_transactions_by_customer "
+                "(customer_id, txn_timestamp, txn_id, merchant, mcc, amount_inr, category, classification_source, confidence) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
+        }
+        return prepared
 
     # ----------------------------------------------------------- snapshots
     def upsert_weekly_snapshot(self, record: dict) -> None:
