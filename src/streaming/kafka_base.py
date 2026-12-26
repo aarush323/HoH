@@ -254,6 +254,7 @@ class IdempotentProducer:
                 kwargs["retry_backoff_ms"] = min(1000, 100 * (2 ** max(0, self._retries - 1)))
             if self._compression_type:
                 kwargs["compression_type"] = self._compression_type
+            kwargs.update(self._settings.kafka_security_kwargs)
             self._producer = AIOKafkaProducer(**kwargs)
             await self._producer.start()
         self._started = True
@@ -487,15 +488,16 @@ class KafkaWorker(abc.ABC):
             raise RuntimeError(f"{self.name}: no Kafka topics configured")
         if not self.group_id:
             raise RuntimeError(f"{self.name}: no Kafka consumer group configured")
-        return AIOKafkaConsumer(
-            *self.topics,
-            bootstrap_servers=self.settings.kafka_bootstrap_servers,
-            group_id=self.group_id,
-            client_id=f"{self.name}-{uuid.uuid4().hex[:8]}",
-            enable_auto_commit=False,
-            auto_offset_reset=self.settings.kafka_auto_offset_reset,
-            max_poll_records=self.max_poll_records,
-        )
+        consumer_kwargs: dict[str, Any] = {
+            "bootstrap_servers": self.settings.kafka_bootstrap_servers,
+            "group_id": self.group_id,
+            "client_id": f"{self.name}-{uuid.uuid4().hex[:8]}",
+            "enable_auto_commit": False,
+            "auto_offset_reset": self.settings.kafka_auto_offset_reset,
+            "max_poll_records": self.max_poll_records,
+        }
+        consumer_kwargs.update(self.settings.kafka_security_kwargs)
+        return AIOKafkaConsumer(*self.topics, **consumer_kwargs)
 
     async def start(self) -> None:
         if self._started:

@@ -3,12 +3,11 @@
 - Async engine (asyncpg) for the API tier and async workers.
 - Sync engine (psycopg2) for Alembic migrations and sync tooling.
 - Both use pool_pre_ping, pool_recycle and connect/command timeouts.
-- Settings come from src.core.config when importable, else environment fallback.
+- Connection and pool settings come from src.core.config.Settings.
 """
 
 from __future__ import annotations
 
-import os
 import threading
 from typing import Any, Iterator
 
@@ -18,78 +17,41 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import NullPool
 
-
-def _setting(*names: str, default: Any = None) -> Any:
-    """Explicit OS env wins, then src.core.config (pydantic-settings), then default."""
-    for name in names:
-        env_value = os.environ.get(name.upper())
-        if env_value is not None and env_value != "":
-            return env_value
-    for name in names:
-        try:  # pragma: no cover - concurrent foundation worker
-            from src.core.config import get_settings  # type: ignore[attr-defined]
-
-            value = getattr(get_settings(), name, None)
-            if value is not None:
-                return value
-        except Exception:  # noqa: BLE001
-            pass
-    return default
-
-
-def _pg_parts() -> dict[str, str]:
-    host = str(_setting("postgres_host", "POSTGRES_HOST", default="localhost"))
-    port = int(_setting("postgres_port", "POSTGRES_PORT", default=5432))
-    user = str(_setting("postgres_user", "POSTGRES_USER", default="early_signal"))
-    password = str(_setting("postgres_password", "POSTGRES_PASSWORD", default="early_signal"))
-    db = str(_setting("postgres_db", "POSTGRES_DB", default="early_signal"))
-    return {"host": host, "port": str(port), "user": user, "password": password, "db": db}
-
-
-def _sync_driver_url(url: str) -> str:
-    """Normalise any Postgres URL to the psycopg3 sync dialect SQLAlchemy loads."""
-    if url.startswith("postgresql+asyncpg://"):
-        return url.replace("+asyncpg://", "+psycopg://", 1)
-    if url.startswith("postgresql+psycopg2://"):
-        return url.replace("+psycopg2://", "+psycopg://", 1)
-    if url.startswith("postgresql://"):
-        return url.replace("postgresql://", "postgresql+psycopg://", 1)
-    return url
+from src.core.config import get_settings
 
 
 def sync_database_url() -> str:
-    explicit = _setting("database_url", "POSTGRES_URL", "DATABASE_URL")
-    if explicit:
-        return _sync_driver_url(str(explicit))
-    p = _pg_parts()
-    # psycopg3 dialect (requirements.txt ships psycopg[binary,pool])
-    return f"postgresql+psycopg://{p['user']}:{p['password']}@{p['host']}:{p['port']}/{p['db']}"
+    return get_settings().postgres_dsn_psycopg
 
 
 def async_database_url() -> str:
-    explicit = _setting("database_url_async", "POSTGRES_URL_ASYNC", "DATABASE_URL_ASYNC", "ASYNC_DATABASE_URL")
-    if explicit:
-        return str(explicit)
-    p = _pg_parts()
-    return f"postgresql+asyncpg://{p['user']}:{p['password']}@{p['host']}:{p['port']}/{p['db']}"
+    return get_settings().postgres_dsn_asyncpg
 
 
-# Shared pool tuning (LLD: pool_pre_ping, pool_recycle, timeouts)
-_POOL_KWARGS: dict[str, Any] = {
-    "pool_pre_ping": True,
-    "pool_recycle": 1800,          # 30 min — defeats NAT/firewall idle drops
-    "pool_size": 10,
-    "max_overflow": 20,
-    "pool_timeout": 30,            # seconds waiting for a pooled connection
-}
+def _pool_kwargs() -> dict[str, Any]:
+    settings = get_settings()
+    return {
+        "pool_pre_ping": True,
+        "pool_recycle": settings.postgres_pool_recycle_seconds,
+        "pool_size": settings.postgres_pool_size,
+        "max_overflow": settings.postgres_max_overflow,
+        "pool_timeout": 30,
+    }
 
-# Driver-specific connect args (15s statement timeout everywhere).
-_SYNC_CONNECT_ARGS = {"connect_timeout": 10, "options": "-c statement_timeout=15000"}
-_ASYNC_CONNECT_ARGS = {
-    "timeout": 10,                 # connection establishment
-    "command_timeout": 15,         # per-query
-    "server_settings": {"statement_timeout": "15000"},
-}
+
+def _sync_connect_args() -> dict[str, Any]:
+    return {
+        "connect_timeout": get_settings().postgres_connect_timeout_seconds,
+        "options": "-c statement_timeout=15000",
+    }
+
+
+def _async_connect_args() -> dict[str, Any]:
+    return {
+        "timeout": get_settings().postgres_connect_timeout_seconds,
+        "command_timeout": 15,
+        "server_settings": {"statement_timeout": "15000"},
+    }
 
 _async_engine: AsyncEngine | None = None
 _sync_engine: Engine | None = None
@@ -105,8 +67,8 @@ def get_async_engine() -> AsyncEngine:
             if _async_engine is None:
                 _async_engine = create_async_engine(
                     async_database_url(),
-                    connect_args=_ASYNC_CONNECT_ARGS,
-                    **_POOL_KWARGS,
+                    connect_args=_async_connect_args(),
+                    **_pool_kwargs(),
                 )
     return _async_engine
 
@@ -118,8 +80,8 @@ def get_sync_engine() -> Engine:
             if _sync_engine is None:
                 _sync_engine = create_engine(
                     sync_database_url(),
-                    connect_args=_SYNC_CONNECT_ARGS,
-                    **_POOL_KWARGS,
+                    connect_args=_sync_connect_args(),
+                    **_pool_kwargs(),
                 )
     return _sync_engine
 

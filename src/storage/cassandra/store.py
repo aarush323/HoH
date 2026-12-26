@@ -13,51 +13,15 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 from datetime import date, datetime, timezone
 from typing import Any, Iterable, Sequence
 
 import pandas as pd
 
+from src.core.config import get_settings
+
 logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# Settings resolution: prefer src.core.config (foundation worker), else env.
-# ---------------------------------------------------------------------------
-
-
-def _setting(*names: str, default: Any = None) -> Any:
-    """Read a setting. Explicit OS env wins; then src.core.config; then default."""
-    for name in names:
-        env_value = os.environ.get(name.upper())
-        if env_value is not None and env_value != "":
-            return env_value
-    for name in names:
-        try:  # pragma: no cover - depends on concurrent foundation worker
-            from src.core.config import get_settings  # type: ignore[attr-defined]
-
-            settings = get_settings()
-            value = getattr(settings, name, None)
-            if value is not None:
-                return value
-        except Exception:  # noqa: BLE001 - settings module may not exist yet
-            pass
-    return default
-
-
-def _parse_hosts(raw: Any) -> list[str]:
-    if isinstance(raw, (list, tuple, set)):
-        return [str(h).strip() for h in raw if str(h).strip()]
-    text = str(raw).strip()
-    if text.startswith("["):
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError:
-            parsed = None
-        if isinstance(parsed, list):
-            return [str(h).strip() for h in parsed if str(h).strip()]
-    return [h.strip() for h in text.split(",") if h.strip()]
 
 
 # ---------------------------------------------------------------------------
@@ -143,19 +107,23 @@ class CassandraStore:
         port: int | None = None,
         keyspace: str | None = None,
     ) -> None:
+        settings = get_settings()
         if contact_points is None:
-            raw = _setting("CASSANDRA_CONTACT_POINTS", "CASSANDRA_HOSTS", "cassandra_contact_points", "cassandra_hosts", default="cassandra")
-            contact_points = _parse_hosts(raw)
+            contact_points = settings.cassandra_contact_point_list
         if isinstance(contact_points, str):
             contact_points = [h.strip() for h in contact_points.split(",") if h.strip()]
         if port is None:
-            port = int(_setting("cassandra_port", "CASSANDRA_PORT", default=9042))
+            port = settings.cassandra_port
         if keyspace is None:
-            keyspace = str(_setting("cassandra_keyspace", "CASSANDRA_KEYSPACE", default="predelinquency"))
+            keyspace = settings.cassandra_keyspace
 
         self.contact_points: list[str] = list(contact_points)
         self.port: int = int(port)
         self.keyspace: str = keyspace
+        self._username = settings.cassandra_username
+        self._password = settings.cassandra_password
+        self._connect_timeout = settings.cassandra_connect_timeout_seconds
+        self._request_timeout = settings.cassandra_request_timeout_seconds
 
         self._cluster: Any = None
         self._session: Any = None
@@ -170,16 +138,26 @@ class CassandraStore:
         with self._connect_lock:
             if self._session is not None:
                 return self._session
+            from cassandra.auth import PlainTextAuthProvider
             from cassandra.cluster import Cluster
             from cassandra.policies import DCAwareRoundRobinPolicy, TokenAwarePolicy
 
+            auth_provider = (
+                PlainTextAuthProvider(username=self._username, password=self._password)
+                if self._username and self._password
+                else None
+            )
             self._cluster = Cluster(
                 contact_points=self.contact_points,
                 port=self.port,
                 load_balancing_policy=TokenAwarePolicy(DCAwareRoundRobinPolicy(local_dc="datacenter1")),
                 protocol_version=4,
+                auth_provider=auth_provider,
+                connect_timeout=self._connect_timeout,
+                control_connection_timeout=self._connect_timeout,
             )
             self._session = self._cluster.connect(self.keyspace)
+            self._session.default_timeout = float(self._request_timeout)
             self._prepare_statements()
             logger.info("Cassandra connected: %s:%s keyspace=%s", self.contact_points, self.port, self.keyspace)
             return self._session

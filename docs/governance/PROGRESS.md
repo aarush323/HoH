@@ -82,12 +82,34 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
 - Verification: API contract + architecture tests (52) and full suite (262)
   passed.
 
+### Batch 005 — Canonical configuration and environment reconciliation (`CFG-001`)
+- Made `src.core.config.Settings` the single config reader. Removed direct
+  `os.environ`/`os.getenv` usage from storage, ML, agentic, voice, API, streaming
+  wiring, and scripts; only approved OMP/KMP `setdefault` guards remain in ML.
+- Added canonical LLM/replay settings, removed dead config fields, derived
+  `email_provider`/`kafka_topics`, and kept legacy env aliases via `AliasChoices`
+  pending deployment confirmation (`PEND-001`).
+- Fixed CSV env parsing for list fields (`NoDecode`), normalized DSNs/paths, and
+  preserved production hardening (`DEMO_MODE`, `SEED_DEMO_USERS`, JWT/CORS).
+- Migrated `scripts/migrate.py` (topics from domain specs, Settings DSNs, auth,
+  seeding) and `scripts/replay_producer.py` onto Settings.
+- Reconciled `.env.example` (every Settings field exactly once) and
+  `docker-compose.yml` backend env (canonical keys/defaults, no stale aliases or
+  hand-built DSNs).
+- Added architecture guards for direct env reads (including aliased `os`
+  imports, `os.environ` reads/writes) and template/compose parity, plus Settings
+  alias/normalization/production/security/timeout tests.
+- Independent review fixes: blank canonical env no longer masks legacy aliases;
+  Kafka security settings reach producer/consumer/migrate clients; Redis retains
+  separate 5s connect / 10s read timeout; production LangGraph builders pass the
+  derived Postgres DSN explicitly while offline workflow construction keeps the
+  MemorySaver fallback.
+- Verification: full suite `274 passed`; `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
 1. Remove speculative API reflection and sync/async auto-detection in
    adapters/routes once canonical collaborator contracts are typed
    (`API-002`/`API-003`).
-2. Reconcile `.env.example`, `docker-compose.yml`, and core Settings field names,
-   including the new worker and API settings (`CFG-001`).
-3. Continue across remaining categories (reliability, observability, storage,
+2. Continue across remaining categories (reliability, observability, storage,
    frontend design tokens, tests).

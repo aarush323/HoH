@@ -22,7 +22,9 @@ import time
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Sequence, Union
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+
+from src.core.config import get_settings
 
 __all__ = [
     "TTSConfig",
@@ -50,8 +52,8 @@ class TTSConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    engine: Literal["edge", "null"] = "edge"
-    voice: str = "en-IN-NeerjaNeural"
+    engine: Literal["edge", "null"] = Field(default_factory=lambda: get_settings().tts_provider)
+    voice: str = Field(default_factory=lambda: get_settings().tts_voice)
     rate: str = "+0%"
     pitch: str = "+0Hz"
     volume: str = "+0%"

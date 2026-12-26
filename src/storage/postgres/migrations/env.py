@@ -1,16 +1,18 @@
-"""Alembic environment — resolves the DB URL from src.core.config / env (LLD §4)."""
+"""Alembic environment — resolves the DB URL from src.storage.postgres.engine."""
 
 from __future__ import annotations
 
-import os
 import sys
 from logging.config import fileConfig
+from pathlib import Path
 
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 # Ensure repo root is importable (`src.*` namespace packages).
-sys.path.insert(0, os.path.abspath(os.path.join(os.getcwd(), "")))
+REPO_ROOT = Path(__file__).resolve().parents[4]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 config = context.config
 
@@ -19,20 +21,9 @@ if config.config_file_name is not None:
 
 
 def _resolve_url() -> str:
-    """Resolution order: explicit env DSN -> src.core/engine resolution -> alembic.ini.
+    from src.storage.postgres.engine import sync_database_url
 
-    (engine.sync_database_url already prefers src.core.config / env POSTGRES_*
-    with docker-friendly defaults, and never hardcodes a driver suffix.)
-    """
-    env_url = os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL")
-    if env_url:
-        return env_url.replace("+asyncpg", "")
-    try:  # pragma: no cover - concurrent foundation worker
-        from src.storage.postgres.engine import sync_database_url
-
-        return sync_database_url()
-    except Exception:  # noqa: BLE001
-        return config.get_main_option("sqlalchemy.url")
+    return sync_database_url()
 
 
 target_metadata = None  # Raw SQL migration — no declarative models to autogenerate.

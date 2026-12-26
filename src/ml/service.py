@@ -29,6 +29,7 @@ import numpy as np
 import pandas as pd
 import torch
 
+from src.core.config import get_settings
 from src.domain.enums import (InterventionMethod, RiskTier, ScoringStage,
                               Severity, StageStatus)
 from src.domain.schemas import Attribution, FiredRule, ScoreResult, StageTrace
@@ -38,7 +39,7 @@ from .ews import config as C
 from .ews import data as ews_data
 from .ews import explain, features, prefilter, sequence, stacking
 
-MODEL_VERSION = "ews-stacked-v1"
+MODEL_VERSION = get_settings().ews_model_version
 
 # Counterfactual edit fields: any numeric canonical column may be overridden;
 # these week-on-week velocity columns are recomputed to stay consistent.
@@ -90,7 +91,7 @@ class ScorerService:
         :meth:`score_customer_week`.
     demo_mode:
         When true, missing artifacts do not raise at construction (the score
-        call itself will). Defaults to the ``DEMO_MODE`` env var.
+        call itself will). Defaults to ``Settings.demo_mode``.
     """
 
     def __init__(self, artifact_dir: str | Path | None = None,
@@ -99,10 +100,10 @@ class ScorerService:
         self.artifact_dir = Path(artifact_dir) if artifact_dir else Path(C.ARTIFACT_DIR)
         self.history_loader = history_loader
         self.demo_mode = (demo_mode if demo_mode is not None
-                          else os.environ.get("DEMO_MODE", "").strip().lower() in {"1", "true", "yes"})
+                          else get_settings().demo_mode)
         self._metrics_cache: dict | None = None
 
-        required = ["bundle.joblib", "lgb_model.txt", "seq_model.pt"]
+        required = [C.BUNDLE_FILE, C.LGB_FILE, C.SEQ_FILE]
         missing = [f for f in required if not (self.artifact_dir / f).exists()]
         if missing:
             msg = (f"EWS artifacts missing in {self.artifact_dir}: {missing}. "
@@ -121,12 +122,12 @@ class ScorerService:
     def _load_artifacts(self) -> None:
         torch.set_num_threads(1)
         _compat.register_legacy_aliases()  # reference bundles pickle as ews.*
-        b = joblib.load(self.artifact_dir / "bundle.joblib")
+        b = joblib.load(self.artifact_dir / C.BUNDLE_FILE)
         self.bundle = b
 
         import lightgbm as lgb  # env guards already set by src.ml.ews
 
-        self.booster = lgb.Booster(model_file=str(self.artifact_dir / "lgb_model.txt"))
+        self.booster = lgb.Booster(model_file=str(self.artifact_dir / C.LGB_FILE))
         # Startup integrity assertions (LLD §5.1 #2).
         scaler_cols = list(b["scaler"].cols)
         if scaler_cols != list(C.SEQ_COLS):
@@ -145,7 +146,7 @@ class ScorerService:
         self.seq = sequence.ARCHS[b["arch"]](
             len(b["seq_cols"]), hidden=b["seq_hidden"], dropout=b["seq_dropout"])
         self.seq.load_state_dict(torch.load(
-            self.artifact_dir / "seq_model.pt", map_location="cpu", weights_only=True))
+            self.artifact_dir / C.SEQ_FILE, map_location="cpu", weights_only=True))
         self.seq.eval()  # strictly .eval() forever — never .train() during scoring
 
         self.scaler = b["scaler"]
@@ -176,7 +177,7 @@ class ScorerService:
     def model_metrics(self) -> dict:
         """Contents of ``reports/metrics.json`` (training/eval report)."""
         if self._metrics_cache is None:
-            path = Path(C.REPORT_DIR) / "metrics.json"
+            path = Path(C.REPORT_PATH)
             self._metrics_cache = json.loads(path.read_text())
         return self._metrics_cache
 

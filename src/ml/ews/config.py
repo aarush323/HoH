@@ -5,13 +5,27 @@ works from ``src/ml/ews`` inside HoH (``.../HoH/src/ml/ews/config.py`` ->
 ``parents[3]`` == the repo root).
 """
 from pathlib import Path
-import os
+
+from src.core.config import get_settings
 
 ROOT = Path(__file__).resolve().parents[3]
+_SETTINGS = get_settings()
+
+
+def _resolve_path(value: str) -> Path:
+    path = Path(value).expanduser()
+    return path if path.is_absolute() else ROOT / path
+
+
 DATA_PATH = ROOT / "pipeline" / "pre_delinquency_dataset.csv"
-ARTIFACT_DIR = Path(os.environ["EWS_ARTIFACT_DIR"]) if os.environ.get("EWS_ARTIFACT_DIR") else ROOT / "artifacts"
-REPORT_DIR = Path(os.environ["EWS_REPORT_DIR"]) if os.environ.get("EWS_REPORT_DIR") else ROOT / "reports"
+ARTIFACT_DIR = _resolve_path(_SETTINGS.ews_artifact_dir)
+REPORT_PATH = _resolve_path(_SETTINGS.ews_report_path)
+REPORT_DIR = REPORT_PATH.parent
 FIG_DIR = REPORT_DIR / "figures"
+BUNDLE_FILE = _SETTINGS.ews_bundle_file
+LGB_FILE = _SETTINGS.ews_lgb_file
+SEQ_FILE = _SETTINGS.ews_seq_file
+PORTFOLIO_FILE = "portfolio.json"
 
 SEED = 42
 

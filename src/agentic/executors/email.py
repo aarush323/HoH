@@ -13,9 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import smtplib
 from email.message import EmailMessage
+from functools import partial
 from typing import Any, Awaitable, Callable, Optional
 
 from src.agentic.executors.base import (
@@ -23,6 +23,7 @@ from src.agentic.executors.base import (
     deterministic_idempotency_key,
     simulated_result,
 )
+from src.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,8 @@ async def _smtplib_transport(
     recipient: str,
     subject: str,
     body: str,
+    *,
+    use_tls: bool = True,
 ) -> None:
     def _send() -> str:
         msg = EmailMessage()
@@ -63,8 +66,9 @@ async def _smtplib_transport(
         msg["Subject"] = subject
         msg.set_content(body)
         with smtplib.SMTP(host, port, timeout=15) as server:
-            if username and password:
+            if use_tls and username and password:
                 server.starttls()
+            if username and password:
                 server.login(username, password)
             send_result = server.send_message(msg)
         return str(send_result or "")
@@ -84,26 +88,36 @@ class EmailExecutor:
         smtp_port: Optional[int] = None,
         smtp_username: Optional[str] = None,
         smtp_password: Optional[str] = None,
+        smtp_use_tls: Optional[bool] = None,
         from_address: Optional[str] = None,
         http_transport: Optional[HttpTransport] = None,
         smtp_transport: Optional[SmtpTransport] = None,
     ) -> None:
+        settings = get_settings()
         self.resend_api_key = (
-            resend_api_key if resend_api_key is not None else os.getenv("RESEND_API_KEY")
+            resend_api_key if resend_api_key is not None else settings.resend_api_key
         )
-        self.smtp_host = smtp_host if smtp_host is not None else os.getenv("SMTP_HOST")
-        self.smtp_port = smtp_port if smtp_port is not None else int(os.getenv("SMTP_PORT", "587"))
+        self.smtp_host = smtp_host if smtp_host is not None else settings.smtp_host
+        self.smtp_port = smtp_port if smtp_port is not None else settings.smtp_port
         self.smtp_username = (
-            smtp_username if smtp_username is not None else os.getenv("SMTP_USERNAME")
+            smtp_username if smtp_username is not None else settings.smtp_username
         )
         self.smtp_password = (
-            smtp_password if smtp_password is not None else os.getenv("SMTP_PASSWORD")
+            smtp_password if smtp_password is not None else settings.smtp_password
         )
-        self.from_address = (
-            from_address if from_address is not None else os.getenv("EMAIL_FROM_ADDRESS")
+        self.smtp_use_tls = (
+            smtp_use_tls if smtp_use_tls is not None else settings.smtp_use_tls
         )
+        if from_address is not None:
+            self.from_address = from_address
+        elif self.resend_api_key:
+            self.from_address = settings.resend_from_email
+        else:
+            self.from_address = settings.smtp_from_email
         self._http_transport: HttpTransport = http_transport or _httpx_transport
-        self._smtp_transport: SmtpTransport = smtp_transport or _smtplib_transport
+        self._smtp_transport: SmtpTransport = smtp_transport or partial(
+            _smtplib_transport, use_tls=self.smtp_use_tls
+        )
 
     @property
     def mode(self) -> str:
@@ -128,7 +142,7 @@ class EmailExecutor:
         )
         if not self.from_address:
             return simulated_result(
-                key, "EMAIL_FROM_ADDRESS not configured — message NOT delivered"
+                key, "Email sender is not configured — message NOT delivered"
             )
         if self.mode == "resend":
             return await self._send_resend(key, recipient, subject, message)
@@ -151,7 +165,9 @@ class EmailExecutor:
         except Exception as exc:
             logger.warning("email (resend) dispatch failed: %s", exc)
             return ExecutionResult(
-                executed=False, status="FAILED", error=f"Resend transport error: {exc}",
+                executed=False,
+                status="FAILED",
+                error=f"Resend transport error: {exc}",
                 idempotency_key=key,
             )
         if 200 <= status_code < 300:
@@ -187,7 +203,9 @@ class EmailExecutor:
         except Exception as exc:
             logger.warning("email (smtp) dispatch failed: %s", exc)
             return ExecutionResult(
-                executed=False, status="FAILED", error=f"SMTP error: {exc}",
+                executed=False,
+                status="FAILED",
+                error=f"SMTP error: {exc}",
                 idempotency_key=key,
             )
         return ExecutionResult(

@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import sys
 import time
 from pathlib import Path
@@ -31,27 +30,22 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.core.config import get_settings  # noqa: E402
+from src.domain.events import (  # noqa: E402
+    TOPIC_DLQ,
+    TOPIC_INTERVENTIONS,
+    TOPIC_RISK_SCORED,
+    TOPIC_TELEMETRY_RAW,
+    TOPIC_SPEC_BY_NAME,
+)
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
 log = logging.getLogger("migrate")
 
 # ----------------------------------------------------------------- settings
 
-POSTGRES_HOST = os.environ.get("POSTGRES_HOST", "localhost")
-POSTGRES_PORT = int(os.environ.get("POSTGRES_PORT", "5433"))
-POSTGRES_USER = os.environ.get("POSTGRES_USER", "early_signal")
-POSTGRES_PASSWORD = os.environ.get("POSTGRES_PASSWORD", "early_signal")
-POSTGRES_DB = os.environ.get("POSTGRES_DB", "early_signal")
-
-CASSANDRA_HOSTS = [h.strip() for h in os.environ.get(
-    "CASSANDRA_HOSTS", os.environ.get("CASSANDRA_CONTACT_POINTS", "localhost")
-).split(",") if h.strip()]
-CASSANDRA_PORT = int(os.environ.get("CASSANDRA_PORT", "9042"))
-CASSANDRA_KEYSPACE = os.environ.get("CASSANDRA_KEYSPACE", "predelinquency")
-
-KAFKA_BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "localhost:9093")
-REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
-
-WAIT_TIMEOUT_SEC = int(os.environ.get("MIGRATE_WAIT_TIMEOUT", "300"))
+SETTINGS = get_settings()
+WAIT_TIMEOUT_SEC = SETTINGS.migrate_wait_timeout_seconds
 WAIT_POLL_SEC = 3
 
 SEED_USERS = [
@@ -59,40 +53,55 @@ SEED_USERS = [
     ("approver@earlysignal.local", "APPROVER", "Dev Approver"),
     ("admin@earlysignal.local", "ADMIN", "Dev Admin"),
 ]
-SEED_DEV_PASSWORD = os.environ.get("SEED_DEV_PASSWORD", "EarlySignal!123")
 
-# topic -> (partitions, retention_ms)
-KAFKA_TOPICS: dict[str, tuple[int, int]] = {
-    "telemetry.weekly.raw": (6, 7 * 24 * 3600 * 1000),
-    "risk.scored": (6, 7 * 24 * 3600 * 1000),
-    "interventions.events": (6, 30 * 24 * 3600 * 1000),
-    "predelinquency.dlq": (3, 30 * 24 * 3600 * 1000),
+_LOGICAL_TOPIC_SPECS = {
+    "telemetry": TOPIC_TELEMETRY_RAW,
+    "risk_scored": TOPIC_RISK_SCORED,
+    "interventions": TOPIC_INTERVENTIONS,
+    "dlq": TOPIC_DLQ,
 }
+
+
+def _kafka_topics() -> dict[str, tuple[int, int]]:
+    """Physical configured topic -> (partitions, retention_ms)."""
+    topics: dict[str, tuple[int, int]] = {}
+    for logical, physical in SETTINGS.kafka_topics.items():
+        spec = TOPIC_SPEC_BY_NAME[_LOGICAL_TOPIC_SPECS[logical]]
+        topics[physical] = (spec.partitions, spec.retention_ms)
+    return topics
+
 
 CASSANDRA_CQL_FILE = REPO_ROOT / "src" / "storage" / "cassandra" / "migrations" / "001_init.cql"
 
 
 def _pg_dsn() -> str:
-    return (
-        f"host={POSTGRES_HOST} port={POSTGRES_PORT} user={POSTGRES_USER} "
-        f"password={POSTGRES_PASSWORD} dbname={POSTGRES_DB} connect_timeout=5"
-    )
+    return SETTINGS.postgres_dsn
 
 
 def _sync_pg_url() -> str:
-    # psycopg3 dialect (requirements.txt ships psycopg[binary,pool])
-    return (
-        f"postgresql+psycopg://{POSTGRES_USER}:{POSTGRES_PASSWORD}"
-        f"@{POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}"
-    )
+    return SETTINGS.postgres_dsn_psycopg
 
 
 def _plain_pg_url() -> str:
     """Driver-agnostic DSN for asyncpg / psycopg (LangGraph checkpointer)."""
-    return (
-        f"postgresql://{POSTGRES_USER}:{POSTGRES_PASSWORD}"
-        f"@{POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}"
-    )
+    return SETTINGS.postgres_dsn
+
+
+def _cassandra_cluster_kwargs() -> dict:
+    kwargs = {
+        "contact_points": SETTINGS.cassandra_contact_point_list,
+        "port": SETTINGS.cassandra_port,
+        "protocol_version": 4,
+        "connect_timeout": SETTINGS.cassandra_connect_timeout_seconds,
+    }
+    if SETTINGS.cassandra_username and SETTINGS.cassandra_password:
+        from cassandra.auth import PlainTextAuthProvider
+
+        kwargs["auth_provider"] = PlainTextAuthProvider(
+            username=SETTINGS.cassandra_username,
+            password=SETTINGS.cassandra_password,
+        )
+    return kwargs
 
 
 # --------------------------------------------------------------- 1. health
@@ -104,11 +113,11 @@ def wait_for_postgres() -> None:
     last_error: Exception | None = None
     while time.monotonic() < deadline:
         try:
-            conn = psycopg.connect(_pg_dsn())
+            conn = psycopg.connect(_pg_dsn(), connect_timeout=5)
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
             conn.close()
-            log.info("Postgres healthy at %s:%s", POSTGRES_HOST, POSTGRES_PORT)
+            log.info("Postgres healthy at %s:%s", SETTINGS.postgres_host, SETTINGS.postgres_port)
             return
         except Exception as exc:  # noqa: BLE001
             last_error = exc
@@ -125,10 +134,14 @@ def wait_for_cassandra() -> None:
     while time.monotonic() < deadline:
         cluster = None
         try:
-            cluster = Cluster(contact_points=CASSANDRA_HOSTS, port=CASSANDRA_PORT, protocol_version=4)
+            cluster = Cluster(**_cassandra_cluster_kwargs())
             session = cluster.connect("system")
             session.execute("SELECT release_version FROM system.local")
-            log.info("Cassandra healthy at %s:%s", CASSANDRA_HOSTS, CASSANDRA_PORT)
+            log.info(
+                "Cassandra healthy at %s:%s",
+                SETTINGS.cassandra_contact_point_list,
+                SETTINGS.cassandra_port,
+            )
             return
         except Exception as exc:  # noqa: BLE001
             last_error = exc
@@ -146,11 +159,14 @@ async def wait_for_kafka() -> None:
     deadline = time.monotonic() + WAIT_TIMEOUT_SEC
     last_error: Exception | None = None
     while time.monotonic() < deadline:
-        admin = AIOKafkaAdminClient(bootstrap_servers=KAFKA_BOOTSTRAP)
+        admin = AIOKafkaAdminClient(
+            bootstrap_servers=SETTINGS.kafka_broker_list,
+            **SETTINGS.kafka_security_kwargs,
+        )
         try:
             await admin.start()
             await admin.list_topics()
-            log.info("Kafka healthy at %s", KAFKA_BOOTSTRAP)
+            log.info("Kafka healthy at %s", SETTINGS.kafka_bootstrap_servers)
             await admin.close()
             return
         except Exception as exc:  # noqa: BLE001
@@ -171,10 +187,10 @@ async def wait_for_redis() -> None:
     last_error: Exception | None = None
     while time.monotonic() < deadline:
         try:
-            client = aioredis.from_url(REDIS_URL, socket_connect_timeout=3)
+            client = aioredis.from_url(SETTINGS.redis_url, socket_connect_timeout=3)
             await client.ping()
             await client.aclose()
-            log.info("Redis healthy at %s", REDIS_URL)
+            log.info("Redis healthy at %s", SETTINGS.redis_url)
             return
         except Exception as exc:  # noqa: BLE001
             last_error = exc
@@ -188,10 +204,6 @@ async def wait_for_redis() -> None:
 def run_alembic_upgrade() -> None:
     from alembic import command
     from alembic.config import Config
-
-    # Pin the exact DSN we health-checked so src.core defaults / alembic.ini
-    # fallbacks can never point Alembic at a different host.
-    os.environ.setdefault("DATABASE_URL", _sync_pg_url())
 
     ini_path = REPO_ROOT / "alembic.ini"
     cfg = Config(str(ini_path))
@@ -221,23 +233,27 @@ def apply_cassandra_cql() -> None:
     if not statements:
         raise RuntimeError(f"No CQL statements parsed from {CASSANDRA_CQL_FILE}")
 
-    cluster = Cluster(contact_points=CASSANDRA_HOSTS, port=CASSANDRA_PORT, protocol_version=4)
+    cluster = Cluster(**_cassandra_cluster_kwargs())
     try:
         system_session = cluster.connect()
         for stmt in statements:
             system_session.execute(stmt)
         # Verify all objects exist (idempotency proof on 2nd run).
-        session = cluster.connect(CASSANDRA_KEYSPACE)
+        session = cluster.connect(SETTINGS.cassandra_keyspace)
         tables = {
             r.table_name
             for r in session.execute("SELECT keyspace_name, table_name FROM system_schema.tables")
-            if r.keyspace_name == CASSANDRA_KEYSPACE
+            if r.keyspace_name == SETTINGS.cassandra_keyspace
         }
         required = {"weekly_feature_snapshots", "score_traces_by_customer", "raw_transactions_by_customer"}
         missing = required - tables
         if missing:
             raise RuntimeError(f"Cassandra schema incomplete, missing: {missing}")
-        log.info("Cassandra schema applied (keyspace=%s tables=%s)", CASSANDRA_KEYSPACE, sorted(tables))
+        log.info(
+            "Cassandra schema applied (keyspace=%s tables=%s)",
+            SETTINGS.cassandra_keyspace,
+            sorted(tables),
+        )
     finally:
         cluster.shutdown()
 
@@ -248,12 +264,16 @@ async def create_kafka_topics() -> None:
     from aiokafka.admin import AIOKafkaAdminClient, NewTopic
     from aiokafka.errors import TopicAlreadyExistsError
 
-    admin = AIOKafkaAdminClient(bootstrap_servers=KAFKA_BOOTSTRAP)
+    topics = _kafka_topics()
+    admin = AIOKafkaAdminClient(
+        bootstrap_servers=SETTINGS.kafka_broker_list,
+        **SETTINGS.kafka_security_kwargs,
+    )
     await admin.start()
     try:
         existing = set(await admin.list_topics())
         new_topics: list[NewTopic] = []
-        for name, (partitions, retention_ms) in KAFKA_TOPICS.items():
+        for name, (partitions, retention_ms) in topics.items():
             if name in existing:
                 log.info("Kafka topic exists, skipping: %s", name)
                 continue
@@ -261,7 +281,7 @@ async def create_kafka_topics() -> None:
                 NewTopic(
                     name=name,
                     num_partitions=partitions,
-                    replication_factor=1,
+                    replication_factor=SETTINGS.kafka_replication_factor,
                     topic_configs={
                         "retention.ms": str(retention_ms),
                         "cleanup.policy": "delete",
@@ -276,10 +296,10 @@ async def create_kafka_topics() -> None:
                 log.warning("create_topics raised (may be benign): %s", exc)
         # Re-verify.
         final = set(await admin.list_topics())
-        missing = set(KAFKA_TOPICS) - final
+        missing = set(topics) - final
         if missing:
             raise RuntimeError(f"Kafka topics missing after creation: {missing}")
-        log.info("Kafka topics ready: %s", sorted(KAFKA_TOPICS))
+        log.info("Kafka topics ready: %s", sorted(topics))
     finally:
         await admin.close()
 
@@ -314,8 +334,10 @@ def seed_rbac_users() -> None:
     import bcrypt
     import psycopg
 
-    password_hash = bcrypt.hashpw(SEED_DEV_PASSWORD.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
-    conn = psycopg.connect(_pg_dsn())
+    password_hash = bcrypt.hashpw(
+        SETTINGS.seed_dev_password.encode("utf-8"), bcrypt.gensalt()
+    ).decode("utf-8")
+    conn = psycopg.connect(_pg_dsn(), connect_timeout=5)
     try:
         with conn:
             with conn.cursor() as cur:
@@ -351,7 +373,10 @@ async def main_async() -> int:
     apply_cassandra_cql()
     await create_kafka_topics()
     await setup_langgraph_checkpointer()
-    seed_rbac_users()
+    if SETTINGS.seed_demo_users:
+        seed_rbac_users()
+    else:
+        log.info("SEED_DEMO_USERS=false — skipping RBAC demo seed users")
 
     log.info("=== Early Signal migration complete (idempotent) ===")
     return 0

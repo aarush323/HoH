@@ -5,8 +5,34 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from src.core.config import Settings
+
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
+
+
+def _canonical_env_names() -> set[str]:
+    names: set[str] = set()
+    for field_name, field in Settings.model_fields.items():
+        alias = field.validation_alias
+        if alias is None:
+            names.add(field_name.upper())
+        elif hasattr(alias, "choices"):
+            names.add(str(next(iter(alias.choices))))
+        else:
+            names.add(str(alias))
+    return names
+
+
+def _configured_env_keys(path: Path) -> list[str]:
+    keys: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        assert "=" in stripped, f"malformed env line: {line!r}"
+        keys.append(stripped.split("=", 1)[0].strip())
+    return keys
 
 FRAMEWORK_ROOTS = {
     "fastapi",
@@ -225,3 +251,88 @@ def test_runtime_code_has_no_duplicate_event_or_metric_shims() -> None:
             if token in text:
                 violations.append(f"{path.relative_to(ROOT)} contains {token}")
     assert not violations, "\n".join(violations)
+
+
+def test_runtime_code_does_not_read_environment_directly() -> None:
+    allowed_files = {Path("src/core/config.py")}
+    allowed_setdefault_keys = {"OMP_NUM_THREADS", "KMP_DUPLICATE_LIB_OK"}
+    paths = sorted(list(SRC.rglob("*.py")) + list((ROOT / "scripts").glob("*.py")))
+    violations: list[str] = []
+
+    for path in paths:
+        rel = path.relative_to(ROOT)
+        if rel in allowed_files:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        os_aliases: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "os":
+                        os_aliases.add(alias.asname or "os")
+            elif isinstance(node, ast.ImportFrom) and node.module == "os":
+                for alias in node.names:
+                    if alias.name in {"getenv", "environ"}:
+                        violations.append(f"{rel}:{node.lineno} imports os.{alias.name}")
+
+        parents = {
+            child: parent
+            for parent in ast.walk(tree)
+            for child in ast.iter_child_nodes(parent)
+        }
+
+        def is_os_attribute(node: ast.AST, attr: str) -> bool:
+            return (
+                isinstance(node, ast.Attribute)
+                and node.attr == attr
+                and isinstance(node.value, ast.Name)
+                and node.value.id in os_aliases
+            )
+
+        def allowed_setdefault(node: ast.Attribute) -> bool:
+            parent = parents.get(node)
+            if not (isinstance(parent, ast.Attribute) and parent.attr == "setdefault"):
+                return False
+            call = parents.get(parent)
+            if not (isinstance(call, ast.Call) and call.func is parent and call.args):
+                return False
+            key = call.args[0]
+            return isinstance(key, ast.Constant) and key.value in allowed_setdefault_keys
+
+        for node in ast.walk(tree):
+            if is_os_attribute(node, "getenv"):
+                violations.append(f"{rel}:{node.lineno} accesses os.getenv")
+            elif is_os_attribute(node, "environ") and not allowed_setdefault(node):
+                violations.append(f"{rel}:{node.lineno} accesses os.environ")
+
+    assert not violations, "direct environment access outside Settings:\n" + "\n".join(
+        sorted(set(violations))
+    )
+
+def test_env_template_covers_every_settings_field_exactly_once() -> None:
+    keys = _configured_env_keys(ROOT / ".env.example")
+    duplicates = sorted({key for key in keys if keys.count(key) > 1})
+    assert not duplicates, f"duplicate keys in .env.example: {duplicates}"
+    expected = _canonical_env_names()
+    assert set(keys) == expected, (
+        f"missing={sorted(expected - set(keys))} extra={sorted(set(keys) - expected)}"
+    )
+
+
+def test_compose_backend_env_uses_only_canonical_settings_keys() -> None:
+    lines = (ROOT / "docker-compose.yml").read_text(encoding="utf-8").splitlines()
+    start = lines.index("x-backend-env: &backend-env") + 1
+    keys: list[str] = []
+    for line in lines[start:]:
+        if line and not line.startswith(" "):
+            break
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, _value = stripped.partition(":")
+        assert sep, f"malformed compose env line: {line!r}"
+        keys.append(key.strip())
+    duplicates = sorted({key for key in keys if keys.count(key) > 1})
+    assert not duplicates, f"duplicate compose env keys: {duplicates}"
+    unexpected = sorted(set(keys) - _canonical_env_names())
+    assert not unexpected, f"non-canonical compose env keys: {unexpected}"

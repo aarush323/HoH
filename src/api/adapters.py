@@ -29,6 +29,7 @@ import inspect
 import uuid
 from typing import Any, Callable, Mapping
 
+from ..core.config import get_settings
 from ..core.logging import get_logger
 from ..core.utils import to_mapping
 from .errors import ServiceUnavailable
@@ -786,16 +787,12 @@ class GraphAdapter:
         if cls is None:
             raise ServiceUnavailable("src.agentic.graph.AgenticCaseWorkflow is missing")
         try:
-            import os
-
             deps_cls = getattr(module, "WorkflowDeps", None)
             toolkit_cls = getattr(_import("src.agentic.tools"), "AgenticToolkit", None)
             kwargs: dict[str, Any] = {}
             if deps_cls is not None and toolkit_cls is not None:
                 kwargs["deps"] = deps_cls(toolkit=toolkit_cls())
-            dsn = os.getenv("DATABASE_URL")
-            if dsn:
-                kwargs["dsn"] = dsn
+            kwargs["dsn"] = get_settings().postgres_dsn
             self._obj = cls(**kwargs)
         except Exception as exc:  # noqa: BLE001 - deps not wired in this process
             raise ServiceUnavailable(

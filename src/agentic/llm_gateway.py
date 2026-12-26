@@ -2,10 +2,9 @@
 
 - Structured outputs only: `.with_structured_output(PydanticModel)` — zero
   `clean_json` string-splitting anywhere.
-- Timeout 12s per attempt, max 2 retries with jittered exponential backoff.
-- Deterministic failover chain: Groq (`llama-3.3-70b-versatile`) ->
-  Cerebras (`llama3.1-70b`) -> deterministic template fallback tagged
-  `provider="template_fallback"`.
+- Timeout/retry/backoff and model ids come from canonical ``Settings``.
+- Deterministic failover chain: Groq -> Cerebras -> deterministic template
+  fallback tagged `provider="template_fallback"`.
 - Clients are built only when the matching API key is configured; with no
   keys the gateway never crashes — it goes straight to the template fallback.
 - Real chat-model clients (or fakes exposing `with_structured_output`) can be
@@ -16,23 +15,23 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import random
 from typing import Any, Callable, Optional, Sequence
 
 from pydantic import BaseModel
 
+from src.core.config import get_settings
+
 logger = logging.getLogger(__name__)
 
-GROQ_MODEL = "llama-3.3-70b-versatile"
-CEREBRAS_MODEL = "llama3.1-70b"
 TEMPLATE_FALLBACK_PROVIDER = "template_fallback"
 
-# Ordered failover chain: (provider name, env var, model id, import path).
-PROVIDER_CHAIN: Sequence[tuple[str, str, str, str]] = (
-    ("groq", "GROQ_API_KEY", GROQ_MODEL, "langchain_groq"),
-    ("cerebras", "CEREBRAS_API_KEY", CEREBRAS_MODEL, "langchain_cerebras"),
-)
+
+class _Unset:
+    pass
+
+
+_UNSET = _Unset()
 
 
 class LLMUnavailableError(RuntimeError):
@@ -56,22 +55,37 @@ class LLMGateway:
     def __init__(
         self,
         *,
-        groq_api_key: Optional[str] = None,
-        cerebras_api_key: Optional[str] = None,
-        timeout_seconds: float = 12.0,
-        max_retries: int = 2,
-        backoff_base_seconds: float = 0.4,
+        groq_api_key: Optional[str] | _Unset = _UNSET,
+        cerebras_api_key: Optional[str] | _Unset = _UNSET,
+        timeout_seconds: Optional[float] = None,
+        max_retries: Optional[int] = None,
+        backoff_base_seconds: Optional[float] = None,
         clients: Optional[dict[str, Any]] = None,
     ) -> None:
-        self.timeout_seconds = timeout_seconds
-        self.max_retries = max_retries
-        self.backoff_base_seconds = backoff_base_seconds
+        settings = get_settings()
+        self.timeout_seconds = (
+            settings.llm_timeout_seconds if timeout_seconds is None else timeout_seconds
+        )
+        self.max_retries = (
+            settings.llm_max_retries if max_retries is None else max_retries
+        )
+        self.backoff_base_seconds = (
+            settings.llm_backoff_base_seconds
+            if backoff_base_seconds is None
+            else backoff_base_seconds
+        )
+        self._temperature = settings.llm_temperature
+        self._max_tokens = settings.llm_max_tokens
         self._keys = {
-            "groq": groq_api_key if groq_api_key is not None else os.getenv("GROQ_API_KEY"),
-            "cerebras": cerebras_api_key
-            if cerebras_api_key is not None
-            else os.getenv("CEREBRAS_API_KEY"),
+            "groq": settings.groq_api_key if groq_api_key is _UNSET else groq_api_key,
+            "cerebras": (
+                settings.cerebras_api_key if cerebras_api_key is _UNSET else cerebras_api_key
+            ),
         }
+        self._providers: tuple[tuple[str, str, str], ...] = (
+            ("groq", settings.groq_model, "langchain_groq"),
+            ("cerebras", settings.cerebras_model, "langchain_cerebras"),
+        )
         # Pre-injected clients (real or fake) take precedence over lazy builds.
         self._injected = dict(clients or {})
         self._clients: dict[str, Any] = {}
@@ -97,7 +111,7 @@ class LLMGateway:
     # Client construction (lazy, guarded, only when a key is configured)
     # ------------------------------------------------------------------
     def _available_providers(self) -> list[str]:
-        return [name for name, env, _model, _mod in PROVIDER_CHAIN if self._keys.get(name)]
+        return [name for name, _model, _mod in self._providers if self._keys.get(name)]
 
     def _build_client(self, provider: str) -> Any:
         """Instantiate the provider chat client; import failures are terminal
@@ -106,10 +120,10 @@ class LLMGateway:
             return self._injected[provider]
         if provider in self._clients:
             return self._clients[provider]
-        spec = next((s for s in PROVIDER_CHAIN if s[0] == provider), None)
+        spec = next((s for s in self._providers if s[0] == provider), None)
         if spec is None or not self._keys.get(provider):
             return None
-        _name, _env, model_id, module_path = spec
+        _name, model_id, module_path = spec
         try:
             module = __import__(module_path, fromlist=["ChatModel"])
             chat_cls = next(
@@ -123,6 +137,8 @@ class LLMGateway:
                 api_key=self._keys[provider],
                 timeout=self.timeout_seconds,
                 max_retries=0,  # retries handled here (jittered backoff)
+                temperature=self._temperature,
+                max_tokens=self._max_tokens,
             )
         except Exception as exc:  # pragma: no cover - depends on optional libs
             logger.warning("llm_gateway: %s client unavailable (%s)", provider, exc)

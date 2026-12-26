@@ -9,25 +9,11 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
-_DEFAULT_REDIS_URL = "redis://localhost:6379/0"
-SSE_CHANNEL = "sse:live"
-
-
-def _redis_url() -> str:
-    try:  # pragma: no cover - concurrent foundation worker
-        from src.core.config import get_settings  # type: ignore[attr-defined]
-
-        value = getattr(get_settings(), "redis_url", None)
-        if value:
-            return str(value)
-    except Exception:  # noqa: BLE001
-        pass
-    return os.environ.get("REDIS_URL") or _DEFAULT_REDIS_URL
+from src.core.config import get_settings
 
 
 class RedisClient:
@@ -37,7 +23,11 @@ class RedisClient:
     _instance_lock = threading.Lock()
 
     def __init__(self, url: str | None = None) -> None:
-        self.url = url or _redis_url()
+        settings = get_settings()
+        self.url = url or settings.redis_url
+        self._connect_timeout = settings.redis_socket_connect_timeout_seconds
+        self._socket_timeout = settings.redis_socket_timeout_seconds
+        self._max_connections = settings.redis_max_connections
         self._client: Any = None
         self._connect_lock = threading.Lock()
 
@@ -53,8 +43,9 @@ class RedisClient:
             self._client = aioredis.from_url(
                 self.url,
                 decode_responses=True,
-                socket_connect_timeout=5,
-                socket_timeout=10,
+                socket_connect_timeout=self._connect_timeout,
+                socket_timeout=self._socket_timeout,
+                max_connections=self._max_connections,
                 socket_keepalive=True,
                 health_check_interval=30,
                 retry_on_timeout=True,
@@ -82,15 +73,16 @@ class RedisClient:
         return int(await self._ensure_client().publish(channel, message))
 
     @asynccontextmanager
-    async def subscribe(self, channel: str = SSE_CHANNEL) -> AsyncIterator[Any]:
+    async def subscribe(self, channel: str | None = None) -> AsyncIterator[Any]:
         """Async context manager yielding a live Pub/Sub object.
 
         Usage::
 
-            async with redis_client.subscribe("sse:live") as pubsub:
+            async with redis_client.subscribe() as pubsub:
                 async for message in pubsub.listen():
                     ...
         """
+        channel = channel or get_settings().redis_sse_channel
         client = self._ensure_client()
         pubsub = client.pubsub(ignore_subscribe_messages=True)
         try:
@@ -114,11 +106,12 @@ class RedisClient:
         week: Any,
         model_version: str,
         payload: dict,
-        ttl: int = 900,
+        ttl: int | None = None,
     ) -> None:
-        """Cache a scored result under risk:{cid}:{week}:{ver} (15 min default)."""
+        """Cache a scored result under risk:{cid}:{week}:{ver}."""
+        resolved_ttl = ttl if ttl is not None else get_settings().redis_cache_ttl_seconds
         key = self.risk_cache_key(customer_id, week, model_version)
-        await self._ensure_client().set(key, json.dumps(payload, default=str), ex=int(ttl))
+        await self._ensure_client().set(key, json.dumps(payload, default=str), ex=int(resolved_ttl))
 
     async def get_risk(self, customer_id: str, week: Any, model_version: str) -> dict | None:
         key = self.risk_cache_key(customer_id, week, model_version)

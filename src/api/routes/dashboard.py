@@ -73,8 +73,6 @@ async def dashboard_trends(
 
 def _metrics_path(settings: Settings) -> Path:
     path = Path(settings.ews_report_path)
-    if path.suffix != ".json":
-        path = path / "metrics.json"
     return path if path.is_absolute() else Path.cwd() / path
 
 

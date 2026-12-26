@@ -13,7 +13,6 @@ dependency; the SDK import is guarded and never required). Behavior:
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any, Awaitable, Callable, Optional
 
 from src.agentic.executors.base import (
@@ -21,6 +20,7 @@ from src.agentic.executors.base import (
     deterministic_idempotency_key,
     simulated_result,
 )
+from src.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -54,12 +54,21 @@ class TwilioWhatsAppExecutor:
         from_number: Optional[str] = None,
         transport: Optional[HttpTransport] = None,
     ) -> None:
-        self.account_sid = account_sid if account_sid is not None else os.getenv("TWILIO_ACCOUNT_SID")
-        self.auth_token = auth_token if auth_token is not None else os.getenv("TWILIO_AUTH_TOKEN")
+        settings = get_settings()
+        self.account_sid = (
+            account_sid if account_sid is not None else settings.twilio_account_sid
+        )
+        self.auth_token = (
+            auth_token if auth_token is not None else settings.twilio_auth_token
+        )
         self.from_number = (
-            from_number if from_number is not None else os.getenv("TWILIO_WHATSAPP_FROM")
+            from_number if from_number is not None else settings.twilio_whatsapp_from
         )
         self._transport: HttpTransport = transport or _httpx_transport
+
+    @staticmethod
+    def _whatsapp_address(value: str) -> str:
+        return value if value.startswith("whatsapp:") else f"whatsapp:{value}"
 
     @property
     def configured(self) -> bool:
@@ -85,8 +94,8 @@ class TwilioWhatsAppExecutor:
             )
         url = TWILIO_MESSAGES_URL.format(sid=self.account_sid)
         data = {
-            "From": f"whatsapp:{self.from_number}",
-            "To": f"whatsapp:{recipient}" if not recipient.startswith("whatsapp:") else recipient,
+            "From": self._whatsapp_address(self.from_number),
+            "To": self._whatsapp_address(recipient),
             "Body": message,
         }
         try:

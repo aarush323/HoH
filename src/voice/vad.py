@@ -23,6 +23,8 @@ from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.core.config import get_settings
+
 __all__ = [
     "VADConfig",
     "VADEvent",
@@ -47,7 +49,7 @@ class VADConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    sample_rate: int = 16_000
+    sample_rate: int = Field(default_factory=lambda: get_settings().voice_sample_rate_hz)
     sample_width: int = 2
 
     # Energy detector tuning.
@@ -60,8 +62,10 @@ class VADConfig(BaseModel):
 
     # Segmentation.
     speech_start_frames: int = 2
-    eou_silence_ms: int = 650
-    max_silence_ms: int = 15_000
+    eou_silence_ms: int = Field(default_factory=lambda: get_settings().voice_eou_silence_ms)
+    max_silence_ms: int = Field(
+        default_factory=lambda: get_settings().voice_max_silence_seconds * 1000
+    )
     min_speech_ms: int = 200
     pre_roll_ms: int = 200
 

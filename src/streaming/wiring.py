@@ -16,11 +16,10 @@ import contextlib
 import hashlib
 import importlib
 import inspect
-import os
 from contextlib import asynccontextmanager
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from src.core.config import Settings
+from src.core.config import Settings, get_settings
 from src.core.logging import get_logger
 from src.core.utils import (
     await_maybe,
@@ -298,7 +297,7 @@ _INTERVENTION_MODULE = "src.storage.postgres.repos.interventions"
 
 
 def _demo_mode_enabled() -> bool:
-    return os.getenv("DEMO_MODE", "").strip().lower() in {"1", "true", "yes", "on"}
+    return get_settings().demo_mode
 
 
 def _demo_contact_profile(customer_id: str) -> dict[str, str]:
@@ -668,7 +667,7 @@ def build_agentic_workflow(workflow_cls: Any, graph_module: Any) -> Any:
         gateway=None,
         policy_engine=_policy_engine_instance(),
     )
-    return workflow_cls(deps=deps)
+    return workflow_cls(deps=deps, dsn=get_settings().postgres_dsn)
 
 
 class AgenticHistoryRepo:

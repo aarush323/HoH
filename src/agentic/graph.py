@@ -45,6 +45,7 @@ from src.agentic.executors.base import deterministic_idempotency_key
 from src.agentic.llm_gateway import LLMGateway
 from src.agentic.state import CaseState, initial_state
 from src.agentic.tools import AgenticToolkit
+from src.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -524,8 +525,8 @@ def build_graph(
     checkpointer: Any = None,
 ):
     """Compile the case workflow. Pass a MemorySaver (or fake) in tests; in
-    production pass an AsyncPostgresSaver (or use AgenticCaseWorkflow which
-    builds one from DATABASE_URL)."""
+    production pass an AsyncPostgresSaver, an explicit dsn, or use
+    AgenticCaseWorkflow (production builders pass the derived Settings DSN)."""
     graph = StateGraph(CaseState)
 
     policy_gate = _make_policy_gate_node(deps)
@@ -629,9 +630,7 @@ class AgenticCaseWorkflow:
             return self._graph
         checkpointer = self._provided_checkpointer
         if checkpointer is None and AsyncPostgresSaver is not None:
-            import os
-
-            dsn = self._dsn or os.getenv("DATABASE_URL")
+            dsn = self._dsn or get_settings().database_url
             if dsn:
                 cm = AsyncPostgresSaver.from_conn_string(_psycopg_dsn(dsn))
                 if hasattr(cm, "__aenter__"):

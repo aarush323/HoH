@@ -66,8 +66,8 @@ class Scorer:
         self.b = b
         self.panel = data.load_panel()
         self.by_customer = {k: g.reset_index(drop=True) for k, g in self.panel.groupby(C.ID)}
-        self.portfolio = pd.read_json(C.ARTIFACT_DIR / "portfolio.json")
-        self.metrics = json.loads((C.REPORT_DIR / "metrics.json").read_text())
+        self.portfolio = pd.read_json(C.ARTIFACT_DIR / C.PORTFOLIO_FILE)
+        self.metrics = json.loads(C.REPORT_PATH.read_text())
         self.thr = b["thresholds"]
         self.test_set = set(b["test_customers"])
         # Warm up torch / LightGBM so the first live request isn't slow.

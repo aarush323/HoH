@@ -16,12 +16,13 @@ Tests may override the environment and call ``get_settings.cache_clear()``.
 from __future__ import annotations
 
 import json
+import ssl
 from functools import lru_cache
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
-from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from src.domain.events import (
     TOPIC_DLQ,
@@ -42,6 +43,17 @@ _DEFAULT_CORS_ORIGINS = [
 ]
 
 
+def _postgres_url(url: str, driver: str | None = None) -> str:
+    raw = url.strip()
+    if "://" not in raw:
+        return raw
+    scheme, rest = raw.split("://", 1)
+    if scheme not in {"postgres", "postgresql"} and not scheme.startswith("postgresql+"):
+        return raw
+    target = f"postgresql+{driver}" if driver else "postgresql"
+    return f"{target}://{rest}"
+
+
 class Settings(BaseSettings):
     """Single settings object for API, workers, migrator and scripts."""
 
@@ -50,13 +62,18 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        env_ignore_empty=True,
+        populate_by_name=True,
         validate_default=True,
     )
 
     # ------------------------------------------------------------------ app
     app_name: str = Field(default="Early Signal", max_length=64)
     app_version: str = Field(default="2.0.0", max_length=32)
-    environment: Literal["development", "staging", "production", "test"] = "development"
+    environment: Literal["development", "staging", "production", "test"] = Field(
+        default="development",
+        validation_alias=AliasChoices("ENVIRONMENT", "ENV"),
+    )
     service_name: str = Field(default="early-signal", max_length=64)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     log_json: bool = True
@@ -74,7 +91,9 @@ class Settings(BaseSettings):
     api_prefix: str = "/api"
     metrics_enabled: bool = True
     docs_enabled: bool = True
-    cors_origins: list[str] = Field(default_factory=lambda: list(_DEFAULT_CORS_ORIGINS))
+    cors_origins: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: list(_DEFAULT_CORS_ORIGINS)
+    )
     cors_allow_credentials: bool = True
     startup_timeout_seconds: float = Field(default=5.0, gt=0, le=120)
     readiness_timeout_seconds: float = Field(default=2.0, gt=0, le=120)
@@ -98,9 +117,32 @@ class Settings(BaseSettings):
     postgres_max_overflow: int = Field(default=20, ge=0, le=200)
     postgres_pool_recycle_seconds: int = Field(default=1800, ge=60)
     postgres_connect_timeout_seconds: int = Field(default=10, ge=1)
+    database_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("DATABASE_URL", "POSTGRES_URL"),
+        repr=False,
+    )
+    database_url_async: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "DATABASE_URL_ASYNC", "POSTGRES_URL_ASYNC", "ASYNC_DATABASE_URL"
+        ),
+        repr=False,
+    )
+    migrate_wait_timeout_seconds: int = Field(
+        default=300,
+        ge=1,
+        validation_alias=AliasChoices(
+            "MIGRATE_WAIT_TIMEOUT_SECONDS", "MIGRATE_WAIT_TIMEOUT"
+        ),
+    )
+    seed_dev_password: str = Field(default="EarlySignal!123", repr=False)
 
     # ---------------------------------------------------------- cassandra
-    cassandra_contact_points: list[str] = Field(default_factory=lambda: ["cassandra"])
+    cassandra_contact_points: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["cassandra"],
+        validation_alias=AliasChoices("CASSANDRA_CONTACT_POINTS", "CASSANDRA_HOSTS"),
+    )
     cassandra_port: int = Field(default=9042, ge=1, le=65535)
     cassandra_keyspace: str = Field(default="predelinquency", max_length=48)
     cassandra_username: str | None = None
@@ -127,7 +169,6 @@ class Settings(BaseSettings):
     kafka_topic_risk_scored: str = TOPIC_RISK_SCORED
     kafka_topic_interventions: str = TOPIC_INTERVENTIONS
     kafka_topic_dlq: str = TOPIC_DLQ
-    kafka_partitions: int = Field(default=6, ge=1, le=256)
     kafka_replication_factor: int = Field(default=1, ge=1, le=5)
     kafka_max_retry_attempts: int = Field(default=3, ge=1, le=20)
     kafka_retry_backoff_ms: int = Field(default=250, ge=10)
@@ -143,7 +184,8 @@ class Settings(BaseSettings):
     # --------------------------------------------------------------- redis
     redis_url: str = "redis://redis:6379/0"
     redis_cache_ttl_seconds: int = Field(default=300, ge=1)
-    redis_socket_timeout_seconds: int = Field(default=5, ge=1)
+    redis_socket_connect_timeout_seconds: int = Field(default=5, ge=1)
+    redis_socket_timeout_seconds: int = Field(default=10, ge=1)
     redis_sse_channel: str = Field(default=DEFAULT_REDIS_SSE_CHANNEL, max_length=64)
     redis_idempotency_ttl_seconds: int = Field(default=86_400, ge=60)
     redis_max_connections: int = Field(default=50, ge=1)
@@ -166,6 +208,7 @@ class Settings(BaseSettings):
     cerebras_model: str = Field(default="llama3.1-70b", max_length=128)
     llm_timeout_seconds: float = Field(default=12.0, gt=0, le=120)
     llm_max_retries: int = Field(default=2, ge=0, le=10)
+    llm_backoff_base_seconds: float = Field(default=0.4, gt=0, le=30)
     llm_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     llm_max_tokens: int = Field(default=1024, ge=64, le=8192)
 
@@ -177,15 +220,20 @@ class Settings(BaseSettings):
     twilio_validate_signature: bool = True
 
     # --------------------------------------------------------------- email
-    email_provider: Literal["smtp", "resend", "simulated"] = "simulated"
     smtp_host: str | None = None
     smtp_port: int = Field(default=587, ge=1, le=65535)
     smtp_username: str | None = None
     smtp_password: str | None = Field(default=None, repr=False)
     smtp_use_tls: bool = True
-    smtp_from_email: str = "no-reply@earlysignal.local"
+    smtp_from_email: str = Field(
+        default="no-reply@earlysignal.local",
+        validation_alias=AliasChoices("SMTP_FROM_EMAIL", "EMAIL_FROM_ADDRESS"),
+    )
     resend_api_key: str | None = Field(default=None, repr=False)
-    resend_from_email: str = "Early Signal <no-reply@earlysignal.local>"
+    resend_from_email: str = Field(
+        default="Early Signal <no-reply@earlysignal.local>",
+        validation_alias=AliasChoices("RESEND_FROM_EMAIL", "EMAIL_FROM_ADDRESS"),
+    )
 
     # --------------------------------------------------------------- voice
     voice_enabled: bool = True
@@ -193,14 +241,20 @@ class Settings(BaseSettings):
     voice_sample_rate_hz: int = Field(default=16_000, ge=8000, le=48_000)
     voice_eou_silence_ms: int = Field(default=650, ge=200, le=2000)
     voice_max_silence_seconds: int = Field(default=15, ge=5, le=60)
-    voice_vad_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
-    tts_provider: Literal["edge", "cartesia", "deepgram"] = "edge"
+    tts_provider: Literal["edge", "null"] = "edge"
     tts_voice: str = Field(default="en-IN-NeerjaNeural", max_length=64)
 
     # ------------------------------------------------------------------ ews
-    ews_model_version: str = Field(default="ews-v2.0.0", max_length=64)
+    ews_model_version: str = Field(
+        default="ews-v2.0.0",
+        max_length=64,
+        validation_alias=AliasChoices("EWS_MODEL_VERSION", "MODEL_VERSION"),
+    )
     ews_artifact_dir: str = "artifacts"
-    ews_report_path: str = "reports/metrics.json"
+    ews_report_path: str = Field(
+        default="reports/metrics.json",
+        validation_alias=AliasChoices("EWS_REPORT_PATH", "EWS_REPORT_DIR"),
+    )
     ews_bundle_file: str = "bundle.joblib"
     ews_lgb_file: str = "lgb_model.txt"
     ews_seq_file: str = "seq_model.pt"
@@ -214,8 +268,62 @@ class Settings(BaseSettings):
     replay_csv_path: str = "pipeline/pre_delinquency_dataset.csv"
     replay_rate_per_second: float = Field(default=20.0, gt=0)
     replay_batch_size: int = Field(default=100, ge=1, le=10_000)
+    replay_limit: int = Field(default=0, ge=0)
+    replay_customers: str = ""
+    replay_held_out_customers: str = ""
+    replay_held_out_count: int = Field(default=0, ge=0)
+    replay_start_week: str = ""
+    replay_end_week: str = ""
+    replay_dedup_key: str = "replay:producer:sent"
+    replay_dedup_ttl_seconds: int = Field(
+        default=7 * 24 * 3600,
+        ge=0,
+        validation_alias=AliasChoices("REPLAY_DEDUP_TTL_SECONDS", "REPLAY_DEDUP_TTL"),
+    )
+    replay_no_dedup: bool = False
+    replay_correlation_id: str = ""
+    replay_log_every: int = Field(default=500, ge=1)
 
     # ----------------------------------------------------------- validators
+    @field_validator("environment", mode="before")
+    @classmethod
+    def _normalise_environment(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        aliases = {
+            "dev": "development",
+            "stage": "staging",
+            "prod": "production",
+        }
+        normalised = value.strip().lower()
+        return aliases.get(normalised, normalised)
+
+    @field_validator(
+        "database_url",
+        "database_url_async",
+        "cassandra_username",
+        "cassandra_password",
+        "groq_api_key",
+        "cerebras_api_key",
+        "twilio_account_sid",
+        "twilio_auth_token",
+        "twilio_whatsapp_from",
+        "smtp_host",
+        "smtp_username",
+        "smtp_password",
+        "resend_api_key",
+        "kafka_sasl_mechanism",
+        "kafka_sasl_username",
+        "kafka_sasl_password",
+        mode="before",
+    )
+    @classmethod
+    def _blank_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
     @field_validator("cors_origins", "cassandra_contact_points", mode="before")
     @classmethod
     def _split_csv_or_json(cls, value: Any) -> Any:
@@ -241,10 +349,21 @@ class Settings(BaseSettings):
             raise ValueError("must be a non-empty connection target")
         return value.strip()
 
-    @field_validator("ews_artifact_dir", "ews_report_path")
+    @field_validator("ews_artifact_dir")
     @classmethod
     def _strip_path(cls, value: str) -> str:
         return value.strip().rstrip("/") or "."
+
+    @field_validator("ews_report_path", mode="before")
+    @classmethod
+    def _normalise_report_path(cls, value: Any) -> Any:
+        raw = str(value).strip()
+        if not raw:
+            return "reports/metrics.json"
+        raw = raw.rstrip("/") or "/"
+        if not raw.lower().endswith(".json"):
+            raw = f"{raw}/metrics.json" if raw != "/" else "/metrics.json"
+        return raw
 
     @model_validator(mode="after")
     def _thresholds_are_ordered(self) -> "Settings":
@@ -256,6 +375,12 @@ class Settings(BaseSettings):
             raise ValueError(
                 "KAFKA_RETRY_MAX_DELAY_MS must be >= KAFKA_RETRY_BACKOFF_MS"
             )
+        if self.kafka_security_protocol.startswith("SASL"):
+            if not self.kafka_sasl_username or not self.kafka_sasl_password:
+                raise ValueError(
+                    "KAFKA_SASL_USERNAME and KAFKA_SASL_PASSWORD are required "
+                    f"when KAFKA_SECURITY_PROTOCOL={self.kafka_security_protocol}"
+                )
         return self
 
     @model_validator(mode="after")
@@ -269,6 +394,8 @@ class Settings(BaseSettings):
                 raise ValueError("wildcard CORS origin is not allowed in production")
             if self.demo_mode:
                 raise ValueError("DEMO_MODE must be false in production")
+            if self.seed_demo_users:
+                raise ValueError("SEED_DEMO_USERS must be false in production")
         return self
 
     # ---------------------------------------------------------- properties
@@ -289,7 +416,9 @@ class Settings(BaseSettings):
 
     @property
     def postgres_dsn(self) -> str:
-        """Plain libpq DSN (psycopg2/psycopg)."""
+        """Plain libpq DSN (psycopg/psycopg2)."""
+        if self.database_url:
+            return _postgres_url(self.database_url)
         user = quote(self.postgres_user, safe="")
         password = quote(self.postgres_password, safe="")
         return (
@@ -300,22 +429,47 @@ class Settings(BaseSettings):
     @property
     def postgres_dsn_psycopg(self) -> str:
         """SQLAlchemy URL using the psycopg (v3) driver."""
-        return self.postgres_dsn.replace("postgresql://", "postgresql+psycopg://", 1)
+        return _postgres_url(self.postgres_dsn, "psycopg")
 
     @property
     def postgres_dsn_asyncpg(self) -> str:
         """SQLAlchemy async URL using asyncpg."""
-        return self.postgres_dsn.replace("postgresql://", "postgresql+asyncpg://", 1)
+        source = self.database_url_async or self.database_url or self.postgres_dsn
+        return _postgres_url(source, "asyncpg")
 
     @property
     def postgres_dsn_psycopg2(self) -> str:
         """SQLAlchemy URL using the legacy psycopg2 driver."""
-        return self.postgres_dsn.replace("postgresql://", "postgresql+psycopg2://", 1)
+        return _postgres_url(self.postgres_dsn, "psycopg2")
+
+    @property
+    def email_provider(self) -> Literal["smtp", "resend", "simulated"]:
+        """Effective email transport derived from configured credentials."""
+        if self.resend_api_key:
+            return "resend"
+        if self.smtp_host:
+            return "smtp"
+        return "simulated"
 
     @property
     def kafka_broker_list(self) -> list[str]:
         """Bootstrap servers as a list."""
         return [broker.strip() for broker in self.kafka_bootstrap_servers.split(",") if broker.strip()]
+
+    @property
+    def kafka_security_kwargs(self) -> dict[str, Any]:
+        """Client kwargs derived from Kafka security settings."""
+        protocol = self.kafka_security_protocol
+        kwargs: dict[str, Any] = {}
+        if protocol != "PLAINTEXT":
+            kwargs["security_protocol"] = protocol
+        if protocol in {"SASL_PLAINTEXT", "SASL_SSL"}:
+            kwargs["sasl_mechanism"] = self.kafka_sasl_mechanism or "PLAIN"
+            kwargs["sasl_plain_username"] = self.kafka_sasl_username or ""
+            kwargs["sasl_plain_password"] = self.kafka_sasl_password or ""
+        if protocol in {"SSL", "SASL_SSL"}:
+            kwargs["ssl_context"] = ssl.create_default_context()
+        return kwargs
 
     @property
     def kafka_topics(self) -> dict[str, str]:

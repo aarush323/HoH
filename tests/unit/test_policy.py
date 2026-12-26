@@ -915,3 +915,169 @@ def test_config_rejects_dev_jwt_secret_in_production() -> None:
 
     with pytest.raises(ValidationError):
         Settings(_env_file=None, environment="production")
+
+
+# ---------------------------------------------------------------------------
+# 9. Canonical configuration migration + legacy alias compatibility
+# ---------------------------------------------------------------------------
+def test_config_accepts_legacy_env_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.core.config import Settings
+
+    monkeypatch.setenv("ENV", "stage")
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:p%40ss@db:5432/app")
+    monkeypatch.setenv("CASSANDRA_HOSTS", "cassandra-1,cassandra-2")
+    monkeypatch.setenv("MODEL_VERSION", "ews-legacy")
+    monkeypatch.setenv("EWS_REPORT_DIR", "reports/custom")
+    monkeypatch.setenv("EMAIL_FROM_ADDRESS", "ops@example.com")
+    monkeypatch.setenv("MIGRATE_WAIT_TIMEOUT", "42")
+    monkeypatch.setenv("REPLAY_DEDUP_TTL", "99")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.environment == "staging"
+    assert settings.postgres_dsn == "postgresql://user:p%40ss@db:5432/app"
+    assert settings.postgres_dsn_psycopg == "postgresql+psycopg://user:p%40ss@db:5432/app"
+    assert settings.postgres_dsn_asyncpg == "postgresql+asyncpg://user:p%40ss@db:5432/app"
+    assert settings.cassandra_contact_point_list == ["cassandra-1", "cassandra-2"]
+    assert settings.ews_model_version == "ews-legacy"
+    assert settings.ews_report_path == "reports/custom/metrics.json"
+    assert settings.smtp_from_email == "ops@example.com"
+    assert settings.resend_from_email == "ops@example.com"
+    assert settings.migrate_wait_timeout_seconds == 42
+    assert settings.replay_dedup_ttl_seconds == 99
+
+
+def test_config_empty_primary_alias_falls_back_to_legacy_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.core.config import Settings
+
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("POSTGRES_URL", "postgres://legacy@db:5432/app")
+    monkeypatch.setenv("EWS_MODEL_VERSION", "")
+    monkeypatch.setenv("MODEL_VERSION", "ews-legacy")
+    monkeypatch.setenv("ENVIRONMENT", "")
+    monkeypatch.setenv("ENV", "stage")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.postgres_dsn == "postgresql://legacy@db:5432/app"
+    assert settings.ews_model_version == "ews-legacy"
+    assert settings.environment == "staging"
+
+
+def test_config_derives_kafka_security_kwargs_and_requires_sasl_credentials() -> None:
+    from src.core.config import Settings
+
+    assert Settings(_env_file=None).kafka_security_kwargs == {}
+
+    sasl_ssl = Settings(
+        _env_file=None,
+        kafka_security_protocol="SASL_SSL",
+        kafka_sasl_mechanism="SCRAM-SHA-256",
+        kafka_sasl_username="svc",
+        kafka_sasl_password="secret",
+    )
+    kwargs = sasl_ssl.kafka_security_kwargs
+    assert kwargs["security_protocol"] == "SASL_SSL"
+    assert kwargs["sasl_mechanism"] == "SCRAM-SHA-256"
+    assert kwargs["sasl_plain_username"] == "svc"
+    assert kwargs["sasl_plain_password"] == "secret"
+    assert "ssl_context" in kwargs
+
+    ssl_only = Settings(_env_file=None, kafka_security_protocol="SSL")
+    ssl_kwargs = ssl_only.kafka_security_kwargs
+    assert ssl_kwargs["security_protocol"] == "SSL"
+    assert "ssl_context" in ssl_kwargs
+    assert "sasl_mechanism" not in ssl_kwargs
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, kafka_security_protocol="SASL_PLAINTEXT")
+
+
+def test_config_preserves_redis_connect_and_read_timeouts() -> None:
+    from src.core.config import Settings
+
+    settings = Settings(_env_file=None)
+    assert settings.redis_socket_connect_timeout_seconds == 5
+    assert settings.redis_socket_timeout_seconds == 10
+
+
+def test_config_normalizes_postgres_dsn_and_derives_email_provider() -> None:
+    from src.core.config import Settings
+
+    settings = Settings(
+        _env_file=None,
+        postgres_user="user@bank",
+        postgres_password="p:a/ss",
+        smtp_host="",
+        smtp_from_email="smtp@example.com",
+    )
+    assert settings.postgres_dsn == (
+        "postgresql://user%40bank:p%3Aa%2Fss@postgres:5432/early_signal"
+    )
+    assert settings.email_provider == "simulated"
+
+    with_resend = Settings(_env_file=None, resend_api_key="rk", smtp_host="smtp")
+    assert with_resend.email_provider == "resend"
+
+    with_smtp = Settings(_env_file=None, smtp_host="smtp")
+    assert with_smtp.email_provider == "smtp"
+
+
+def test_config_normalizes_report_path_and_maps_kafka_topics() -> None:
+    from src.core.config import Settings
+
+    settings = Settings(
+        _env_file=None,
+        EWS_REPORT_PATH="custom/report",
+        KAFKA_TOPIC_TELEMETRY="telemetry.custom",
+    )
+    assert settings.ews_report_path == "custom/report/metrics.json"
+    assert settings.kafka_topics["telemetry"] == "telemetry.custom"
+    assert settings.kafka_topics["risk_scored"] == TOPIC_RISK_SCORED
+
+    blank = Settings(_env_file=None, EWS_REPORT_PATH="")
+    assert blank.ews_report_path == "reports/metrics.json"
+
+
+def test_config_production_hardening_rejects_dev_seed_and_demo() -> None:
+    from src.core.config import Settings
+
+    hardened = Settings(
+        _env_file=None,
+        ENV="prod",
+        JWT_SECRET="a" * 48,
+        DEMO_MODE=False,
+        SEED_DEMO_USERS=False,
+    )
+    assert hardened.environment == "production"
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            environment="production",
+            jwt_secret="a" * 48,
+            seed_demo_users=True,
+        )
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            environment="production",
+            jwt_secret="a" * 48,
+            seed_demo_users=False,
+            demo_mode=True,
+        )
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, environment="production", seed_demo_users=False)
+
+
+def test_config_llm_defaults_are_canonical() -> None:
+    from src.core.config import Settings
+
+    settings = Settings(_env_file=None)
+    assert settings.llm_timeout_seconds == 12.0
+    assert settings.llm_max_retries == 2
+    assert settings.llm_backoff_base_seconds == 0.4
+    assert settings.llm_temperature == 0.2
+    assert settings.llm_max_tokens == 1024

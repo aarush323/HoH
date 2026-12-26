@@ -5,36 +5,29 @@ name: early-signal
 
 x-backend-env: &backend-env
   # --- Postgres ---
+  # Canonical DSNs are derived from POSTGRES_*; set DATABASE_URL only for an external DB.
   POSTGRES_HOST: postgres
   POSTGRES_PORT: "5432"
   POSTGRES_USER: ${POSTGRES_USER:-early_signal}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-early_signal}
   POSTGRES_DB: ${POSTGRES_DB:-early_signal}
-  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-early_signal}:${POSTGRES_PASSWORD:-early_signal}@postgres:5432/${POSTGRES_DB:-early_signal}
-  DATABASE_URL_ASYNC: postgresql+asyncpg://${POSTGRES_USER:-early_signal}:${POSTGRES_PASSWORD:-early_signal}@postgres:5432/${POSTGRES_DB:-early_signal}
   # --- Cassandra ---
-  # NOTE: do NOT set CASSANDRA_CONTACT_POINTS as a plain string — src.core.config
-  # parses that field as a JSON list and would crash. CASSANDRA_HOSTS is the
-  # string-consumer convention (storage + workers); foundation defaults to ["cassandra"].
-  CASSANDRA_HOSTS: cassandra
+  CASSANDRA_CONTACT_POINTS: ${CASSANDRA_CONTACT_POINTS:-cassandra}
   CASSANDRA_PORT: "9042"
   CASSANDRA_KEYSPACE: predelinquency
   # --- Kafka (KRaft) ---
   KAFKA_BOOTSTRAP_SERVERS: kafka:9092
-  KAFKA_HOST_BOOTSTRAP_SERVERS: localhost:9093
   # --- Redis ---
   REDIS_URL: redis://redis:6379/0
-  REDIS_HOST: redis
-  REDIS_PORT: "6379"
   # --- App ---
-  ENV: ${ENV:-dev}
-  DEMO_MODE: ${DEMO_MODE:-true}
-  JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me}
+  ENVIRONMENT: ${ENVIRONMENT:-development}
+  DEMO_MODE: ${DEMO_MODE:-false}
+  SEED_DEMO_USERS: ${SEED_DEMO_USERS:-true}
+  JWT_SECRET: ${JWT_SECRET:-dev-only-insecure-jwt-secret-change-me}
   JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-60}
   CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:5173}
   OMP_NUM_THREADS: "1"
-  PYTHONUNBUFFERED: "1"
-  MODEL_VERSION: ${MODEL_VERSION:-ews-v1.0.0}
+  EWS_MODEL_VERSION: ${EWS_MODEL_VERSION:-ews-v2.0.0}
   # --- Optional external providers (empty -> explicit SIMULATED result) ---
   GROQ_API_KEY: ${GROQ_API_KEY:-}
   GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
@@ -43,13 +36,15 @@ x-backend-env: &backend-env
   CEREBRAS_MODEL: ${CEREBRAS_MODEL:-llama3.1-70b}
   TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
   TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
-  TWILIO_WHATSAPP_FROM: ${TWILIO_WHATSAPP_FROM:-}
+  TWILIO_WHATSAPP_FROM: "${TWILIO_WHATSAPP_FROM:-whatsapp:+14155238886}"
   RESEND_API_KEY: ${RESEND_API_KEY:-}
+  RESEND_FROM_EMAIL: "${RESEND_FROM_EMAIL:-Early Signal <no-reply@earlysignal.local>}"
   SMTP_HOST: ${SMTP_HOST:-}
   SMTP_PORT: ${SMTP_PORT:-587}
   SMTP_USERNAME: ${SMTP_USERNAME:-}
   SMTP_PASSWORD: ${SMTP_PASSWORD:-}
-  EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-no-reply@earlysignal.local}
+  SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+  SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-no-reply@earlysignal.local}
 
 services:
   # ------------------------------------------------------------------ Kafka

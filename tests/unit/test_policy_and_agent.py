@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sys
 import pathlib
+from types import SimpleNamespace
 from typing import Any
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
@@ -163,6 +164,32 @@ def make_workflow(*, scorer=None, gateway=None, repo=None, producer=None,
         from langgraph.checkpoint.memory import MemorySaver
         checkpointer = MemorySaver()
     return AgenticCaseWorkflow(deps=deps, checkpointer=checkpointer)
+
+
+async def test_workflow_without_explicit_dsn_uses_memory_checkpointer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.agentic.graph as graph_module
+
+    toolkit = AgenticToolkit(
+        scorer=FakeScorer(),
+        history_repo=FakeHistoryRepo(),
+    )
+    deps = WorkflowDeps(
+        toolkit=toolkit,
+        interventions_repo=FakeInterventionsRepo(),
+        gateway=RecordingGateway(),
+    )
+    monkeypatch.setattr(
+        graph_module, "get_settings", lambda: SimpleNamespace(database_url=None)
+    )
+    workflow = AgenticCaseWorkflow(deps=deps)
+
+    graph = await workflow._ensure_graph()
+
+    assert graph is not None
+    assert workflow._checkpointer_cm is None
+    await workflow.aclose()
 
 
 def case_payload(**overrides: Any) -> dict[str, Any]:

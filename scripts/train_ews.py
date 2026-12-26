@@ -66,7 +66,8 @@ def main():
     seq_params = {"max_epochs": 4, "patience": 2} if args.fast else {}
     n_folds = 2 if args.fast else C.N_FOLDS
 
-    C.ARTIFACT_DIR.mkdir(exist_ok=True)
+    C.ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+    C.REPORT_DIR.mkdir(parents=True, exist_ok=True)
     C.FIG_DIR.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------ data
@@ -302,15 +303,15 @@ def main():
 
     # -------------------------------------------------------- save models
     log("saving artifacts")
-    lgb_final.booster_.save_model(str(C.ARTIFACT_DIR / "lgb_model.txt"))
-    torch.save(gru_final.state_dict(), C.ARTIFACT_DIR / "seq_model.pt")
+    lgb_final.booster_.save_model(str(C.ARTIFACT_DIR / C.LGB_FILE))
+    torch.save(gru_final.state_dict(), C.ARTIFACT_DIR / C.SEQ_FILE)
     joblib.dump({
         "tab_cols": tab_cols, "seq_cols": seq_cols, "seq_len": C.SEQ_LEN, "arch": "attn_gru",
         "seq_hidden": C.SEQ_PARAMS["hidden"], "seq_dropout": C.SEQ_PARAMS["dropout"],
         "codec": codec, "scaler": scaler, "meta": meta, "calibrator": calibrator, "iso_lgb": iso_lgb,
         "thresholds": thresholds, "cascade_threshold": thr_cascade,
         "test_customers": sorted(split["test"]),
-    }, C.ARTIFACT_DIR / "bundle.joblib")
+    }, C.ARTIFACT_DIR / C.BUNDLE_FILE)
 
     # Portfolio of scored test rows for the dashboard.
     port = te_df[[C.ID, C.WEEK_IDX, "customer_segment", "geography_zone", "product_type"]].copy()
@@ -345,7 +346,7 @@ def main():
         "model_sizes": {"gru_params": sequence.n_params(gru_final),
                         "lgb_trees": int(lgb_final.booster_.num_trees())},
     }
-    (C.REPORT_DIR / "metrics.json").write_text(json.dumps(report, indent=2))
+    C.REPORT_PATH.write_text(json.dumps(report, indent=2))
     make_figures(report)
     log("done")
 

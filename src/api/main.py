@@ -94,9 +94,6 @@ def _init_postgres(_settings: Settings) -> Any:
     return getter()
 
 
-EWS_ARTIFACTS: tuple[str, ...] = ("bundle.joblib", "lgb_model.txt", "seq_model.pt")
-
-
 def _init_ews(settings: Settings) -> dict[str, Any]:
     """Verify the EWS bundle exists (the tensors load lazily on first score).
 
@@ -108,7 +105,12 @@ def _init_ews(settings: Settings) -> dict[str, Any]:
     artifact_dir = Path(settings.ews_artifact_dir)
     if not artifact_dir.is_absolute():
         artifact_dir = Path.cwd() / artifact_dir
-    missing = [name for name in EWS_ARTIFACTS if not (artifact_dir / name).exists()]
+    artifacts = (
+        settings.ews_bundle_file,
+        settings.ews_lgb_file,
+        settings.ews_seq_file,
+    )
+    missing = [name for name in artifacts if not (artifact_dir / name).exists()]
     if missing:
         raise ServiceUnavailable(
             "EWS artifact bundle is missing",

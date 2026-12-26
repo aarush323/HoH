@@ -27,7 +27,6 @@ import argparse
 import asyncio
 import csv
 import json
-import os
 import signal
 import sys
 import time
@@ -59,7 +58,6 @@ DEFAULT_CSV = Path(SETTINGS.replay_csv_path)
 if not DEFAULT_CSV.is_absolute():
     DEFAULT_CSV = REPO_ROOT / DEFAULT_CSV
 DEFAULT_TOPIC = TOPIC_TELEMETRY_RAW
-DEFAULT_DEDUP_KEY = "replay:producer:sent"
 LABEL_COLUMN = "will_default_next_2_4_weeks"
 
 STRING_COLUMNS = {
@@ -95,20 +93,6 @@ def _log(level: str, event: str, **fields: Any) -> None:
     payload = {"level": level, "event": event, "ts": utcnow().isoformat()}
     payload.update(jsonable(fields))
     print(json.dumps(payload, ensure_ascii=False), file=sys.stderr, flush=True)
-
-
-def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-
-
-def _env_float(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, str(default)))
-    except ValueError:
-        return default
 
 
 def _convert_value(column: str, raw: str | None) -> Any:
@@ -170,7 +154,7 @@ def _select_held_out(csv_path: Path, count: int) -> set[str]:
 
 def _resolve_customers(args: argparse.Namespace, csv_path: Path) -> set[str] | None:
     selected: set[str] = set()
-    env_customers = os.getenv("REPLAY_HELD_OUT_CUSTOMERS", "").strip()
+    env_customers = SETTINGS.replay_held_out_customers.strip()
     if env_customers:
         selected.update(item.strip() for item in env_customers.split(",") if item.strip())
     if args.customers:
@@ -441,25 +425,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--limit",
         type=int,
-        default=_env_int("REPLAY_LIMIT", 0),
+        default=SETTINGS.replay_limit,
         help="Maximum events to produce; 0 means all (env REPLAY_LIMIT).",
     )
     parser.add_argument(
         "--customers",
-        default=os.getenv("REPLAY_CUSTOMERS", ""),
+        default=SETTINGS.replay_customers,
         help="Comma-separated customer_id allowlist.",
     )
     parser.add_argument(
         "--held-out",
         type=int,
-        default=_env_int("REPLAY_HELD_OUT_COUNT", 0),
+        default=SETTINGS.replay_held_out_count,
         help="Produce only the last N distinct customer ids (test-only set).",
     )
     parser.add_argument(
-        "--start-week", default=os.getenv("REPLAY_START_WEEK", ""), help="ISO date."
+        "--start-week", default=SETTINGS.replay_start_week, help="ISO date."
     )
     parser.add_argument(
-        "--end-week", default=os.getenv("REPLAY_END_WEEK", ""), help="ISO date."
+        "--end-week", default=SETTINGS.replay_end_week, help="ISO date."
     )
     parser.add_argument(
         "--redis-url",
@@ -468,32 +452,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dedup-key",
-        default=os.getenv("REPLAY_DEDUP_KEY", DEFAULT_DEDUP_KEY),
+        default=SETTINGS.replay_dedup_key,
         help="Redis set used for customer-week dedup.",
     )
     parser.add_argument(
         "--dedup-ttl",
         type=int,
-        default=_env_int("REPLAY_DEDUP_TTL", 7 * 24 * 3600),
+        default=SETTINGS.replay_dedup_ttl_seconds,
         help="Dedup set TTL in seconds (env REPLAY_DEDUP_TTL).",
     )
     parser.add_argument(
         "--no-dedup",
         action="store_true",
-        default=os.getenv("REPLAY_NO_DEDUP", "").lower() in {"1", "true", "yes"},
+        default=SETTINGS.replay_no_dedup,
         help="Disable Redis dedup entirely.",
     )
     parser.add_argument("--dry-run", action="store_true", help="Do not contact Kafka.")
     parser.add_argument(
         "--correlation-id",
-        default=os.getenv("REPLAY_CORRELATION_ID", ""),
+        default=SETTINGS.replay_correlation_id,
         help="Optional deterministic correlation-id prefix.",
     )
     parser.add_argument(
         "--linger-ms", type=int, default=SETTINGS.kafka_producer_linger_ms
     )
     parser.add_argument(
-        "--log-every", type=int, default=_env_int("REPLAY_LOG_EVERY", 500)
+        "--log-every", type=int, default=SETTINGS.replay_log_every
     )
     return parser
 

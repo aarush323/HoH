@@ -20,13 +20,14 @@ from __future__ import annotations
 
 import asyncio
 import io
-import os
 import time
 import wave
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from src.core.config import get_settings
 
 __all__ = [
     "ASRConfig",
@@ -94,15 +95,15 @@ class ASRConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    model: str = "whisper-large-v3-turbo"
-    api_key: str | None = Field(default_factory=lambda: os.getenv("GROQ_API_KEY") or None)
+    model: str = Field(default_factory=lambda: get_settings().groq_asr_model)
+    api_key: str | None = Field(default_factory=lambda: get_settings().groq_api_key)
     api_base: str = "https://api.groq.com/openai/v1"
     language: str | None = None  # None -> Whisper auto-detect (English + Hinglish)
     prompt: str | None = None  # deliberately no hardcoded demo prompt
     temperature: float = 0.0
     timeout_s: float = 8.0
-    sample_rate: int = 16_000
-    demo_mode: bool = Field(default_factory=lambda: os.getenv("DEMO_MODE", "").lower() in {"1", "true", "yes"})
+    sample_rate: int = Field(default_factory=lambda: get_settings().voice_sample_rate_hz)
+    demo_mode: bool = Field(default_factory=lambda: get_settings().demo_mode)
     demo_fallback_text: str = ""
     min_utterance_ms: int = 200
     max_no_speech_prob: float = 0.6

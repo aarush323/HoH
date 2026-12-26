@@ -87,8 +87,21 @@ Known violations at baseline:
 - Tests were migrated from `ApiSettings` to canonical `Settings` in Batch 004;
   shared settings fixtures still need consolidation under `TEST-001`.
 
+## Batch 005 configuration outcome (`CFG-001`)
+
+- `src.core.config.Settings` is the sole environment reader; all runtime modules
+  and scripts consume it. Direct env reads are guarded by AST test (OMP/KMP
+  pre-import guards remain approved).
+- `.env.example` and compose backend env must match canonical Settings keys;
+  parity guards enforce both.
+- Legacy aliases remain accepted via `AliasChoices` until `PEND-001` approval.
+- Duplicate configuration sources have been deleted: no local `_setting`,
+  `_env_int`, hardcoded topic/artifact lists, or hand-built compose DSNs.
+
 ## Pending confirmation (do not break contracts unilaterally)
 
-- Retire legacy env aliases (`CASSANDRA_HOSTS`, `REPORT_DIR`, etc.) only after
-  deployment configs and callers are migrated.
+- Retire legacy env aliases (`ENV`, `CASSANDRA_HOSTS`, `MODEL_VERSION`,
+  `EMAIL_FROM_ADDRESS`, `EWS_REPORT_DIR`, `MIGRATE_WAIT_TIMEOUT`,
+  `REPLAY_DEDUP_TTL`, DB URL aliases) only after deployment configs and callers
+  are migrated.
 - Decide whether external consumers rely on permissive API response aliases.
