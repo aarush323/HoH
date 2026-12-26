@@ -12,7 +12,6 @@ dependency; the SDK import is guarded and never required). Behavior:
 
 from __future__ import annotations
 
-import logging
 from typing import Any, Awaitable, Callable, Optional
 
 from src.agentic.executors.base import (
@@ -21,8 +20,9 @@ from src.agentic.executors.base import (
     simulated_result,
 )
 from src.core.config import get_settings
+from src.core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 TWILIO_MESSAGES_URL = "https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json"
 
@@ -101,7 +101,7 @@ class TwilioWhatsAppExecutor:
         try:
             status_code, payload = await self._transport(url, (self.account_sid, self.auth_token), data)
         except Exception as exc:
-            logger.warning("whatsapp dispatch failed: %s", exc)
+            logger.warning("whatsapp_dispatch_failed", error=str(exc))
             return ExecutionResult(
                 executed=False,
                 status="FAILED",

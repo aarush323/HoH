@@ -25,13 +25,16 @@ from datetime import date
 from typing import Any, Mapping, Sequence
 
 from src.core.config import Settings, get_settings
-from src.core.logging import get_logger
-from src.core.metrics import record_agent_case, record_sse_publish_failure
+from src.core.logging import configure_logging, get_logger, normalize_correlation_id
+from src.core.metrics import (
+    record_agent_case,
+    record_policy_decision,
+    record_sse_publish_failure,
+)
 from src.core.utils import (
     call_maybe_async,
     coerce_float,
     coerce_int,
-    ensure_uuid,
     new_id,
     normalize_token,
     parse_date,
@@ -123,8 +126,11 @@ class AgentWorker(KafkaWorker):
         fired_rules = list(pick(fields, "fired_rules", "rules_fired", default=[]) or [])
         week = parse_date(pick(fields, "observation_week"))
         prediction_id = _coerce_id(pick(fields, "prediction_id"))
-        correlation_id = ensure_uuid(
-            ctx.correlation_id or fields.get("correlation_id") or new_id()
+        correlation_id = (
+            normalize_correlation_id(
+                ctx.correlation_id or fields.get("correlation_id")
+            )
+            or new_id()
         )
 
         if not _requires_case(risk_tier, fired_rules):
@@ -171,6 +177,11 @@ class AgentWorker(KafkaWorker):
             missed_emi_count_rolling=profile["missed_emi_count_rolling"],
         )
         decision = normalize_policy(decision_raw)
+        record_policy_decision(
+            channel=decision.channel,
+            severity=risk_tier,
+            hard_stop=decision.hard_stop,
+        )
         idempotency_key = _idempotency_key(
             customer_id, week, decision.channel, decision.recommended_method
         )
@@ -439,6 +450,11 @@ def build_agent_worker(
 
 def main(argv: Any = None) -> int:
     settings = get_settings()
+    configure_logging(
+        level=settings.log_level,
+        json_logs=settings.log_json,
+        service_name=settings.service_name,
+    )
     logger = get_logger("early_signal.streaming.agent_worker")
     logger.info(
         "starting_worker",

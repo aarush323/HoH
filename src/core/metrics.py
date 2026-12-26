@@ -44,6 +44,11 @@ __all__ = [
     "KAFKA_COMMIT_FAILURES_TOTAL",
     "KAFKA_DLQ_PUBLISH_FAILURES_TOTAL",
     "SSE_PUBLISH_FAILURES_TOTAL",
+    "SSE_CLIENTS",
+    "SSE_EVENTS_DROPPED_TOTAL",
+    "API_REQUESTS_TOTAL",
+    "API_ERRORS_TOTAL",
+    "API_REQUEST_DURATION_SECONDS",
     "AGENT_CASES_TOTAL",
     "DISPATCH_OUTCOMES_TOTAL",
     "POLICY_DECISIONS_TOTAL",
@@ -65,6 +70,11 @@ __all__ = [
     "record_kafka_commit_failure",
     "record_kafka_dlq_publish_failure",
     "record_sse_publish_failure",
+    "record_sse_drop",
+    "set_sse_clients",
+    "record_api_request",
+    "observe_api_request",
+    "record_api_error",
     "record_agent_case",
     "record_dispatch_outcome",
     "record_policy_decision",
@@ -188,9 +198,10 @@ def record_llm_fallback(*, provider: str, reason: str) -> None:
 # ---------------------------------------------------------------------------
 # Voice
 # ---------------------------------------------------------------------------
+# Keep the established external metric name used by dashboards/alerts.
 VOICE_SESSIONS_ACTIVE = Gauge(
-    f"{PREFIX}_voice_sessions_active",
-    "Currently open WebSocket voice sessions.",
+    f"{PREFIX}_voice_ws_sessions",
+    "Active voice WebSocket sessions.",
 )
 
 VOICE_TURNS_TOTAL = Counter(
@@ -294,6 +305,36 @@ SSE_PUBLISH_FAILURES_TOTAL = Counter(
     labelnames=("worker",),
 )
 
+SSE_CLIENTS = Gauge(
+    f"{PREFIX}_sse_clients",
+    "Currently connected SSE dashboard clients.",
+)
+
+SSE_EVENTS_DROPPED_TOTAL = Counter(
+    f"{PREFIX}_sse_events_dropped_total",
+    "SSE frames dropped to protect slow subscribers.",
+    labelnames=("reason",),
+)
+
+API_REQUESTS_TOTAL = Counter(
+    f"{PREFIX}_api_requests_total",
+    "HTTP requests handled by the API tier.",
+    labelnames=("method", "path", "status"),
+)
+
+API_ERRORS_TOTAL = Counter(
+    f"{PREFIX}_api_errors_total",
+    "HTTP error responses by status.",
+    labelnames=("status",),
+)
+
+API_REQUEST_DURATION_SECONDS = Histogram(
+    f"{PREFIX}_api_request_duration_seconds",
+    "HTTP request latency.",
+    labelnames=("method", "path"),
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0),
+)
+
 AGENT_CASES_TOTAL = Counter(
     f"{PREFIX}_agent_cases_total",
     "Agentic case outcomes by disposition and risk tier.",
@@ -344,6 +385,35 @@ def record_kafka_dlq_publish_failure(*, worker: str, topic: str) -> None:
 def record_sse_publish_failure(*, worker: str) -> None:
     """Count one best-effort SSE publish failure."""
     SSE_PUBLISH_FAILURES_TOTAL.labels(worker=worker).inc()
+
+
+def record_sse_drop(*, reason: str = "queue_full") -> None:
+    """Count one SSE frame dropped for a slow subscriber."""
+    SSE_EVENTS_DROPPED_TOTAL.labels(reason=reason).inc()
+
+
+def set_sse_clients(count: int) -> None:
+    """Set the current number of connected SSE subscribers."""
+    SSE_CLIENTS.set(max(0, int(count)))
+
+
+def record_api_request(*, method: str, path: str, status: int | str) -> None:
+    """Count one handled HTTP request."""
+    API_REQUESTS_TOTAL.labels(
+        method=method.upper(), path=path, status=str(status)
+    ).inc()
+
+
+def observe_api_request(seconds: float, *, method: str, path: str) -> None:
+    """Record one HTTP request duration in seconds."""
+    API_REQUEST_DURATION_SECONDS.labels(
+        method=method.upper(), path=path
+    ).observe(max(seconds, 0.0))
+
+
+def record_api_error(*, status: int | str) -> None:
+    """Count one HTTP error response."""
+    API_ERRORS_TOTAL.labels(status=str(status)).inc()
 
 
 def record_agent_case(*, outcome: str, tier: str) -> None:

@@ -66,13 +66,14 @@ pytestmark = pytest.mark.asyncio
 
 SETTINGS = Settings(_env_file=None, kafka_bootstrap_servers="test-broker:9092")
 
-# Canonical UUID correlation ids (the domain envelopes reject non-UUID tokens).
+# Correlation tokens are opaque end-to-end; workers also accept canonical UUIDs.
 CORR = "11111111-1111-4111-8111-111111111111"
 CORR_POISON = "22222222-2222-4222-8222-222222222222"
 CORR_SCORE = "33333333-3333-4333-8333-333333333333"
 CORR_AGENT = "44444444-4444-4444-8444-444444444444"
 CORR_DISPATCH = "55555555-5555-4555-8555-555555555555"
 ACTOR = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+CORR_OPAQUE = "opaque/trace:42"
 
 
 class NullLogger:
@@ -468,6 +469,24 @@ async def test_correlation_id_propagates_from_headers_to_produced_events() -> No
     outbound = producer.messages("test.output")
     assert outbound == [{"customer_id": "C00001", "seen": CORR}]
     assert producer.headers("test.output")[0]["correlation_id"] == CORR
+
+
+async def test_opaque_correlation_token_propagates_through_worker_and_headers() -> None:
+    message = FakeMessage(
+        {"event_id": "evt-corr-opaque"},
+        offset=0,
+        headers=build_headers(CORR_OPAQUE, "telemetry.weekly"),
+    )
+    consumer = FakeConsumer([batch(message)])
+    producer = FakeProducer()
+    worker = make_worker(CorrelationWorker, consumer=consumer, producer=producer)
+    await worker.start()
+    await worker.poll_once()
+
+    assert worker.observed == [CORR_OPAQUE]
+    outbound = producer.messages("test.output")
+    assert outbound == [{"customer_id": "C00001", "seen": CORR_OPAQUE}]
+    assert producer.headers("test.output")[0]["correlation_id"] == CORR_OPAQUE
 
 # ---------------------------------------------------------------------------
 # Scoring worker fakes

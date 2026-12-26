@@ -15,15 +15,17 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-import logging
 import random
+import time
 from typing import Any, Callable, Optional, Sequence
 
 from pydantic import BaseModel
 
 from src.core.config import get_settings
+from src.core.logging import get_logger
+from src.core.metrics import record_llm_call, record_llm_fallback
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 TEMPLATE_FALLBACK_PROVIDER = "template_fallback"
 
@@ -129,7 +131,9 @@ class LLMGateway:
             module = importlib.import_module(module_path)
             chat_cls = getattr(module, class_name)
         except (ImportError, AttributeError) as exc:
-            logger.warning("llm_gateway: %s client unavailable (%s)", provider, exc)
+            logger.warning(
+                "llm_client_unavailable", provider=provider, error=str(exc)
+            )
             self._clients[provider] = None
             return None
         try:
@@ -142,7 +146,9 @@ class LLMGateway:
                 max_tokens=self._max_tokens,
             )
         except (TypeError, ValueError) as exc:
-            logger.warning("llm_gateway: %s client unavailable (%s)", provider, exc)
+            logger.warning(
+                "llm_client_unavailable", provider=provider, error=str(exc)
+            )
             self._clients[provider] = None
             return None
         self._clients[provider] = client
@@ -160,21 +166,35 @@ class LLMGateway:
         chain = client.with_structured_output(schema)
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
+            started = time.perf_counter()
             try:
-                result = await asyncio.wait_for(
+                raw = await asyncio.wait_for(
                     chain.ainvoke(messages), timeout=self.timeout_seconds
                 )
-                return result if isinstance(result, schema) else schema.model_validate(result)
+                result = raw if isinstance(raw, schema) else schema.model_validate(raw)
+                record_llm_call(
+                    provider=provider,
+                    outcome="success",
+                    seconds=time.perf_counter() - started,
+                )
+                return result
             except Exception as exc:  # transient/timeouts/validation -> retry
                 last_exc = exc
+                outcome = "timeout" if isinstance(exc, TimeoutError) else "error"
+                record_llm_call(
+                    provider=provider,
+                    outcome=outcome,
+                    seconds=time.perf_counter() - started,
+                )
                 if attempt < self.max_retries:
                     delay = self.backoff_base_seconds * (2**attempt) + random.uniform(0, 0.25)
                     logger.warning(
-                        "llm_gateway: %s attempt %d failed (%s); retrying in %.2fs",
-                        provider,
-                        attempt + 1,
-                        exc,
-                        delay,
+                        "llm_attempt_failed",
+                        provider=provider,
+                        attempt=attempt + 1,
+                        outcome=outcome,
+                        error=str(exc),
+                        retry_delay_s=round(delay, 3),
                     )
                     await asyncio.sleep(delay)
         raise LLMUnavailableError(f"provider {provider} exhausted retries: {last_exc}")
@@ -205,13 +225,30 @@ class LLMGateway:
                 result = await self._invoke_provider(provider, schema, messages)
                 return result, provider
             except Exception as exc:
-                logger.warning("llm_gateway: failover from %s (%s)", provider, exc)
+                reason = "timeout" if isinstance(exc, TimeoutError) else "error"
+                record_llm_fallback(provider=provider, reason=reason)
+                logger.warning(
+                    "llm_failover",
+                    provider=provider,
+                    reason=reason,
+                    error=str(exc),
+                )
         if fallback is None:
             raise LLMUnavailableError(
                 f"no LLM provider succeeded and no template fallback defined "
                 f"(tried: {chain or 'none configured'})"
             )
         model = fallback if isinstance(fallback, BaseModel) else fallback()
+        record_llm_call(provider=TEMPLATE_FALLBACK_PROVIDER, outcome="fallback")
+        record_llm_fallback(
+            provider=TEMPLATE_FALLBACK_PROVIDER,
+            reason="no_provider" if not chain else "providers_failed",
+        )
+        logger.info(
+            "llm_template_fallback",
+            schema=schema.__name__,
+            attempted_providers=chain,
+        )
         return model, TEMPLATE_FALLBACK_PROVIDER
 
     def with_structured_output(

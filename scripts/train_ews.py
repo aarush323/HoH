@@ -37,16 +37,23 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.core.logging import configure_logging, get_logger  # noqa: E402
 from src.ml.ews import config as C  # noqa: E402
 from src.ml.ews import data, features, metrics, prefilter, sequence, stacking, tabular  # noqa: E402
 
 warnings.filterwarnings("ignore")
+configure_logging(service_name="train-ews")
+_log = get_logger("train_ews")
 
 T0 = time.time()
 
 
 def log(msg):
-    print(f"[{time.time() - T0:6.0f}s] {msg}", flush=True)
+    _log.info(
+        "train_progress",
+        elapsed_s=round(time.time() - T0),
+        message=str(msg),
+    )
 
 
 def es_split(customers, frac=0.1, seed=C.SEED):

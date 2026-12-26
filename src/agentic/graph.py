@@ -33,7 +33,6 @@ Postgres repo to these methods):
 from __future__ import annotations
 
 import json
-import logging
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Callable, Optional
@@ -49,9 +48,10 @@ from src.agentic.llm_gateway import LLMGateway
 from src.agentic.state import CaseState, initial_state
 from src.agentic.tools import AgenticToolkit
 from src.core.config import get_settings
+from src.core.logging import get_logger
 from src.core.utils import await_maybe
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 try:  # AsyncPostgresSaver is production-only; guarded so tests never need it.
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -234,7 +234,7 @@ def _make_policy_gate_node(deps: WorkflowDeps):
             risk_tier = RiskTier(str(state.get("risk_tier")))
             fired_rules = _coerce_fired_rules(state.get("fired_rules"))
         except Exception as exc:
-            logger.error("policy_gate_node: input coercion failed: %s", exc)
+            logger.error("policy_gate_input_coercion_failed", error=str(exc))
             return {"error": f"policy evaluation failed: {exc}"}
 
         product_raw = customer.get("product_type") or state.get("product_type")
@@ -282,7 +282,7 @@ def _make_policy_gate_node(deps: WorkflowDeps):
                 fired_rules=fired_rules,
             )
         except Exception as exc:
-            logger.error("policy_gate_node: evaluation failed: %s", exc)
+            logger.error("policy_gate_evaluation_failed", error=str(exc))
             return {"error": f"policy evaluation failed: {exc}"}
 
         policy_json = decision.model_dump(mode="json")
@@ -348,9 +348,13 @@ def _make_strategist_node(deps: WorkflowDeps):
                     )
                     results.append(result)
                 except Exception as exc:
-                    logger.warning("strategist: what-if failed for %s: %s", method, exc)
+                    logger.warning(
+                        "strategist_what_if_failed",
+                        method=method,
+                        error=str(exc),
+                    )
         else:
-            logger.warning("strategist: no scorer injected; keeping policy recommendation")
+            logger.warning("strategist_scorer_missing")
 
         update: dict[str, Any] = {"counterfactual_results": results}
         ranked = [r for r in results if r.get("risk_before") is not None and r.get("risk_after") is not None]

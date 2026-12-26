@@ -24,12 +24,11 @@ import hashlib
 from typing import Any, Mapping
 
 from src.core.config import Settings, get_settings
-from src.core.logging import get_logger
+from src.core.logging import configure_logging, get_logger, normalize_correlation_id
 from src.core.metrics import record_dispatch_outcome, record_sse_publish_failure
 from src.core.utils import (
     as_str,
     call_maybe_async,
-    ensure_uuid,
     new_id,
     normalize_token,
     pick,
@@ -82,8 +81,11 @@ class DispatchWorker(KafkaWorker):
         customer_id = pick(fields, "customer_id")
         intervention_id = pick(fields, "intervention_id", "id")
         method = normalize_token(pick(fields, "method", "recommended_method")) or None
-        correlation_id = ensure_uuid(
-            ctx.correlation_id or fields.get("correlation_id") or new_id()
+        correlation_id = (
+            normalize_correlation_id(
+                ctx.correlation_id or fields.get("correlation_id")
+            )
+            or new_id()
         )
 
         if status != "approved":
@@ -286,6 +288,11 @@ def build_dispatch_worker(
 
 def main(argv: Any = None) -> int:
     settings = get_settings()
+    configure_logging(
+        level=settings.log_level,
+        json_logs=settings.log_json,
+        service_name=settings.service_name,
+    )
     logger = get_logger("early_signal.streaming.dispatch_worker")
     logger.info(
         "starting_worker",

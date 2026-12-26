@@ -223,6 +223,39 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
 - Verification: targeted suites `113 passed`; full suite `315 passed`;
   `git diff --check` clean.
 
+### Batch 012 — Single observability source and opaque correlation (`OBS-001`)
+- Unified correlation handling in `src.core.logging`: `normalize_correlation_id`
+  canonicalizes UUID-shaped tokens while preserving opaque tokens (trimmed,
+  128-char cap); `ensure_correlation_id` generates only when absent/blank.
+  Removed `canonicalize=` branching from bind helpers. `uuid_or_none` skips
+  blank values and maps opaque tokens deterministically (UUIDv5) at UUID DB
+  column boundaries.
+- Migrated API adapters, error handlers, middleware, Kafka producer/worker
+  context/DLQ, and worker handler correlation IDs to opaque preservation while
+  keeping domain envelopes valid for opaque tokens. API error envelopes,
+  headers, logs, and unhandled 500 responses now share one correlation ID;
+  API metrics label by route template only with an `unmatched` fallback.
+- Deleted `src/api/metrics.py`; extended `src.core.metrics` as the single
+  Prometheus source with API request/duration/error, SSE client/drop, voice
+  turn, policy decision, and intervention transition helpers. Wired metrics
+  into API middleware, SSE hub, voice sessions/WebSocket route, agent policy
+  decisions, intervention writes, and LLM gateway. Fixed LLM success metric
+  ordering so schema validation failures are not counted as successes.
+  Intervention transition metrics flush on SQLAlchemy `after_commit` (never on
+  rollback) and skip idempotent PENDING refreshes; the voice active-session gauge
+  preserves the existing `early_signal_voice_ws_sessions` external metric name.
+- Added `configure_logging` bootstrap to API app creation, scoring/agent/dispatch
+  workers, and migrate/replay/train scripts; replaced stdlib logging and
+  `print` usage in runtime/scripts with `get_logger`. Documented `correlation_id`
+  and service fields in JSON logs and preserved structured logs for Uvicorn and
+  third-party libraries.
+- Added `tests/unit/test_observability.py`, API opaque-correlation/unhandled-500
+  metric tests, opaque Kafka worker propagation test, and architecture guards
+  for single metrics/logging sources, logging bootstrap, and correlation
+  preservation (`ADR-0013`).
+- Verification: targeted observability/architecture/contract/Kafka suites
+  `98 passed` after commit-boundary refinements; full suite `329 passed`; `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
 1. Continue performance/latency hardening across API hot paths, storage, ML

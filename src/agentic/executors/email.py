@@ -12,7 +12,6 @@ never touch the network.
 from __future__ import annotations
 
 import asyncio
-import logging
 import smtplib
 from email.message import EmailMessage
 from functools import partial
@@ -24,8 +23,9 @@ from src.agentic.executors.base import (
     simulated_result,
 )
 from src.core.config import get_settings
+from src.core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 RESEND_API_URL = "https://api.resend.com/emails"
 
@@ -163,7 +163,7 @@ class EmailExecutor:
                 {"from": self.from_address, "to": [recipient], "subject": subject, "text": message},
             )
         except Exception as exc:
-            logger.warning("email (resend) dispatch failed: %s", exc)
+            logger.warning("email_resend_dispatch_failed", error=str(exc))
             return ExecutionResult(
                 executed=False,
                 status="FAILED",
@@ -201,7 +201,7 @@ class EmailExecutor:
                 message,
             )
         except Exception as exc:
-            logger.warning("email (smtp) dispatch failed: %s", exc)
+            logger.warning("email_smtp_dispatch_failed", error=str(exc))
             return ExecutionResult(
                 executed=False,
                 status="FAILED",

@@ -26,7 +26,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
-import json
 import signal
 import sys
 import time
@@ -40,6 +39,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.core.config import get_settings  # noqa: E402
+from src.core.logging import configure_logging, get_logger  # noqa: E402
 from src.core.utils import (  # noqa: E402
     jsonable,
     new_id,
@@ -54,6 +54,12 @@ from src.domain.events import (  # noqa: E402
 from src.streaming.kafka_base import IdempotentProducer, serialize_value  # noqa: E402
 
 SETTINGS = get_settings()
+configure_logging(
+    level=SETTINGS.log_level,
+    json_logs=SETTINGS.log_json,
+    service_name="replay-producer",
+)
+_logger = get_logger("replay_producer")
 DEFAULT_CSV = Path(SETTINGS.replay_csv_path)
 if not DEFAULT_CSV.is_absolute():
     DEFAULT_CSV = REPO_ROOT / DEFAULT_CSV
@@ -90,9 +96,8 @@ INT_COLUMNS = {
 
 
 def _log(level: str, event: str, **fields: Any) -> None:
-    payload = {"level": level, "event": event, "ts": utcnow().isoformat()}
-    payload.update(jsonable(fields))
-    print(json.dumps(payload, ensure_ascii=False), file=sys.stderr, flush=True)
+    log_method = getattr(_logger, level)
+    log_method(event, **jsonable(fields))
 
 
 def _convert_value(column: str, raw: str | None) -> Any:

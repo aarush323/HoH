@@ -49,6 +49,10 @@ from src.api.errors import ServiceUnavailable  # noqa: E402
 from src.api.main import create_app  # noqa: E402
 from src.api.sse import SSEHub, SSEHubFull, format_sse  # noqa: E402
 from src.core.config import Settings  # noqa: E402
+from src.core.metrics import (  # noqa: E402
+    API_ERRORS_TOTAL,
+    API_REQUESTS_TOTAL,
+)
 
 UTC_WEEK = "2026-01-05"
 
@@ -781,6 +785,47 @@ def test_correlation_id_is_echoed_and_generated() -> None:
         assert echoed.headers["X-Correlation-ID"] == "corr-123"
         generated = client.get("/api/health")
         assert len(generated.headers["X-Correlation-ID"]) >= 8
+
+
+def test_opaque_correlation_id_is_preserved_in_error_envelope(harness: Harness) -> None:
+    token = "opaque/trace:42"
+    response = harness.client.post(
+        "/api/approvals/1/approve",
+        headers={**harness.headers("ANALYST"), "X-Correlation-ID": token},
+    )
+    assert response.status_code == 403
+    assert response.headers["X-Correlation-ID"] == token
+    assert response.json()["correlation_id"] == token
+
+
+def test_unhandled_exception_keeps_correlation_and_records_api_metrics(
+    harness: Harness,
+) -> None:
+    @harness.app.get("/api/_boom")
+    async def _boom() -> dict[str, Any]:
+        raise RuntimeError("boom")
+
+    token = "opaque-boom-trace/1"
+    errors_before = API_ERRORS_TOTAL.labels(status="500")._value.get()
+    requests_before = API_REQUESTS_TOTAL.labels(
+        method="GET", path="/api/_boom", status="500"
+    )._value.get()
+
+    response = harness.client.get("/api/_boom", headers={"X-Correlation-ID": token})
+
+    assert response.status_code == 500
+    assert response.headers["X-Correlation-ID"] == token
+    body = response.json()
+    assert body["error"]["code"] == "internal_error"
+    assert body["error"]["detail"]["type"] == "RuntimeError"
+    assert body["correlation_id"] == token
+    assert API_ERRORS_TOTAL.labels(status="500")._value.get() == errors_before + 1
+    assert (
+        API_REQUESTS_TOTAL.labels(
+            method="GET", path="/api/_boom", status="500"
+        )._value.get()
+        == requests_before + 1
+    )
 
 
 def test_app_boots_with_no_infrastructure() -> None:

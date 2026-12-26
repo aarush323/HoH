@@ -25,6 +25,7 @@ __all__ = [
     "configure_logging",
     "get_logger",
     "new_correlation_id",
+    "normalize_correlation_id",
     "ensure_correlation_id",
     "bind_correlation_id",
     "bind_correlation_id_token",
@@ -56,35 +57,34 @@ def new_correlation_id() -> str:
     return str(uuid.uuid4())
 
 
-def ensure_correlation_id(value: str | uuid.UUID | None) -> str:
-    """Return a canonical UUID string, generating one when absent/invalid.
+def normalize_correlation_id(value: str | uuid.UUID | None) -> str | None:
+    """Normalize an opaque correlation token without discarding its identity.
 
-    HTTP middleware should call this so client-supplied ``X-Correlation-ID``
-    values can never poison UUID-typed columns (Kafka headers, ``audit_events``).
+    Generated tokens are UUIDs; externally supplied opaque tokens are kept
+    verbatim (trimmed to the 128-char envelope bound) so HTTP errors, Kafka
+    headers, logs and envelopes all carry the same trace token. UUID-typed
+    database columns map through :func:`src.core.utils.uuid_or_none` at the
+    storage boundary.
     """
-    if value is None or value == "":
-        return new_correlation_id()
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
     try:
-        return str(uuid.UUID(str(value)))
+        return str(uuid.UUID(text))
     except (ValueError, AttributeError, TypeError):
-        return new_correlation_id()
+        return text[:128]
 
 
-def bind_correlation_id(
-    correlation_id: str | uuid.UUID | None = None,
-    *,
-    canonicalize: bool = True,
-) -> str:
-    """Bind (or generate) the correlation id for the current context.
+def ensure_correlation_id(value: str | uuid.UUID | None) -> str:
+    """Normalize a supplied token, generating a UUID when it is absent."""
+    return normalize_correlation_id(value) or new_correlation_id()
 
-    Internal worker paths canonicalize to UUID; HTTP intake passes
-    ``canonicalize=False`` to preserve externally supplied trace tokens.
-    """
-    if canonicalize:
-        cid = ensure_correlation_id(correlation_id)
-    else:
-        raw = "" if correlation_id is None else str(correlation_id).strip()
-        cid = raw or new_correlation_id()
+
+def bind_correlation_id(correlation_id: str | uuid.UUID | None = None) -> str:
+    """Bind (or generate) the correlation id for the current context."""
+    cid = ensure_correlation_id(correlation_id)
     _correlation_id.set(cid)
     structlog.contextvars.bind_contextvars(correlation_id=cid)
     return cid
@@ -92,15 +92,9 @@ def bind_correlation_id(
 
 def bind_correlation_id_token(
     correlation_id: str | uuid.UUID | None = None,
-    *,
-    canonicalize: bool = True,
 ) -> tuple[str, Token[str | None]]:
     """Bind the correlation id and return its reset token for scoped tasks."""
-    if canonicalize:
-        cid = ensure_correlation_id(correlation_id)
-    else:
-        raw = "" if correlation_id is None else str(correlation_id).strip()
-        cid = raw or new_correlation_id()
+    cid = ensure_correlation_id(correlation_id)
     token = _correlation_id.set(cid)
     structlog.contextvars.bind_contextvars(correlation_id=cid)
     return cid, token

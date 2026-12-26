@@ -46,7 +46,7 @@ Known violations at baseline:
 | Event schemas/topics | `src.domain.events` | Streaming `_deps` fallback copies removed in Batch 003; API event builders emit canonical domain envelopes/headers in Batch 004. |
 | Configuration | `src.core.config.Settings` | Streaming `StreamingSettings` removed in Batch 003; API `ApiSettings` removed in Batch 004. |
 | Logging/correlation | `src.core.logging` | Streaming `_deps` wrappers removed in Batch 003; API `_compat` contextvars removed in Batch 004. |
-| Metrics | `src.core.metrics` | Streaming `_deps` facade removed in Batch 003; all worker metrics use `early_signal_` helpers. API local request metrics still need review under `OBS-001`. |
+| Metrics | `src.core.metrics` | Streaming `_deps` facade removed in Batch 003; API `src/api/metrics.py` deleted and API/SSE/voice/LLM/intervention metrics unified in Batch 012 (`OBS-001`). |
 | Pure shared utilities | `src.core.utils` | Created in Batch 003; streaming, wiring, replay, API, and tests consume it. |
 | ML scoring | `src.ml.service.ScorerService` | API/streaming wiring adapters wrap with alias probing. |
 | Deterministic policy | `src.domain.policy.PolicyEngine` | Streaming `PolicyEngineAdapter` adapts interface; route probes methods. |

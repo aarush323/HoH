@@ -7,7 +7,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from sklearn.metrics import average_precision_score
 
+from src.core.logging import get_logger
+
 from . import config as C
+
+logger = get_logger(__name__)
 
 
 class AttnGRU(nn.Module):
@@ -113,7 +117,13 @@ def train_seq_model(arch, Xtr, Mtr, ytr, Xva, Mva, yva, params=None, seed=C.SEED
         ap = average_precision_score(yva, predict_logits(model, Xva, Mva))
         sched.step(ap)
         if verbose:
-            print(f"    [{arch}] epoch {ep + 1:02d} loss={tot / len(Xtr):.4f} val_AP={ap:.4f}")
+            logger.info(
+                "sequence_epoch_complete",
+                arch=arch,
+                epoch=ep + 1,
+                loss=round(tot / len(Xtr), 4),
+                val_ap=round(float(ap), 4),
+            )
         if ap > best + 1e-4:
             best, best_state, bad = ap, copy.deepcopy(model.state_dict()), 0
         else:

@@ -35,8 +35,10 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from src.core.config import Settings, get_settings
 from src.core.logging import (
     bind_correlation_id_token,
+    ensure_correlation_id,
     get_correlation_id,
     get_logger,
+    normalize_correlation_id,
     reset_correlation_id,
 )
 from src.core.metrics import (
@@ -51,7 +53,7 @@ from src.core.metrics import (
     record_kafka_produced,
     record_retry,
 )
-from src.core.utils import ensure_uuid, json_dumps, new_id, utcnow
+from src.core.utils import json_dumps, new_id, utcnow
 from src.domain.events import DLQEnvelope, EVENT_TYPE_DLQ, SCHEMA_VERSION
 
 try:  # aiokafka is imported lazily at worker start; this keeps module import cheap
@@ -283,7 +285,7 @@ class IdempotentProducer:
         payload = serialize_value(value)
         if headers is None:
             header_list = build_headers(
-                correlation_id or get_correlation_id(),
+                normalize_correlation_id(correlation_id or get_correlation_id()),
                 event_type,
                 schema_version or DEFAULT_SCHEMA_VERSION,
             )
@@ -312,7 +314,7 @@ class IdempotentProducer:
         schema_version: str | None = None,
     ) -> Any:
         fields = event if isinstance(event, Mapping) else {}
-        cid = ensure_uuid(
+        cid = ensure_correlation_id(
             correlation_id
             or get_correlation_id()
             or fields.get("correlation_id")
@@ -405,8 +407,10 @@ class HealthServer:
             await writer.drain()
         except (asyncio.TimeoutError, ConnectionError):
             pass
-        except Exception:  # pragma: no cover - never crash the worker
-            pass
+        except Exception as exc:  # pragma: no cover - never crash the worker
+            self._worker.log.warning(
+                "health_server_request_failed", error=repr(exc)
+            )
         finally:
             with contextlib.suppress(Exception):
                 writer.close()
@@ -644,10 +648,8 @@ class KafkaWorker(abc.ABC):
             offset=int(message.offset),
             key=key,
             headers=headers,
-            correlation_id=(
-                ensure_uuid(headers[DEFAULT_CORRELATION_HEADER])
-                if headers.get(DEFAULT_CORRELATION_HEADER)
-                else None
+            correlation_id=normalize_correlation_id(
+                headers.get(DEFAULT_CORRELATION_HEADER)
             ),
             timestamp=getattr(message, "timestamp", None),
             raw_value=getattr(message, "value", None),
@@ -680,9 +682,9 @@ class KafkaWorker(abc.ABC):
                 record_kafka_consumed(topic=ctx.topic, status="poison")
                 return await self._route_to_dlq(ctx, exc, attempts=0, log=log)
             if ctx.correlation_id is None and isinstance(value, Mapping):
-                candidate = value.get("correlation_id")
+                candidate = normalize_correlation_id(value.get("correlation_id"))
                 if candidate:
-                    ctx.correlation_id = ensure_uuid(candidate)
+                    ctx.correlation_id = candidate
                     reset_correlation_id(token)
                     _cid, token = bind_correlation_id_token(ctx.correlation_id)
             attempts = 0
@@ -756,8 +758,9 @@ class KafkaWorker(abc.ABC):
             if isinstance(ctx.raw_value, bytes)
             else str(ctx.raw_value or "")
         )
-        correlation_id = ensure_uuid(
-            ctx.correlation_id or get_correlation_id() or new_id()
+        correlation_id = (
+            normalize_correlation_id(ctx.correlation_id or get_correlation_id())
+            or new_id()
         )
         fields: dict[str, Any] = {
             "event_id": new_id(),
@@ -819,7 +822,7 @@ class KafkaWorker(abc.ABC):
         """Produce an event with standard headers via the injected producer."""
         payload = serialize_value(event)
         headers = build_headers(
-            ensure_uuid(correlation_id or get_correlation_id()),
+            ensure_correlation_id(correlation_id or get_correlation_id()),
             event_type,
             SCHEMA_VERSION,
         )

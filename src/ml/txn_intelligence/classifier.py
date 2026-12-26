@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import re
 from enum import Enum
 from functools import lru_cache
@@ -29,7 +28,9 @@ from typing import Awaitable, Callable, Iterable, Mapping, Optional, Protocol, U
 
 from pydantic import BaseModel, ValidationError
 
-logger = logging.getLogger(__name__)
+from src.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 # The legacy failure label that must never appear again.
 FORBIDDEN_SOURCE = "AI Classification Layer"
@@ -255,7 +256,7 @@ class MerchantClassifier:
                     reason=data.get("reason", ""),
                 )
         except Exception:  # cache must never break classification
-            logger.debug("classifier cache read failed", exc_info=True)
+            logger.debug("classifier_cache_read_failed", exc_info=True)
         return None
 
     def _cache_set(self, key: str, result: ClassificationResult) -> None:
@@ -275,7 +276,7 @@ class MerchantClassifier:
                 ttl=self.ttl,
             )
         except Exception:
-            logger.debug("classifier cache write failed", exc_info=True)
+            logger.debug("classifier_cache_write_failed", exc_info=True)
 
 
 default_classifier = MerchantClassifier()
@@ -365,9 +366,13 @@ async def classify_unknown_batch(
                     )
         except (asyncio.TimeoutError, TimeoutError, json.JSONDecodeError,
                 ValidationError, ValueError, TypeError) as exc:
-            logger.warning("LLM batch classification failed (%s); using rule_fallback", exc)
+            logger.warning(
+                "classifier_llm_batch_failed", error=str(exc), fallback="rule"
+            )
         except Exception as exc:  # never let the LLM break the pipeline
-            logger.warning("LLM batch classification error (%s); using rule_fallback", exc)
+            logger.warning(
+                "classifier_llm_batch_error", error=str(exc), fallback="rule"
+            )
 
     results: dict[str, ClassificationResult] = {}
     for merchant in merchant_list:

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -26,27 +25,29 @@ from fastapi.responses import JSONResponse
 from ..core.config import Settings, get_settings
 from ..core.logging import (
     bind_correlation_id_token,
+    configure_logging,
+    ensure_correlation_id,
     get_logger,
     reset_correlation_id,
 )
+from ..core.metrics import (
+    observe_api_request,
+    record_api_error,
+    record_api_request,
+    set_sse_clients,
+)
 from ..core.utils import call_maybe_async
 from .deps import build_collaborator
-from .errors import ServiceUnavailable, install_exception_handlers
+from .errors import (
+    ServiceUnavailable,
+    install_exception_handlers,
+    unhandled_error_response,
+)
 from .routes import API_ROUTERS, WS_ROUTERS
 
 __all__ = ["app", "create_app"]
 
 _log = get_logger("src.api.main")
-
-from .metrics import (  # noqa: E402  (metrics module is dependency-free)
-    API_ERRORS,
-    API_LATENCY,
-    API_REQUESTS,
-    SSE_CLIENTS,
-    inc,
-    observe,
-    set_gauge,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -214,15 +215,26 @@ async def _startup(app: FastAPI) -> None:
             value = await asyncio.wait_for(initialiser(settings), timeout=timeout)
         except ServiceUnavailable as exc:
             status[public] = {"ok": False, "detail": exc.message}
+            _log.warning("service_boot_failed", service=public, reason=exc.message)
             return
         except asyncio.TimeoutError:
-            status[public] = {"ok": False, "detail": f"initialisation timed out after {timeout}s"}
+            detail = f"initialisation timed out after {timeout}s"
+            status[public] = {"ok": False, "detail": detail}
+            _log.warning("service_boot_failed", service=public, reason=detail)
             return
         except Exception as exc:  # noqa: BLE001 - degraded, never fatal at boot
             status[public] = {"ok": False, "detail": f"{exc.__class__.__name__}: {exc}"}
+            _log.warning(
+                "service_boot_failed",
+                service=public,
+                reason=exc.__class__.__name__,
+            )
             return
         if value is None:
             status[public] = {"ok": False, "detail": "initialiser returned None"}
+            _log.warning(
+                "service_boot_failed", service=public, reason="initialiser returned None"
+            )
             return
         if name == "ews_bundle":
             # The EWS initialiser reports status; the scorer itself is built
@@ -253,6 +265,9 @@ async def _startup(app: FastAPI) -> None:
         app.state.sse_hub = hub
     except Exception as exc:  # noqa: BLE001
         status["sse"] = {"ok": False, "detail": f"{exc.__class__.__name__}: {exc}"}
+        _log.warning(
+            "sse_hub_start_failed", reason=exc.__class__.__name__
+        )
 
     healthy = [name for name, entry in status.items() if entry.get("ok")]
     _log.info(
@@ -314,41 +329,40 @@ async def _correlation_middleware(
     request: Request, call_next: Callable[[Request], Awaitable[Any]]
 ) -> Any:
     incoming = request.headers.get("x-correlation-id") or request.headers.get("x-request-id")
-    correlation_id = (incoming or str(uuid.uuid4())).strip()[:128] or str(uuid.uuid4())
-    _, correlation_token = bind_correlation_id_token(correlation_id, canonicalize=False)
+    correlation_id = ensure_correlation_id(incoming)
+    _, correlation_token = bind_correlation_id_token(correlation_id)
     request.state.correlation_id = correlation_id
 
     started = time.perf_counter()
     is_metrics = request.url.path.startswith("/metrics")
     try:
-        response = await call_next(request)
-    except Exception:
-        inc(API_ERRORS, status="500")
-        raise
+        try:
+            response = await call_next(request)
+        except Exception as exc:  # noqa: BLE001 - envelope + log with context bound
+            response = unhandled_error_response(request, exc)
     finally:
-        if not is_metrics:
-            route = request.scope.get("route")
-            template = getattr(route, "path", request.url.path)
-            observe(
-                API_LATENCY,
-                time.perf_counter() - started,
-                method=request.method,
-                path=template,
-            )
         reset_correlation_id(correlation_token)
 
+    route = request.scope.get("route")
+    template = getattr(route, "path", None) or "unmatched"
     response.headers["X-Correlation-ID"] = correlation_id
     if not is_metrics:
-        route = request.scope.get("route")
-        template = getattr(route, "path", request.url.path)
-        status_code = str(response.status_code)
-        inc(API_REQUESTS, method=request.method, path=template, status=status_code)
+        observe_api_request(
+            time.perf_counter() - started,
+            method=request.method,
+            path=template,
+        )
+        record_api_request(
+            method=request.method,
+            path=template,
+            status=response.status_code,
+        )
         if response.status_code >= 400:
-            inc(API_ERRORS, status=status_code)
+            record_api_error(status=response.status_code)
 
     hub = getattr(request.app.state, "sse_hub", None)
     if hub is not None:
-        set_gauge(SSE_CLIENTS, hub.client_count)
+        set_sse_clients(hub.client_count)
 
     return response
 
@@ -372,6 +386,11 @@ def create_app(
     """
 
     app_settings = settings or get_settings()
+    configure_logging(
+        level=app_settings.log_level,
+        json_logs=app_settings.log_json,
+        service_name=app_settings.service_name,
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> Any:

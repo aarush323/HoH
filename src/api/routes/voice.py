@@ -24,6 +24,7 @@ from typing import Any, Mapping
 from fastapi import APIRouter, Depends, Query, Request, WebSocket, WebSocketDisconnect
 
 from ...core.logging import get_correlation_id, get_logger
+from ...core.metrics import voice_session_finished, voice_session_started
 from ...core.utils import jsonable, to_mapping
 from ...domain.enums import DEFAULT_MAX_VOICE_TURNS, status_value
 from ...voice.protocol import ServerEvent
@@ -36,7 +37,6 @@ from ..deps import (
     resolve,
 )
 from ..errors import ApiError, Conflict, NotFound, ServiceUnavailable
-from ..metrics import WS_VOICE_SESSIONS
 from ..schemas import VoiceEndResponse, VoiceSessionCreate, VoiceSessionResponse
 
 router = APIRouter(prefix="/api/voice", tags=["voice"])
@@ -419,8 +419,7 @@ async def voice_websocket(
     bridge = _VoiceSessionBridge(session)
     await websocket.accept()
 
-    if WS_VOICE_SESSIONS is not None:  # pragma: no cover - metric only
-        WS_VOICE_SESSIONS.inc()
+    voice_session_started()
 
     summary: dict[str, Any] = {}
     try:
@@ -457,8 +456,7 @@ async def voice_websocket(
             await _send({"type": "call_ended", **jsonable(summary)})
         closed = True
         await _persist_session(voice_repo, session_id, summary, principal)
-        if WS_VOICE_SESSIONS is not None:  # pragma: no cover - metric only
-            WS_VOICE_SESSIONS.dec()
+        voice_session_finished()
 
 
 async def _persist_session(

@@ -23,6 +23,11 @@ from typing import Any, AsyncIterator, Mapping
 
 from ..core.config import DEFAULT_REDIS_SSE_CHANNEL
 from ..core.logging import get_logger
+from ..core.metrics import (
+    record_sse_drop,
+    record_sse_publish_failure,
+    set_sse_clients,
+)
 from ..core.utils import jsonable
 
 __all__ = ["SSE_CHANNEL", "SSEClient", "SSEHub", "SSEHubFull", "format_sse"]
@@ -139,11 +144,14 @@ class SSEHub:
             task.cancel()
             try:
                 await task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            except asyncio.CancelledError:
                 pass
+            except Exception as exc:  # noqa: BLE001 - shutdown must continue
+                _log.warning("sse_subscriber_stop_failed", error=repr(exc))
         for client in list(self._clients):
             self._close(client)
         self._clients.clear()
+        set_sse_clients(0)
 
     # -- pub/sub -----------------------------------------------------------
     async def _subscriber_loop(self) -> None:
@@ -171,6 +179,11 @@ class SSEHub:
     # -- client registry ---------------------------------------------------
     def register(self, meta: Mapping[str, Any] | None = None) -> SSEClient:
         if len(self._clients) >= self.max_clients:
+            _log.warning(
+                "sse_subscriber_limit_reached",
+                max_clients=self.max_clients,
+                clients=len(self._clients),
+            )
             raise SSEHubFull(f"SSE subscriber limit reached ({self.max_clients})")
         client = SSEClient(
             client_id=uuid.uuid4().hex,
@@ -178,6 +191,7 @@ class SSEHub:
             meta=dict(meta or {}),
         )
         self._clients.add(client)
+        set_sse_clients(len(self._clients))
         return client
 
     def unregister(self, client: SSEClient | None) -> None:
@@ -185,6 +199,7 @@ class SSEHub:
             return
         self._clients.discard(client)
         self._close(client)
+        set_sse_clients(len(self._clients))
 
     def _close(self, client: SSEClient) -> None:
         try:
@@ -206,6 +221,7 @@ class SSEHub:
             except asyncio.QueueFull:
                 client.dropped += 1
                 self.dropped += 1
+                record_sse_drop(reason="queue_full")
                 try:  # drop the oldest frame to keep the newest event
                     client.queue.get_nowait()
                     client.queue.put_nowait(frame)
@@ -228,6 +244,7 @@ class SSEHub:
             return True
         except Exception as exc:  # noqa: BLE001
             _log.warning("sse_redis_publish_error", error=repr(exc))
+            record_sse_publish_failure(worker="api")
             return False
 
     # -- streaming ---------------------------------------------------------

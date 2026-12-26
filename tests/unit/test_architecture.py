@@ -573,3 +573,100 @@ def test_one_canonical_streaming_intervention_writer() -> None:
     assert "_AgenticInterventionsRepo" not in wiring_path.read_text(encoding="utf-8")
     workflow = (SRC / "agentic" / "graph.py").read_text(encoding="utf-8")
     assert "correlation_id" in workflow
+
+
+# ---------------------------------------------------------------------------
+# Batch 012 / OBS-001: one observability source, opaque correlation tokens
+# ---------------------------------------------------------------------------
+def _runtime_paths() -> list[Path]:
+    return sorted(list(SRC.rglob("*.py")) + list((ROOT / "scripts").glob("*.py")))
+
+
+def test_observability_has_single_metrics_and_logging_sources() -> None:
+    assert not (SRC / "api" / "metrics.py").exists()
+
+    prometheus_importers: set[Path] = set()
+    stdlib_logging_importers: set[Path] = set()
+    print_calls: list[str] = []
+    core_logging = SRC / "core" / "logging.py"
+    migrations = SRC / "storage" / "postgres" / "migrations"
+
+    for path in _runtime_paths():
+        rel = path.relative_to(ROOT)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        is_migration = migrations in path.parents
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    if root == "prometheus_client":
+                        prometheus_importers.add(path)
+                    if root == "logging" and path != core_logging and not is_migration:
+                        stdlib_logging_importers.add(path)
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                root = module.split(".")[0]
+                if root == "prometheus_client":
+                    prometheus_importers.add(path)
+                if root == "logging" and path != core_logging and not is_migration:
+                    stdlib_logging_importers.add(path)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "print"
+            ):
+                print_calls.append(f"{rel}:{node.lineno}")
+
+    assert prometheus_importers == {SRC / "core" / "metrics.py"}
+    assert not stdlib_logging_importers, "\n".join(
+        str(p.relative_to(ROOT)) for p in sorted(stdlib_logging_importers)
+    )
+    assert not print_calls, "\n".join(print_calls)
+
+
+def test_entrypoints_bootstrap_structured_logging_and_preserve_correlation() -> None:
+    entrypoints = (
+        SRC / "api" / "main.py",
+        SRC / "streaming" / "scoring_worker.py",
+        SRC / "streaming" / "agent_worker.py",
+        SRC / "streaming" / "dispatch_worker.py",
+        ROOT / "scripts" / "migrate.py",
+        ROOT / "scripts" / "replay_producer.py",
+        ROOT / "scripts" / "train_ews.py",
+    )
+    for path in entrypoints:
+        assert "configure_logging(" in path.read_text(encoding="utf-8"), path
+
+    adapters = (SRC / "api" / "adapters.py").read_text(encoding="utf-8")
+    assert "as_uuid(correlation_id)" not in adapters
+    assert "uuid_or_none(correlation_id)" in adapters
+
+    main = (SRC / "api" / "main.py").read_text(encoding="utf-8")
+    assert "unhandled_error_response(request, exc)" in main
+    assert "reset_correlation_id(correlation_token)" in main
+    assert 'or "unmatched"' in main
+    assert "record_api_request(" in main
+
+    errors = (SRC / "api" / "errors.py").read_text(encoding="utf-8")
+    assert "_request_correlation_id(request)" in errors
+    assert "unhandled_error_response" in errors
+
+    kafka_base = (SRC / "streaming" / "kafka_base.py").read_text(encoding="utf-8")
+    assert "normalize_correlation_id" in kafka_base
+
+    correlation_files = (
+        SRC / "api" / "adapters.py",
+        SRC / "api" / "main.py",
+        SRC / "api" / "errors.py",
+        SRC / "streaming" / "kafka_base.py",
+        SRC / "streaming" / "scoring_worker.py",
+        SRC / "streaming" / "agent_worker.py",
+        SRC / "streaming" / "dispatch_worker.py",
+    )
+    violations = []
+    for path in correlation_files:
+        text = path.read_text(encoding="utf-8")
+        for token in ("canonicalize=", "ensure_uuid("):
+            if token in text:
+                violations.append(f"{path.relative_to(ROOT)} contains {token}")
+    assert not violations, "\n".join(violations)

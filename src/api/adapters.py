@@ -20,7 +20,7 @@ from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from ..core.config import get_settings
 from ..core.logging import get_logger
-from ..core.utils import to_mapping
+from ..core.utils import to_mapping, uuid_or_none
 from .errors import ServiceUnavailable
 
 __all__ = [
@@ -413,7 +413,7 @@ class InterventionsAdapter(_PostgresAdapter):
                     target_status=target,
                     actor_id=as_uuid(actor_id),
                     actor_role=actor_role,
-                    correlation_id=as_uuid(correlation_id),
+                    correlation_id=uuid_or_none(correlation_id),
                     extra_updates=merged or None,
                     rejection_reason=rejection,
                     last_error=failure,
@@ -520,7 +520,7 @@ class VoiceAdapter(_PostgresAdapter):
                 target_status="IN_PROGRESS",
                 actor_id=as_uuid(actor_id),
                 actor_role=actor_role,
-                correlation_id=as_uuid(correlation_id),
+                correlation_id=uuid_or_none(correlation_id),
                 commit=False,
             )
             if claimed is None:
@@ -610,7 +610,7 @@ class VoiceAdapter(_PostgresAdapter):
                     target_status="EXECUTED",
                     actor_id=as_uuid(actor_id),
                     actor_role=actor_role,
-                    correlation_id=as_uuid(correlation_id),
+                    correlation_id=uuid_or_none(correlation_id),
                     commit=False,
                 )
                 if settled is not None:

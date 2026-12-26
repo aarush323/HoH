@@ -20,7 +20,6 @@ Every step is safe to run twice. Exit code 0 only if everything succeeded.
 from __future__ import annotations
 
 import asyncio
-import logging
 import sys
 import time
 from pathlib import Path
@@ -31,6 +30,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.core.config import get_settings  # noqa: E402
+from src.core.logging import configure_logging, get_logger  # noqa: E402
 from src.domain.events import (  # noqa: E402
     TOPIC_DLQ,
     TOPIC_INTERVENTIONS,
@@ -39,12 +39,15 @@ from src.domain.events import (  # noqa: E402
     TOPIC_SPEC_BY_NAME,
 )
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
-log = logging.getLogger("migrate")
-
 # ----------------------------------------------------------------- settings
 
 SETTINGS = get_settings()
+configure_logging(
+    level=SETTINGS.log_level,
+    json_logs=SETTINGS.log_json,
+    service_name="migrator",
+)
+log = get_logger("migrate")
 WAIT_TIMEOUT_SEC = SETTINGS.migrate_wait_timeout_seconds
 WAIT_POLL_SEC = 3
 
@@ -117,11 +120,15 @@ def wait_for_postgres() -> None:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
             conn.close()
-            log.info("Postgres healthy at %s:%s", SETTINGS.postgres_host, SETTINGS.postgres_port)
+            log.info(
+                "postgres_healthy",
+                host=SETTINGS.postgres_host,
+                port=SETTINGS.postgres_port,
+            )
             return
         except Exception as exc:  # noqa: BLE001
             last_error = exc
-            log.info("Waiting for Postgres... (%s)", exc.__class__.__name__)
+            log.info("waiting_for_postgres", error_type=exc.__class__.__name__)
             time.sleep(WAIT_POLL_SEC)
     raise TimeoutError(f"Postgres not healthy after {WAIT_TIMEOUT_SEC}s: {last_error}")
 
@@ -138,14 +145,14 @@ def wait_for_cassandra() -> None:
             session = cluster.connect("system")
             session.execute("SELECT release_version FROM system.local")
             log.info(
-                "Cassandra healthy at %s:%s",
-                SETTINGS.cassandra_contact_point_list,
-                SETTINGS.cassandra_port,
+                "cassandra_healthy",
+                contact_points=SETTINGS.cassandra_contact_point_list,
+                port=SETTINGS.cassandra_port,
             )
             return
         except Exception as exc:  # noqa: BLE001
             last_error = exc
-            log.info("Waiting for Cassandra... (%s)", exc.__class__.__name__)
+            log.info("waiting_for_cassandra", error_type=exc.__class__.__name__)
             time.sleep(WAIT_POLL_SEC)
         finally:
             if cluster is not None:
@@ -166,12 +173,14 @@ async def wait_for_kafka() -> None:
         try:
             await admin.start()
             await admin.list_topics()
-            log.info("Kafka healthy at %s", SETTINGS.kafka_bootstrap_servers)
+            log.info(
+                "kafka_healthy", bootstrap_servers=SETTINGS.kafka_bootstrap_servers
+            )
             await admin.close()
             return
         except Exception as exc:  # noqa: BLE001
             last_error = exc
-            log.info("Waiting for Kafka... (%s)", exc.__class__.__name__)
+            log.info("waiting_for_kafka", error_type=exc.__class__.__name__)
             try:
                 await admin.close()
             except Exception:  # noqa: BLE001
@@ -190,11 +199,11 @@ async def wait_for_redis() -> None:
             client = aioredis.from_url(SETTINGS.redis_url, socket_connect_timeout=3)
             await client.ping()
             await client.aclose()
-            log.info("Redis healthy at %s", SETTINGS.redis_url)
+            log.info("redis_healthy", redis_url=SETTINGS.redis_url)
             return
         except Exception as exc:  # noqa: BLE001
             last_error = exc
-            log.info("Waiting for Redis... (%s)", exc.__class__.__name__)
+            log.info("waiting_for_redis", error_type=exc.__class__.__name__)
             await asyncio.sleep(WAIT_POLL_SEC)
     raise TimeoutError(f"Redis not healthy after {WAIT_TIMEOUT_SEC}s: {last_error}")
 
@@ -212,7 +221,7 @@ def run_alembic_upgrade() -> None:
     cfg.attributes["configure_logger"] = False
 
     command.upgrade(cfg, "head")
-    log.info("Alembic upgrade head complete")
+    log.info("alembic_upgrade_complete")
 
 
 # ------------------------------------------------------- 3. Cassandra CQL
@@ -250,9 +259,9 @@ def apply_cassandra_cql() -> None:
         if missing:
             raise RuntimeError(f"Cassandra schema incomplete, missing: {missing}")
         log.info(
-            "Cassandra schema applied (keyspace=%s tables=%s)",
-            SETTINGS.cassandra_keyspace,
-            sorted(tables),
+            "cassandra_schema_applied",
+            keyspace=SETTINGS.cassandra_keyspace,
+            tables=sorted(tables),
         )
     finally:
         cluster.shutdown()
@@ -275,7 +284,7 @@ async def create_kafka_topics() -> None:
         new_topics: list[NewTopic] = []
         for name, (partitions, retention_ms) in topics.items():
             if name in existing:
-                log.info("Kafka topic exists, skipping: %s", name)
+                log.info("kafka_topic_exists", topic=name)
                 continue
             new_topics.append(
                 NewTopic(
@@ -293,13 +302,13 @@ async def create_kafka_topics() -> None:
                 await admin.create_topics(new_topics, timeout_ms=15000)
             except Exception as exc:  # noqa: BLE001
                 # "already exists" races are fine — re-verification below decides.
-                log.warning("create_topics raised (may be benign): %s", exc)
+                log.warning("create_topics_raised", error=str(exc))
         # Re-verify.
         final = set(await admin.list_topics())
         missing = set(topics) - final
         if missing:
             raise RuntimeError(f"Kafka topics missing after creation: {missing}")
-        log.info("Kafka topics ready: %s", sorted(topics))
+        log.info("kafka_topics_ready", topics=sorted(topics))
     finally:
         await admin.close()
 
@@ -315,16 +324,16 @@ async def setup_langgraph_checkpointer() -> bool:
     try:
         from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
     except ImportError:
-        log.warning("langgraph-checkpoint-postgres not installed — skipping checkpointer setup")
+        log.warning("langgraph_checkpointer_unavailable")
         return False
 
     try:
         async with AsyncPostgresSaver.from_conn_string(_plain_pg_url()) as saver:
             await saver.setup()
-        log.info("LangGraph Postgres checkpointer tables ready")
+        log.info("langgraph_checkpointer_ready")
         return True
     except Exception as exc:  # noqa: BLE001
-        log.warning("LangGraph checkpointer setup skipped/failed: %s", exc)
+        log.warning("langgraph_checkpointer_skipped", error=str(exc))
         return False
 
 
@@ -352,7 +361,7 @@ def seed_rbac_users() -> None:
                     )
                 cur.execute("SELECT email, role FROM users ORDER BY email")
                 seeded = cur.fetchall()
-        log.info("RBAC seed users present: %s", seeded)
+        log.info("rbac_seed_users_present", users=seeded)
     finally:
         conn.close()
 
@@ -360,14 +369,14 @@ def seed_rbac_users() -> None:
 # ------------------------------------------------------------------- main
 
 async def main_async() -> int:
-    log.info("=== Early Signal migration started ===")
+    log.info("migration_started")
     wait_for_postgres()
     wait_for_cassandra()
     await wait_for_kafka()
     try:
         await wait_for_redis()
     except TimeoutError as exc:
-        log.warning("Redis unavailable (non-fatal for schema migration): %s", exc)
+        log.warning("redis_unavailable_for_migration", error=str(exc))
 
     run_alembic_upgrade()
     apply_cassandra_cql()
@@ -376,9 +385,9 @@ async def main_async() -> int:
     if SETTINGS.seed_demo_users:
         seed_rbac_users()
     else:
-        log.info("SEED_DEMO_USERS=false — skipping RBAC demo seed users")
+        log.info("rbac_seed_skipped")
 
-    log.info("=== Early Signal migration complete (idempotent) ===")
+    log.info("migration_complete")
     return 0
 
 
@@ -386,7 +395,7 @@ def main() -> int:
     try:
         return asyncio.run(main_async())
     except Exception as exc:  # noqa: BLE001
-        log.error("MIGRATION FAILED: %s", exc, exc_info=True)
+        log.error("migration_failed", error=str(exc), exc_info=True)
         return 1
 
 

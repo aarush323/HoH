@@ -25,6 +25,7 @@ from typing import Any, Awaitable, Callable, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.core.metrics import observe_voice_turn
 from src.domain.enums import DEFAULT_MAX_VOICE_TURNS, VoiceOutcome
 from .guardrails import (
     TRANSFER_TEXT,
@@ -696,6 +697,12 @@ class VoiceSession:
         self._latency.llm_ms.append(llm_ms)
         if tts_ms is not None:
             self._latency.tts_first_byte_ms.append(tts_ms)
+        observe_voice_turn(
+            asr_seconds=asr_ms / 1000.0,
+            llm_seconds=llm_ms / 1000.0,
+            tts_first_byte_seconds=None if tts_ms is None else tts_ms / 1000.0,
+            outcome="ok",
+        )
 
     def summary(self) -> dict[str, Any]:
         """Persistable call summary (LLD §7.1 voice_sessions row)."""

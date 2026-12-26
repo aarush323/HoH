@@ -17,7 +17,6 @@ ScorerService protocol expected (LLD §5.1):
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -26,8 +25,6 @@ from langchain_core.tools import StructuredTool
 
 from src.core.utils import call_maybe_async
 from src.domain.enums import InterventionMethod
-
-logger = logging.getLogger(__name__)
 
 
 def normalize_method(method: Any) -> str:

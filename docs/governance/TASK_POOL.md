@@ -16,7 +16,7 @@ Priority: P0 highest architectural entropy, P1 next, P2 polish.
 | PERF-001 | P1 | ML serving | Add measured EWS serving fast paths with batch-parity tests | done |
 | STR-003 | P1 | Streaming adapters | Replace reflection/alias probing with direct canonical contracts and explicit transactions | done |
 | ERR-001 | P1 | Reliability | Replace broad `import_optional`/`except Exception` masking with explicit startup errors | done |
-| OBS-001 | P1 | Observability | Ensure one correlation/logging/metrics path and structured context propagation | in_progress |
+| OBS-001 | P1 | Observability | Ensure one correlation/logging/metrics path and structured context propagation | done |
 | DB-001 | P1 | Storage | Verify repo async/session ownership and transaction boundaries; remove fallback paths | done |
 | FE-001 | P1 | Frontend | Audit design tokens/components/state flow for duplicate styles, types, and fetch logic | pending |
 | TEST-001 | P1 | Testing | Canonical test fixtures for settings/app/worker composition | pending |

@@ -27,7 +27,7 @@ from datetime import date
 from typing import Any, Mapping
 
 from src.core.config import Settings, get_settings
-from src.core.logging import get_logger
+from src.core.logging import configure_logging, get_logger, normalize_correlation_id
 from src.core.metrics import (
     observe_scoring_duration,
     record_scoring_job,
@@ -36,7 +36,6 @@ from src.core.metrics import (
 from src.core.utils import (
     call_maybe_async,
     coerce_int,
-    ensure_uuid,
     jsonable,
     new_id,
     parse_date,
@@ -189,9 +188,10 @@ class ScoringWorker(KafkaWorker):
         )
         if week is None:
             raise NonRetryableError("telemetry record is missing observation_week")
-        correlation_id = ensure_uuid(
-            ctx.correlation_id
-            or event_fields.get("correlation_id")
+        correlation_id = (
+            normalize_correlation_id(
+                ctx.correlation_id or event_fields.get("correlation_id")
+            )
             or new_id()
         )
 
@@ -389,6 +389,11 @@ def build_scoring_worker(
 
 def main(argv: Any = None) -> int:
     settings = get_settings()
+    configure_logging(
+        level=settings.log_level,
+        json_logs=settings.log_json,
+        service_name=settings.service_name,
+    )
     logger = get_logger("early_signal.streaming.scoring_worker")
     logger.info(
         "starting_worker",

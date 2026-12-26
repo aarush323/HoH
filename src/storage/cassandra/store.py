@@ -12,7 +12,6 @@ Contract:
 from __future__ import annotations
 
 import json
-import logging
 import threading
 from datetime import date, datetime, timezone
 from typing import Any, Iterable, Sequence
@@ -20,8 +19,9 @@ from typing import Any, Iterable, Sequence
 import pandas as pd
 
 from src.core.config import get_settings
+from src.core.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -159,7 +159,12 @@ class CassandraStore:
             self._session = self._cluster.connect(self.keyspace)
             self._session.default_timeout = float(self._request_timeout)
             self._prepare_statements()
-            logger.info("Cassandra connected: %s:%s keyspace=%s", self.contact_points, self.port, self.keyspace)
+            logger.info(
+                "cassandra_connected",
+                contact_points=self.contact_points,
+                port=self.port,
+                keyspace=self.keyspace,
+            )
             return self._session
 
     def _prepare_statements(self) -> None:
@@ -370,7 +375,7 @@ class CassandraStore:
             session = self._ensure_session()
             return bool(session.execute("SELECT release_version FROM system.local").one())
         except Exception as exc:  # noqa: BLE001 - health probes must not raise
-            logger.warning("Cassandra ping failed: %s", exc)
+            logger.warning("cassandra_ping_failed", error=str(exc))
             return False
 
     def close(self) -> None:

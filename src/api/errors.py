@@ -31,6 +31,7 @@ __all__ = [
     "UnprocessableEntity",
     "error_body",
     "install_exception_handlers",
+    "unhandled_error_response",
 ]
 
 _log = get_logger("src.api.errors")
@@ -134,6 +135,11 @@ def error_body(
     return payload
 
 
+def _request_correlation_id(request: Any) -> str | None:
+    state = getattr(request, "state", None)
+    return getattr(state, "correlation_id", None) or get_correlation_id()
+
+
 def _response(
     status_code: int,
     code: str,
@@ -141,11 +147,30 @@ def _response(
     *,
     detail: Mapping[str, Any] | None = None,
     headers: Mapping[str, str] | None = None,
+    correlation_id: str | None = None,
 ) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
-        content=error_body(code, message, detail=detail),
+        content=error_body(
+            code, message, detail=detail, correlation_id=correlation_id
+        ),
         headers=dict(headers or {}),
+    )
+
+
+def unhandled_error_response(request: Any, exc: Exception) -> JSONResponse:
+    """Log and envelope an unexpected exception while request context is bound."""
+    _log.exception(
+        "unhandled_api_exception",
+        path=getattr(getattr(request, "url", None), "path", None),
+        error=repr(exc),
+    )
+    return _response(
+        500,
+        "internal_error",
+        "Internal server error",
+        detail={"type": exc.__class__.__name__},
+        correlation_id=_request_correlation_id(request),
     )
 
 
@@ -153,7 +178,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     """Register handlers so no exception escapes as a 200/HTML error page."""
 
     @app.exception_handler(ApiError)
-    async def _api_error_handler(_request, exc: ApiError) -> JSONResponse:  # type: ignore[no-untyped-def]
+    async def _api_error_handler(request, exc: ApiError) -> JSONResponse:  # type: ignore[no-untyped-def]
         headers = dict(exc.headers)
         if exc.status_code == 401 and "WWW-Authenticate" not in headers:
             headers["WWW-Authenticate"] = "Bearer"
@@ -163,10 +188,11 @@ def install_exception_handlers(app: FastAPI) -> None:
             exc.message,
             detail=exc.detail,
             headers=headers,
+            correlation_id=_request_correlation_id(request),
         )
 
     @app.exception_handler(StarletteHTTPException)
-    async def _http_error_handler(_request, exc: StarletteHTTPException) -> JSONResponse:  # type: ignore[no-untyped-def]
+    async def _http_error_handler(request, exc: StarletteHTTPException) -> JSONResponse:  # type: ignore[no-untyped-def]
         detail = exc.detail
         message = "Request failed"
         extra: dict[str, Any] = {}
@@ -176,27 +202,25 @@ def install_exception_handlers(app: FastAPI) -> None:
             message = str(detail.get("message") or detail.get("detail") or message)
             extra = {key: value for key, value in detail.items() if key not in {"message", "detail"}}
         code = _DEFAULT_CODES.get(exc.status_code, "http_error")
-        return _response(exc.status_code, code, message, detail=extra, headers=getattr(exc, "headers", None))
+        return _response(
+            exc.status_code,
+            code,
+            message,
+            detail=extra,
+            headers=getattr(exc, "headers", None),
+            correlation_id=_request_correlation_id(request),
+        )
 
     @app.exception_handler(RequestValidationError)
-    async def _validation_error_handler(_request, exc: RequestValidationError) -> JSONResponse:  # type: ignore[no-untyped-def]
+    async def _validation_error_handler(request, exc: RequestValidationError) -> JSONResponse:  # type: ignore[no-untyped-def]
         return _response(
             422,
             "unprocessable_entity",
             "Request validation failed",
             detail={"errors": jsonable(exc.errors())},
+            correlation_id=_request_correlation_id(request),
         )
 
     @app.exception_handler(Exception)
     async def _unhandled_error_handler(request, exc: Exception) -> JSONResponse:  # type: ignore[no-untyped-def]
-        _log.exception(
-            "unhandled_api_exception",
-            path=getattr(request, "url", None) and request.url.path,
-            error=repr(exc),
-        )
-        return _response(
-            500,
-            "internal_error",
-            "Internal server error",
-            detail={"type": exc.__class__.__name__},
-        )
+        return unhandled_error_response(request, exc)

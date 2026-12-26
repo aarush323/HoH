@@ -15,10 +15,12 @@ import uuid
 from datetime import date
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
+from src.core.metrics import record_intervention_transition
 from src.storage.postgres.tables import audit_events, interventions
 
 PENDING_APPROVAL = "PENDING_APPROVAL"
@@ -39,7 +41,39 @@ _TRANSITIONS: dict[str, tuple[str, ...]] = {
 }
 
 
+# ------------------------------------------------------- transition metrics
+# Metrics are emitted from SQLAlchemy's after_commit event so repository
+# writes owned by outer transaction boundaries are counted exactly once and
+# rolled-back writes are never counted.
+_PENDING_METRICS_KEY = "interventions.pending_transition_metrics"
+
+
+def _queue_transition_metric(session: Any, row: Any) -> None:
+    if row is None:
+        return
+    session.info.setdefault(_PENDING_METRICS_KEY, []).append(
+        (str(row["status"]), str(row.get("channel") or "none").lower())
+    )
+
+
+def _flush_transition_metrics(session: Session) -> None:
+    for status, channel in session.info.pop(_PENDING_METRICS_KEY, ()):
+        record_intervention_transition(status=status, channel=channel)
+
+
+def _discard_transition_metrics(session: Session) -> None:
+    session.info.pop(_PENDING_METRICS_KEY, None)
+
+
+if not event.contains(Session, "after_commit", _flush_transition_metrics):
+    event.listen(Session, "after_commit", _flush_transition_metrics)
+if not event.contains(Session, "after_rollback", _discard_transition_metrics):
+    event.listen(Session, "after_rollback", _discard_transition_metrics)
+
+
 # ---------------------------------------------------------------- creation
+
+
 async def upsert_pending(
     session: AsyncSession,
     customer_id: str,
@@ -105,9 +139,12 @@ async def upsert_pending(
         # THE GUARD: only a still-pending case may be refreshed.
         where=text("interventions.status = 'PENDING_APPROVAL'"),
     )
-    row = (await session.execute(stmt.returning(interventions))).mappings().first()
+    stmt = stmt.returning(interventions, text("(xmax = 0) AS _inserted"))
+    raw = (await session.execute(stmt)).mappings().first()
 
-    if row is not None:
+    if raw is not None:
+        inserted = bool(raw.get("_inserted"))
+        row = {key: value for key, value in raw.items() if key != "_inserted"}
         await _audit(
             session,
             correlation_id=correlation_id,
@@ -117,6 +154,8 @@ async def upsert_pending(
             payload={"customer_id": str(customer_id), "observation_week": week.isoformat(),
                      "status": row["status"], "channel": row["channel"]},
         )
+        if inserted:
+            _queue_transition_metric(session, row)
         if commit:
             await session.commit()
         return row, True
@@ -163,6 +202,7 @@ async def create_hard_stop(
             action="HARD_STOPPED",
             payload={"reason": hard_stop_reason, "customer_id": str(customer_id)},
         )
+    _queue_transition_metric(session, row)
     if commit:
         await session.commit()
     return row
@@ -238,6 +278,7 @@ async def transition(
             "observation_week": row["observation_week"].isoformat() if row["observation_week"] else None,
         },
     )
+    _queue_transition_metric(session, row)
     if commit:
         await session.commit()
     return row

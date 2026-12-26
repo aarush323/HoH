@@ -71,6 +71,8 @@ def ensure_uuid(value: Any) -> str:
 def uuid_or_none(value: Any) -> uuid.UUID | None:
     if value is None:
         return None
+    if isinstance(value, str) and not value.strip():
+        return None
     try:
         return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
     except (ValueError, AttributeError, TypeError):
