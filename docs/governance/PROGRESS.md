@@ -459,8 +459,37 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
 - Verification: frontend Vitest `17 passed`, `tsc -b` pass, ESLint pass,
   `vite build` pass; backend suite `356 passed`; `git diff --check` clean.
 
+### Batch 021 — Deployment lifecycle, worker healthchecks, env evaluation, Loadline alignment (`OPS-001`)
+- Removed fixed `container_name` entries from `docker-compose.yml` so parallel
+  Loadline/Compose projects no longer collide on container names while service
+  DNS names stay canonical inside each project network.
+- Added `restart: unless-stopped` and explicit `stop_grace_period` to every
+  long-running service (`kafka` 60s, `cassandra` 120s, `postgres` 60s, `redis`
+  30s, `api` 30s, workers 60s, `frontend` 15s); `migrator` remains one-shot
+  `restart: "no"` gated by `service_completed_successfully`.
+- Added worker healthchecks probing their `HealthServer` `/health` endpoints
+  (matching canonical Settings ports 9101/9102/9103); API probes `/api/health`
+  and infra/frontend healthchecks remain in place.
+- Rewrote `docs/LOADLINE.md` to the current canonical topology (`api` from
+  `Dockerfile.backend`, `uvicorn src.api.main:app`, `/api/health`, Kafka KRaft,
+  no fixed `container_name`, `docker compose build api`, host vs compose env
+  hosts) and aligned HLD/LLD deployment sections.
+- Added architecture guards for fixed container names, restart/grace/health
+  coverage, worker healthcheck ports vs Settings, `.env.example` Settings
+  parsing, and LOADLINE doc alignment (`ADR-0022`).
+- Independent review fixes applied: made `COMPOSE_PROJECT_NAME` and all host
+  port bindings env-overridable with unchanged defaults, added Uvicorn
+  `--timeout-graceful-shutdown 25`, corrected LOADLINE host-vs-compose env
+  guidance, isolated the env-template parse test from ambient shell env, and
+  made the compose block parser/health assertions delimiter-bounded and less
+  brittle.
+- Recorded pending product decisions: Redis eviction policy (`OPS-002`),
+  container resource limits (`OPS-003`), frontend container hardening (`OPS-004`).
+- Verification: `docker compose config -q` valid in default and overridden
+  project/port configs; architecture suite `30 passed`; full backend suite
+  `357 passed`; `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
-1. Frontend voice token policy, `useVoiceSocket` decode race, Customer360 baseline, shared labels/formatting, dead assets.
-2. Deployment restart policies/graceful stop/worker healthchecks, Compose env evaluation, `docs/LOADLINE.md` alignment, pending eviction/resource decisions.
-3. Remaining deferred item: pending legacy env alias retirement (`PEND-001`).
+1. Remaining deferred item: pending legacy env alias retirement (`PEND-001`) and
+   pending deployment product decisions (`OPS-002`–`OPS-004`).

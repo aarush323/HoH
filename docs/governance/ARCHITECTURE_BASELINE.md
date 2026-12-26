@@ -236,3 +236,27 @@ Known violations at baseline:
 - Guards enforce no query-token fallback outside the WS URL, canonical
   humanization/stage labels, StrictMode baseline reset, dead wrapper/type/asset
   removal; Vitest covers playback ordering and barge-in cancellation.
+
+
+## Batch 021 deployment lifecycle and Loadline outcome (`OPS-001`)
+
+- `docker-compose.yml` omits all fixed `container_name` values for parallel
+  Compose/Loadline isolation, and makes the project name (`COMPOSE_PROJECT_NAME`)
+  plus every loopback host port (`*_HOST_PORT`) env-overridable with unchanged
+  defaults. Long-running services use `restart: unless-stopped` with explicit
+  `stop_grace_period` (Kafka 60s, Cassandra 120s, Postgres 60s, Redis 30s, API
+  30s, workers 60s, frontend 15s); Uvicorn uses a 25s graceful-shutdown timeout
+  inside the API window. `migrator` stays one-shot `restart: "no"`.
+- Worker containers gain healthchecks against their `HealthServer` `/health`
+  endpoints on Settings-derived ports 9101/9102/9103; API/infra/frontend
+  healthchecks remain.
+- `docs/LOADLINE.md` matches the canonical `api` service
+  (`Dockerfile.backend`, `uvicorn src.api.main:app`, `/api/health`, KRaft Kafka,
+  no fixed container names, `docker compose build api` prewarm) and avoids stale
+  `app.api`/Zookeeper instructions.
+- Guards enforce no fixed container names, project/port overrides,
+  restart/grace/health coverage, worker healthcheck ports matching `Settings`,
+  ambient-env-independent `.env.example` parsing through `Settings`, and
+  LOADLINE alignment. Pending product decisions recorded for Redis eviction
+  (`OPS-002`), resource limits (`OPS-003`), and frontend container hardening
+  (`OPS-004`).

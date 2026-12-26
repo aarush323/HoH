@@ -1,7 +1,7 @@
 # Early Signal (HoH v2) — Enterprise docker-compose topology (LLD §1, HLD §4)
 # Kafka KRaft (zero Zookeeper) · Cassandra 4.1 · Postgres 16 · Redis 7.2
 # migrator -> api + 3 workers -> frontend (Nginx reverse proxy)
-name: early-signal
+name: ${COMPOSE_PROJECT_NAME:-early-signal}
 
 x-backend-env: &backend-env
   # --- Postgres ---
@@ -50,9 +50,8 @@ services:
   # ------------------------------------------------------------------ Kafka
   kafka:
     image: confluentinc/cp-kafka:7.7.7
-    container_name: earlysignal-kafka
     ports:
-      - "127.0.0.1:9093:9093" # host-facing listener (internal 9092 stays container-only)
+      - "127.0.0.1:${KAFKA_HOST_PORT:-9093}:9093" # host-facing listener (internal 9092 stays container-only)
     environment:
       KAFKA_NODE_ID: "1"
       KAFKA_PROCESS_ROLES: broker,controller
@@ -78,15 +77,16 @@ services:
       timeout: 10s
       retries: 12
       start_period: 30s
+    restart: unless-stopped
+    stop_grace_period: 60s
     networks:
       - predelinquency_net
 
   # -------------------------------------------------------------- Cassandra
   cassandra:
     image: cassandra:4.1
-    container_name: earlysignal-cassandra
     ports:
-      - "127.0.0.1:9042:9042"
+      - "127.0.0.1:${CASSANDRA_HOST_PORT:-9042}:9042"
     environment:
       CASSANDRA_CLUSTER_NAME: predelinquency
       CASSANDRA_NUM_TOKENS: "256"
@@ -103,15 +103,16 @@ services:
       timeout: 10s
       retries: 20
       start_period: 120s
+    restart: unless-stopped
+    stop_grace_period: 120s
     networks:
       - predelinquency_net
 
   # --------------------------------------------------------------- Postgres
   postgres:
     image: postgres:16-alpine
-    container_name: earlysignal-postgres
     ports:
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-early_signal}
       POSTGRES_USER: ${POSTGRES_USER:-early_signal}
@@ -131,15 +132,16 @@ services:
       timeout: 5s
       retries: 12
       start_period: 10s
+    restart: unless-stopped
+    stop_grace_period: 60s
     networks:
       - predelinquency_net
 
   # ------------------------------------------------------------------ Redis
   redis:
     image: redis:7.2-alpine
-    container_name: earlysignal-redis
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     volumes:
       - redis_data:/data
@@ -148,6 +150,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    restart: unless-stopped
+    stop_grace_period: 30s
     networks:
       - predelinquency_net
 
@@ -157,7 +161,6 @@ services:
       context: .
       dockerfile: Dockerfile.backend
     image: earlysignal-backend:latest
-    container_name: earlysignal-migrator
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -183,15 +186,14 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.backend
-    container_name: earlysignal-api
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    command: ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*", "--no-server-header"]
+    command: ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*", "--no-server-header", "--timeout-graceful-shutdown", "25"]
     environment: *backend-env
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
     volumes:
       # Replay streams the local dataset; keep it out of the image, mount read-only for API replay.
       - ./pipeline/pre_delinquency_dataset.csv:/app/pipeline/pre_delinquency_dataset.csv:ro
@@ -212,6 +214,8 @@ services:
       timeout: 5s
       retries: 10
       start_period: 60s
+    restart: unless-stopped
+    stop_grace_period: 30s
     networks:
       - predelinquency_net
 
@@ -221,7 +225,6 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.backend
-    container_name: earlysignal-scoring-worker
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -229,7 +232,13 @@ services:
     command: ["python", "-m", "src.streaming.scoring_worker"]
     environment: *backend-env
     ports:
-      - "127.0.0.1:9101:9101" # Prometheus /metrics
+      - "127.0.0.1:${SCORING_WORKER_HOST_PORT:-9101}:9101" # Prometheus /metrics
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9101/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
     depends_on:
       migrator:
         condition: service_completed_successfully
@@ -242,6 +251,7 @@ services:
       kafka:
         condition: service_healthy
     restart: unless-stopped
+    stop_grace_period: 60s
     networks:
       - predelinquency_net
 
@@ -250,7 +260,6 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.backend
-    container_name: earlysignal-agent-worker
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -258,7 +267,13 @@ services:
     command: ["python", "-m", "src.streaming.agent_worker"]
     environment: *backend-env
     ports:
-      - "127.0.0.1:9102:9102" # Prometheus /metrics
+      - "127.0.0.1:${AGENT_WORKER_HOST_PORT:-9102}:9102" # Prometheus /metrics
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9102/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
     depends_on:
       migrator:
         condition: service_completed_successfully
@@ -269,6 +284,7 @@ services:
       kafka:
         condition: service_healthy
     restart: unless-stopped
+    stop_grace_period: 60s
     networks:
       - predelinquency_net
 
@@ -277,7 +293,6 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.backend
-    container_name: earlysignal-dispatch-worker
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -285,7 +300,13 @@ services:
     command: ["python", "-m", "src.streaming.dispatch_worker"]
     environment: *backend-env
     ports:
-      - "127.0.0.1:9103:9103" # Prometheus /metrics
+      - "127.0.0.1:${DISPATCH_WORKER_HOST_PORT:-9103}:9103" # Prometheus /metrics
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9103/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
     depends_on:
       migrator:
         condition: service_completed_successfully
@@ -296,6 +317,7 @@ services:
       kafka:
         condition: service_healthy
     restart: unless-stopped
+    stop_grace_period: 60s
     networks:
       - predelinquency_net
 
@@ -305,9 +327,8 @@ services:
       context: .
       dockerfile: Dockerfile.frontend
     image: earlysignal-frontend:latest
-    container_name: earlysignal-frontend
     ports:
-      - "3000:80"
+      - "${FRONTEND_HOST_PORT:-3000}:80"
     depends_on:
       api:
         condition: service_healthy
@@ -317,6 +338,8 @@ services:
       timeout: 5s
       retries: 6
       start_period: 15s
+    restart: unless-stopped
+    stop_grace_period: 15s
     networks:
       - predelinquency_net
 

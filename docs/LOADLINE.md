@@ -2,12 +2,12 @@
 
 **Loadline** (separate repo: NeatHacks) boots this project via Docker Compose, load-tests HTTP routes, and runs an investigator agent. It does **not** patch HoH automatically.
 
-## What repos must provide
+## What this repo provides
 
-1. **An HTTP application service in `docker-compose.yml`** — the `api` service (FastAPI on port 8000, `GET /health`). The `Dockerfile` must include every Python package imported at startup (`app`, `graph`, `db`, `pipeline`, `voice_agent`, etc.).
-2. **Infra services** (Kafka, Postgres, Redis, Cassandra, Zookeeper) stay as-is; Loadline discovers the **app** from `build` + HTTP healthcheck, not from broker images.
-3. **Do not set `container_name`** on services — Loadline runs multiple isolated compose projects; fixed names (`redis`, `api`, …) cause Docker name conflicts.
-4. **No Loadline-specific hacks** in the HoH codebase — if compose only had data pipelines, Loadline correctly returned *no application service* until `api` was added here.
+1. **HTTP application service** — the `api` service built from `Dockerfile.backend` (FastAPI via `uvicorn src.api.main:app` on port 8000). Its healthcheck probes `GET /api/health`; readiness is `GET /api/ready`. The backend image installs the Python dependencies imported by the API, workers, and migrator.
+2. **Infra services** — Kafka KRaft (no Zookeeper), Cassandra 4.1, Postgres 16, and Redis 7.2. Loadline discovers the application from `build` + HTTP healthcheck, not from broker images.
+3. **Compose project isolation** — no fixed `container_name` is set on any service. The Compose project name defaults to `early-signal` and can be overridden with `COMPOSE_PROJECT_NAME`; every host port binding defaults to the loopback host port below and can be overridden with a `<SERVICE>_HOST_PORT` env var (`KAFKA_HOST_PORT`, `CASSANDRA_HOST_PORT`, `POSTGRES_HOST_PORT`, `REDIS_HOST_PORT`, `API_HOST_PORT`, `SCORING_WORKER_HOST_PORT`, `AGENT_WORKER_HOST_PORT`, `DISPATCH_WORKER_HOST_PORT`, `FRONTEND_HOST_PORT`). Override both to run parallel projects without project or port collisions.
+4. **No Loadline-specific hacks** in the HoH codebase — the compose topology is the same topology used for local and production-like runs.
 
 ## Commands (from Loadline repo)
 
@@ -16,12 +16,25 @@ uv run loadline load  --repo /home/aarush_linux/projects/HoH
 uv run loadline run   --repo /home/aarush_linux/projects/HoH --fast
 ```
 
-First `api` image build can take several minutes (ML dependencies). Use `docker compose build api` in this repo to pre-warm.
-
-## Local dev (unchanged)
+First `api` image build can take several minutes (ML dependencies). Pre-warm with:
 
 ```bash
-uvicorn app.api:app --host 0.0.0.0 --port 8000
+docker compose build api
 ```
 
-Host `.env` still uses `localhost` ports; **compose** overrides with service hostnames (`postgres`, `redis`, etc.).
+## Local dev
+
+Run the API from the repository root with the canonical module path:
+
+```bash
+uvicorn src.api.main:app --host 0.0.0.0 --port 8000
+```
+
+`.env.example` targets the **Compose** network hosts/ports (`postgres:5432`,
+`cassandra:9042`, `kafka:9092`, `redis://redis:6379/0`). For a host-run
+`uvicorn` connecting to Compose-published ports, override those values in your
+local `.env` (`POSTGRES_HOST=localhost`, `POSTGRES_PORT=5433`,
+`CASSANDRA_CONTACT_POINTS=localhost`, `CASSANDRA_PORT=9042`,
+`KAFKA_BOOTSTRAP_SERVERS=localhost:9093`,
+`REDIS_URL=redis://localhost:6379/0`). Do not set fixed `container_name` values
+in `docker-compose.yml`.

@@ -11,7 +11,7 @@ The tree below is the final migrated layout. It is the target for parallel agent
 ### Canonical Directory Tree
 ```text
 HoH/
-├── docker-compose.yml                 # KRaft Kafka, Cassandra 4.1, Postgres 16, Redis 7.2, migrator, api, 3 workers, frontend; internal ports loopback-only
+├── docker-compose.yml                 # KRaft Kafka, Cassandra 4.1, Postgres 16, Redis 7.2, migrator, api, 3 workers, frontend; internal ports loopback-only; no fixed container_name
 ├── Dockerfile.backend                 # Multi-stage deps->runtime, non-root appuser, no compilers in runtime, no CSV baked in
 ├── Dockerfile.frontend                # Multi-stage Node 22 build -> Nginx Alpine reverse proxy
 ├── nginx/

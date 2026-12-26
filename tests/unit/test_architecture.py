@@ -755,21 +755,21 @@ def test_frontend_canonical_modules_own_shared_domain_logic() -> None:
 def test_deployment_exposes_only_frontend_and_trusts_edge_proxy() -> None:
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     for binding in (
-        "127.0.0.1:9093:9093",
-        "127.0.0.1:9042:9042",
-        "127.0.0.1:5433:5432",
-        "127.0.0.1:6379:6379",
-        "127.0.0.1:8000:8000",
-        "127.0.0.1:9101:9101",
-        "127.0.0.1:9102:9102",
-        "127.0.0.1:9103:9103",
+        "127.0.0.1:${KAFKA_HOST_PORT:-9093}:9093",
+        "127.0.0.1:${CASSANDRA_HOST_PORT:-9042}:9042",
+        "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432",
+        "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379",
+        "127.0.0.1:${API_HOST_PORT:-8000}:8000",
+        "127.0.0.1:${SCORING_WORKER_HOST_PORT:-9101}:9101",
+        "127.0.0.1:${AGENT_WORKER_HOST_PORT:-9102}:9102",
+        "127.0.0.1:${DISPATCH_WORKER_HOST_PORT:-9103}:9103",
     ):
         assert binding in compose, binding
-    assert '"3000:80"' in compose
+    assert '"${FRONTEND_HOST_PORT:-3000}:80"' in compose
     assert '"--proxy-headers", "--forwarded-allow-ips", "*", "--no-server-header"' in compose
     assert compose.count("no-new-privileges:true") == 5
     assert compose.count("cap_drop:\n      - ALL") == 5
-    assert "condition: service_healthy" in compose.split("container_name: earlysignal-frontend", 1)[1]
+    assert "condition: service_healthy" in _compose_service_block(compose, "frontend")
 
     nginx = (ROOT / "nginx" / "default.conf").read_text(encoding="utf-8")
     assert "server_tokens off;" in nginx
@@ -1013,3 +1013,101 @@ def test_batch_020_keeps_frontend_tokens_audio_and_labels_canonical() -> None:
     for name in ("hero.png", "react.svg", "vite.svg"):
         assert not (assets / name).exists()
     assert (frontend / "realtime" / "useVoiceSocket.test.ts").exists()
+
+
+# ---------------------------------------------------------------------------
+# Batch 021: deployment restart/grace/health, env evaluation, Loadline docs
+# ---------------------------------------------------------------------------
+def _compose_service_block(compose: str, name: str) -> str:
+    marker = f"\n  {name}:\n"
+    assert marker in compose, f"missing compose service {name}"
+    block = compose.split(marker, 1)[1]
+    boundary = re.search(r"\n(?:[a-z]|  [a-z][a-z0-9-]*:\n)", block)
+    return block[: boundary.start()] if boundary else block
+
+
+def test_batch_021_deployment_restart_grace_health_and_loadline_docs(monkeypatch) -> None:
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    active_lines = [
+        line.strip()
+        for line in compose.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert not any(line.startswith("container_name:") for line in active_lines)
+    assert "name: ${COMPOSE_PROJECT_NAME:-early-signal}" in compose
+
+    long_running = (
+        "kafka",
+        "cassandra",
+        "postgres",
+        "redis",
+        "api",
+        "scoring-worker",
+        "agent-worker",
+        "dispatch-worker",
+        "frontend",
+    )
+    for service in long_running:
+        block = _compose_service_block(compose, service)
+        assert "restart: unless-stopped" in block, service
+        assert "stop_grace_period:" in block, service
+        assert "healthcheck:" in block, service
+
+    migrator = _compose_service_block(compose, "migrator")
+    assert 'restart: "no"' in migrator
+
+    fields = Settings.model_fields
+    worker_ports = {
+        "scoring-worker": (
+            fields["scoring_worker_health_port"].default,
+            "SCORING_WORKER_HOST_PORT",
+        ),
+        "agent-worker": (
+            fields["agent_worker_health_port"].default,
+            "AGENT_WORKER_HOST_PORT",
+        ),
+        "dispatch-worker": (
+            fields["dispatch_worker_health_port"].default,
+            "DISPATCH_WORKER_HOST_PORT",
+        ),
+    }
+    for service, (port, host_var) in worker_ports.items():
+        block = _compose_service_block(compose, service)
+        assert f"127.0.0.1:${{{host_var}:-{port}}}:{port}" in block
+        assert f"localhost:{port}/health" in block
+
+    api = _compose_service_block(compose, "api")
+    assert "localhost:8000/api/health" in api
+    assert "--timeout-graceful-shutdown" in api
+    dockerfile = (ROOT / "Dockerfile.backend").read_text(encoding="utf-8")
+    assert "--timeout-graceful-shutdown" in dockerfile
+    frontend = _compose_service_block(compose, "frontend")
+    assert "depends_on:" in frontend and "api:" in frontend and "service_healthy" in frontend
+    assert "volumes:" not in frontend
+
+    # Ignore ambient shell env so CI overrides cannot mask template parse failures.
+    for field_name, field in Settings.model_fields.items():
+        alias = field.validation_alias
+        if alias is None:
+            monkeypatch.delenv(field_name.upper(), raising=False)
+        elif hasattr(alias, "choices"):
+            for choice in alias.choices:
+                monkeypatch.delenv(str(choice), raising=False)
+        else:
+            monkeypatch.delenv(str(alias), raising=False)
+    template = Settings(_env_file=ROOT / ".env.example")
+    assert template.cassandra_contact_points
+
+    loadline = (ROOT / "docs" / "LOADLINE.md").read_text(encoding="utf-8")
+    assert "src.api.main:app" in loadline
+    assert "/api/health" in loadline
+    assert "Dockerfile.backend" in loadline
+    assert "docker compose build api" in loadline
+    assert "COMPOSE_PROJECT_NAME" in loadline
+    assert "POSTGRES_HOST=localhost" in loadline
+    for stale in (
+        "uvicorn app.api:app",
+        "Cassandra, Zookeeper",
+        "GET `/health`",
+    ):
+        assert stale not in loadline
