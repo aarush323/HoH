@@ -203,20 +203,20 @@ sequenceDiagram
 ## 4. Enterprise Infrastructure & Service Architecture
 
 ### Container Topology (`docker-compose.yml`)
-Every component runs containerized with healthchecks, explicit resource limits, non-root application users, and zero host-hardcoded `127.0.0.1` URLs:
+Every component runs containerized with healthchecks and non-root application users; all internal host ports bind to `127.0.0.1` and only the frontend edge (`3000:80`) is publicly exposed:
 
-| Service | Image / Build | Purpose | Ports (Internal / Dev Host) |
+| Service | Image / Build | Purpose | Ports (Container / Host Binding) |
 |---|---|---|---|
-| `kafka` | `confluentinc/cp-kafka:7.7.x` (KRaft) | Event backbone (`telemetry.weekly.raw`, `risk.scored`, `interventions.events`, `predelinquency.dlq`) — **no Zookeeper** | `9092` / `9093` |
-| `cassandra` | `cassandra:4.1` | Time-series feature store (`CLUSTERING ORDER BY observation_week DESC`) | `9042` / `9042` |
-| `postgres` | `postgres:16-alpine` | OLTP system of record + LangGraph checkpointer + RBAC | `5432` / `5433` |
-| `redis` | `redis:7.2-alpine` | Async Pub/Sub SSE bus, versioned risk cache, dedup/idempotency | `6379` / `6379` |
-| `migrator` | `Dockerfile.backend` (one-shot) | Runs Alembic Postgres migrations, Cassandra CQL migrations, and idempotent Kafka topic creation (`partitions=6`, retention configs) before workers/API boot | — |
-| `api` | `Dockerfile.backend` (non-root) | FastAPI REST + SSE + WebSocket Voice Gateway + EWS What-If + Auth | `8000` / `8000` |
-| `scoring-worker` | `Dockerfile.backend` (non-root) | Consumes `telemetry.weekly.raw` → Cassandra + EWS Scorer + Postgres → `risk.scored` | Metrics `9101` |
-| `agent-worker` | `Dockerfile.backend` (non-root) | Consumes `risk.scored` → PolicyEngine + LangGraph HITL → `interventions.events` | Metrics `9102` |
-| `dispatch-worker` | `Dockerfile.backend` (non-root) | Consumes `interventions.events` (`APPROVED`) → Twilio WhatsApp / Email adapters | Metrics `9103` |
-| `frontend` | `Dockerfile.frontend` (multi-stage Node → Nginx) | Production Vite bundle + Nginx reverse proxy for `/api/*` (SSE buffering off) & `/ws/*` (WebSocket upgrade) | `80` / `3000` |
+| `kafka` | `confluentinc/cp-kafka:7.7.x` (KRaft) | Event backbone (`telemetry.weekly.raw`, `risk.scored`, `interventions.events`, `predelinquency.dlq`) — **no Zookeeper** | `9092` internal / `127.0.0.1:9093` host |
+| `cassandra` | `cassandra:4.1` | Time-series feature store (`CLUSTERING ORDER BY observation_week DESC`) | `9042` / `127.0.0.1:9042` |
+| `postgres` | `postgres:16-alpine` | OLTP system of record + LangGraph checkpointer + RBAC | `5432` / `127.0.0.1:5433` |
+| `redis` | `redis:7.2-alpine` | Async Pub/Sub SSE bus, versioned risk cache, dedup/idempotency | `6379` / `127.0.0.1:6379` |
+| `migrator` | `Dockerfile.backend` (multi-stage, non-root, caps dropped) | Runs Alembic Postgres migrations, Cassandra CQL migrations, and idempotent Kafka topic creation (`partitions=6`, retention configs) before workers/API boot | — |
+| `api` | `Dockerfile.backend` (multi-stage, non-root, caps dropped) | FastAPI REST + SSE + WebSocket Voice Gateway + EWS What-If + Auth; trusts loopback edge proxy headers | `8000` / `127.0.0.1:8000` |
+| `scoring-worker` | `Dockerfile.backend` (non-root, caps dropped) | Consumes `telemetry.weekly.raw` → Cassandra + EWS Scorer + Postgres → `risk.scored` | Metrics `9101` / `127.0.0.1:9101` |
+| `agent-worker` | `Dockerfile.backend` (non-root, caps dropped) | Consumes `risk.scored` → PolicyEngine + LangGraph HITL → `interventions.events` | Metrics `9102` / `127.0.0.1:9102` |
+| `dispatch-worker` | `Dockerfile.backend` (non-root, caps dropped) | Consumes `interventions.events` (`APPROVED`) → Twilio WhatsApp / Email adapters | Metrics `9103` / `127.0.0.1:9103` |
+| `frontend` | `Dockerfile.frontend` (multi-stage Node → Nginx) | **Only public listener** (`3000:80`): Vite bundle + Nginx `/api/*` (SSE buffering off, upstream keepalive) + `/ws/*`; owns CSP/security headers; `/metrics` returns 404 | `80` / `3000` |
 
 ---
 
@@ -244,4 +244,10 @@ Every component runs containerized with healthchecks, explicit resource limits, 
 - **Observability:**
   - `structlog` JSON logging with `correlation_id` propagated from Kafka message headers → workers → Postgres audit log → HTTP responses.
   - Real `/api/health` & `/api/ready` endpoints checking Postgres, Cassandra, Redis, Kafka broker metadata, and loaded ML bundle version.
-  - Prometheus `/metrics` endpoint on API & workers (scoring latency histogram, DLQ counter, LLM fallback counter, active WebSocket voice sessions, per-turn voice ASR/LLM/TTS latency).
+  - Prometheus `/metrics` endpoint on API & workers (scoring latency histogram, DLQ counter, LLM fallback counter, active WebSocket voice sessions, per-turn voice ASR/LLM/TTS latency); public Nginx rejects `/metrics` on the edge while internal metrics bind loopback-only.
+- **Production Hardening & Latency Boundaries:**
+  - **Edge proxy trust:** Nginx overwrites `X-Forwarded-For` with `$remote_addr` on `/api` and `/ws`, Uvicorn runs `--proxy-headers --forwarded-allow-ips * --no-server-header`, and only the frontend edge is exposed publicly; rate-limit identity and logs see the real client IP.
+  - **Edge security:** shared `nginx/security-headers.inc` CSP/security headers on every location with `add_header`, server tokens off, 4 MB body cap, immutable hashed assets + no-cache index, SSE `proxy_buffering off`/`X-Accel-Buffering no`.
+  - **Runtime isolation:** backend services run non-root with `cap_drop: [ALL]` and `no-new-privileges`; backend image is multi-stage with no compiler toolchain or dataset CSVs in runtime.
+  - **Hot-path shaping:** dashboard `full_snapshot` is one SQL statement over shared metric fragments (~2.2x lower measured latency); watchlist fetches page and total in one query via `count(*) OVER ()`; independent customer-detail/journey reads run concurrently; synchronous ML/Cassandra work is offloaded from the event loop.
+  - **Architecture enforcement:** `tests/unit/test_architecture.py`, `tests/support.py`, and `tests/unit/test_repo_latency.py` guard layer direction, canonical helpers/fixtures, deployment exposure/headers, and SQL query-shape regressions.

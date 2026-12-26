@@ -201,6 +201,18 @@ def test_legacy_parallel_trees_do_not_exist() -> None:
         "voice_agent",
         "ml_engine",
         "txn_intelligence",
+        "temp_user_audio.wav",
+        "pipeline/postgre_schema.sql",
+        "pipeline/cassandra_schema.cql",
+        "pipeline/consumer.py",
+        "pipeline/producer.py",
+        "frontend/src/components/PipelineBox.tsx",
+        *(f"frontend/src/pages/{name}.tsx" for name in (
+            "Landing", "Dashboard", "LiveFeed", "PortfolioInsights",
+            "CustomerDetailDashboard", "Journey", "BehaviouralFeatures",
+            "ShockEvents", "Outreach", "IngestionStream", "ApprovalQueue",
+            "VoiceCall",
+        )),
     ]
     assert not [name for name in legacy if (ROOT / name).exists()]
 

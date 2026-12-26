@@ -4,15 +4,19 @@
 
 ---
 
-## 1. Target Repository Structure & Legacy Cleanup
+## 1. Repository Structure & Deep-Module Boundaries
 
-### Target Directory Tree
+The tree below is the final migrated layout. It is the target for parallel agents: each module owns one responsibility and exposes a narrow contract; `docs/governance/ARCHITECTURE_BASELINE.md` and `tests/unit/test_architecture.py` enforce layer direction and anti-regression rules.
+
+### Canonical Directory Tree
 ```text
 HoH/
-├── docker-compose.yml                 # KRaft Kafka, Cassandra 4.1, Postgres 16, Redis 7.2, migrator, api, 3 workers, frontend
-├── Dockerfile.backend                 # Non-root Python 3.12 slim, pinned deps, no CSV baked in
+├── docker-compose.yml                 # KRaft Kafka, Cassandra 4.1, Postgres 16, Redis 7.2, migrator, api, 3 workers, frontend; internal ports loopback-only
+├── Dockerfile.backend                 # Multi-stage deps->runtime, non-root appuser, no compilers in runtime, no CSV baked in
 ├── Dockerfile.frontend                # Multi-stage Node 22 build -> Nginx Alpine reverse proxy
-├── nginx/default.conf                 # Static SPA + /api (SSE buffering off) + /ws (WebSocket upgrade)
+├── nginx/
+│   ├── default.conf                   # Static SPA + /api (SSE buffering off, keepalive) + /ws upgrade + /metrics 404
+│   └── security-headers.inc           # Shared CSP/security headers included by locations that set add_header
 ├── pyproject.toml / requirements.txt  # Pinned versions (incl. optional twilio, langgraph-checkpoint-postgres, silero-vad)
 ├── .env.example                       # Complete documented env vars (zero hardcoded secrets)
 ├── scripts/
@@ -24,9 +28,10 @@ HoH/
 │   └── metrics.json                   # Holdout AUC-ROC, AUC-PR, Brier, ECE, reliability bins, ablations
 ├── src/
 │   ├── core/
-│   │   ├── config.py                  # Pydantic Settings (PG, Cassandra, Kafka, Redis, JWT, LLM, CORS, DEMO_MODE)
+│   │   ├── config.py                  # Sole Pydantic Settings/env reader (PG, Cassandra, Kafka, Redis, JWT, LLM, CORS, DEMO_MODE, hardening knobs)
 │   │   ├── logging.py                 # structlog JSON + correlation_id contextvar
-│   │   └── metrics.py                 # Prometheus counters/histograms
+│   │   ├── metrics.py                 # Prometheus counters/histograms
+│   │   └── utils.py                   # Pure shared coercers/json/time helpers used by adapters and tests
 │   ├── domain/
 │   │   ├── enums.py                   # RiskTier, Channel, InterventionStatus, StressType, InterventionMethod, Role
 │   │   ├── schemas.py                 # Canonical 46-col TelemetryRecord, ScoreResult, Attribution, CaseBrief, VoiceSummary
@@ -34,15 +39,16 @@ HoH/
 │   │   └── policy.py                  # Deterministic PolicyEngine (compliance hard-stops, eligibility, ranking, channel routing)
 │   ├── storage/
 │   │   ├── postgres/
-│   │   │   ├── engine.py              # Async + Sync SQLAlchemy pools (pool_pre_ping, pool_recycle, timeouts)
-│   │   │   ├── migrations/            # Alembic migrations (001_initial_schema.py)
+│   │   │   ├── engine.py              # Async SQLAlchemy pool + sync tooling/migration pool (pool_pre_ping, pool_recycle, timeouts)
+│   │   │   ├── tables.py              # SQLAlchemy Core table metadata for repos
+│   │   │   ├── migrations/            # Alembic env + 001_initial_schema.py, 002_voice_session_max_turns.py
 │   │   │   └── repos/
 │   │   │       ├── users.py           # RBAC users + password hashing
-│   │   │       ├── customers.py       # Customers + compliance flags + paginated watchlist
+│   │   │       ├── customers.py       # Customers + compliance flags + window-total paginated watchlist
 │   │   │       ├── predictions.py     # Model predictions + SHAP explanations (upsert by customer_id, observation_week)
 │   │   │       ├── interventions.py   # Unified atomic state machine + audit_events
 │   │   │       ├── voice.py           # Voice sessions + turn metrics + transcripts
-│   │   │       └── dashboard.py       # Real SQL KPIs, shock breakdown, risk trends (zero fake constants)
+│   │   │       └── dashboard.py       # Shared metric SQL fragments + one-statement full_snapshot (zero fake constants)
 │   │   ├── cassandra/
 │   │   │   ├── migrations/001_init.cql # DESC-clustered time-series schema
 │   │   │   └── store.py               # Process-wide singleton session + prepared statements (zero DDL at runtime)
@@ -50,6 +56,7 @@ HoH/
 │   │       └── client.py              # Async redis client (Pub/Sub SSE, versioned cache, atomic SADD/locks, socket timeouts)
 │   ├── ml/
 │   │   ├── ews/                       # Transplanted from prathameshk421/delinquency-ews/src/ews/
+│   │   │   ├── _compat.py             # Unpickling aliases for reference-repo bundle artifacts
 │   │   │   ├── config.py
 │   │   │   ├── data.py
 │   │   │   ├── features.py
@@ -64,6 +71,7 @@ HoH/
 │   │   └── txn_intelligence/
 │   │       ├── classifier.py          # Fixed keywords (longest-match), LRU/Redis cache, batched async LLM
 │   │       ├── aggregator.py          # Fixed weekly-average velocity math -> canonical EWS behavioral feature keys
+│   │       ├── profiles.py            # Loads sample_profiles.json fixtures
 │   │       └── sample_profiles.json   # Extracted fixture data (no 524-line Python literal)
 │   ├── agentic/
 │   │   ├── llm_gateway.py             # Structured output (Pydantic), retries, timeouts, Groq -> Cerebras -> Template fallback
@@ -85,12 +93,22 @@ HoH/
 │   │   └── twilio_adapter.py          # Clean TwilioMediaStreamsAdapter sharing VoiceSession
 │   ├── streaming/
 │   │   ├── kafka_base.py              # Idempotent Kafka producer, manual-commit consumer base, retry + DLQ publisher
+│   │   ├── ports.py                   # Narrow dependency protocols + contract normalisation for workers
+│   │   ├── wiring.py                  # Production adapters/composition root (no reflection probing)
 │   │   ├── scoring_worker.py          # telemetry.weekly.raw -> Cassandra + EWS + PG -> risk.scored + Redis PubSub
 │   │   ├── agent_worker.py            # risk.scored -> PolicyEngine + LangGraph interrupt() -> interventions.events
 │   │   └── dispatch_worker.py         # interventions.events (APPROVED) -> ChannelExecutor -> PG + Redis PubSub
 │   └── api/
 │       ├── main.py                    # FastAPI app + Lifespan + CORS + Prometheus + error handlers
 │       ├── auth.py                    # JWT HS256/RS256 + RBAC dependency (require_role(Role.APPROVER))
+│       ├── deps.py                    # Explicit DI resolution (app.state -> adapters -> canonical providers -> 503)
+│       ├── adapters.py                # Async repo/scorer/Cassandra adapters with owned session boundaries
+│       ├── scoring.py                 # Canonical EWS/Cassandra collaborator adapters + offload helpers
+│       ├── errors.py                  # Stable error envelope + HTTP exception mapping
+│       ├── events.py                  # Canonical domain event builders for API emissions
+│       ├── rate_limit.py              # Redis atomic window + strictly bounded local fallback
+│       ├── replay.py                  # Kafka replay control plane (single active replay task)
+│       ├── schemas.py                 # API request/response Pydantic contracts
 │       ├── sse.py                     # Async Redis Pub/Sub SSE hub (bounded clients, heartbeat, 0 DB queries per tick)
 │       └── routes/
 │           ├── health.py              # /api/health, /api/ready, /metrics
@@ -102,11 +120,11 @@ HoH/
 │           └── voice.py               # POST /api/voice/sessions, POST /end, WS /ws/voice/{session_id}
 ├── frontend/
 │   ├── src/
-│   │   ├── api/                       # Typed fetch client + ApiError + React Query hooks
+│   │   ├── api/                       # Typed fetch client, endpoints, React Query hooks; canonical normalize.ts + domain.ts
 │   │   ├── auth/                      # AuthContext + RBAC route guard + Login modal/page
-│   │   ├── realtime/                  # Single LiveStreamContext (SSE) + useVoiceSocket (AudioWorklet + Web Audio)
+│   │   ├── realtime/                  # LiveStreamContext (split status/events) + useVoiceSocket + canonical voiceToken.ts
 │   │   ├── styles/tokens.css          # Enterprise fintech light/dark tokens, tabular-nums, reduced-motion
-│   │   ├── components/                # AppShell, TopNav, MobileDrawer, RiskBadge, ShapWaterfall, AttentionChart, ConfirmModal
+│   │   ├── components/                # AppShell, TopNav, MobileDrawer, RiskBadge, ShapWaterfall, AttentionHeatmap, ConfirmDialog
 │   │   └── pages/
 │   │       ├── LiveOps.tsx            # / — Live Kafka->EWS->Agent stream + 11-stage trace + real shock alerts
 │   │       ├── Watchlist.tsx          # /watchlist — Real KPIs + paginated/sortable risk table + geo/shock filters
@@ -115,19 +133,35 @@ HoH/
 │   │       ├── VoiceStudio.tsx        # /voice/:sessionId — Browser mic/AudioWorklet + waveform + barge-in + text fallback
 │   │       └── ModelReport.tsx        # /models — ROC/PR, Reliability/ECE, AUC-by-week, Prefilter vs Cascade ablations
 └── tests/
-    ├── unit/                          # Policy, EWS alignment, txn_intelligence velocity/keywords, voice state machine
-    └── integration/                   # Atomic approval race, Kafka DLQ, Cassandra DESC window, LangGraph interrupt/resume, WS voice
+    ├── support.py                     # Canonical test settings/app/worker composition fixtures
+    ├── unit/                          # Architecture guards, policy, EWS alignment, txn_intelligence, voice, hardening, query latency
+    └── integration/                   # API contracts, atomic approval race, Kafka DLQ, LangGraph interrupt/resume, WS voice
 ```
 
-### Legacy Files to Delete (After Migration)
-- `temp_user_audio.wav` (tracked audio artifact)
+### Deep-Module Ownership & Enforceable Invariants
+| Boundary | Owns | Stable contract / invariant |
+|---|---|---|
+| `src/core` | Configuration, structured logging, Prometheus metrics, pure shared utilities | Sole env reader; logging/metrics correlation path; no domain/storage dependencies |
+| `src/domain` | Enums, schemas, Kafka events, deterministic `PolicyEngine` | Pure Python; canonical vocabulary and hard-stop policy |
+| `src/storage` | Repos, query shapes, pool/session ownership, Cassandra/Redis clients | Repos accept injected sessions; dashboard snapshot is one statement; watchlist uses window total |
+| `src/ml` | EWS artifact loading/scoring, explanations, What-If, txn intelligence | `ScorerService` is authoritative; fast serving paths stay parity-tested with batch scoring |
+| `src/agentic` | LangGraph state/tools, LLM gateway, channel executors | Deterministic policy precedes bounded LLM reasoning; durable HITL checkpoints |
+| `src/streaming` | Kafka base, narrow ports, production wiring/adapters, worker entrypoints | Workers depend on ports; wiring is the only composition root; no worker<->wiring cycle |
+| `src/voice` | Per-call session, protocol, VAD/ASR/TTS, guardrails | Per-connection state only; browser-native audio; no global mutable session state |
+| `src/api` | Composition/lifespan, auth/rate limit/SSE, adapters/DI, thin route handlers | Routes call explicit deps; adapters own sessions; failures fail closed with stable envelope |
+| `frontend/src` | Canonical API helpers/domain labels, auth, split stream context, voice socket, views | Single title/color/method/token sources; no duplicate normalizers or per-page token keys |
+| `tests` | Canonical fixtures (`support.py`), contract/latency/hardening tests, AST architecture guards | New modules consume canonical fixtures; architecture rules fail CI on regression |
+
+### Deleted Legacy Trees (Architecture-Guarded)
+The legacy prototype trees below have been removed and are forbidden by `tests/unit/test_architecture.py`:
+- `temp_user_audio.wav`
 - `pipeline/postgre_schema.sql`, `pipeline/cassandra_schema.cql`, `pipeline/consumer.py`, `pipeline/producer.py`
 - `db/queries.py`, `db/postgres.py`, `db/cassandra_component.py`, `db/redis_client.py`
 - `app/api.py`, `app/main.py`, `app/ml_engine.py`, `app/executor.py`, `app/llm.py`
 - `graph/nodes.py`, `graph/state.py`, `graph/channel_dispatch.py`, `graph/__init__.py`
-- `voice_agent/` (entire old `sounddevice`/`pygame` package including dead `stages.py`, `respond.py`, `emitter.py`)
+- `voice_agent/` (old `sounddevice`/`pygame` package)
 - `txn_intelligence/engine.py`
-- `frontend/src/pages/` legacy 12 files (`Landing.tsx`, `Dashboard.tsx`, `LiveFeed.tsx`, `PortfolioInsights.tsx`, `CustomerDetailDashboard.tsx`, `Journey.tsx`, `BehaviouralFeatures.tsx`, `ShockEvents.tsx`, `Outreach.tsx`, `IngestionStream.tsx`, `ApprovalQueue.tsx`, `VoiceCall.tsx`) & `frontend/src/components/PipelineBox.tsx`
+- `frontend/src/pages/` legacy 12 pages & `frontend/src/components/PipelineBox.tsx`
 
 ---
 

@@ -384,7 +384,24 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
 - Verification: targeted fixture suites passed; architecture suite `27 passed`;
   full backend suite `349 passed`; `git diff --check` clean.
 
+### Batch 018 — Align HLD and LLD with migrated architecture (`DOC-001`)
+- Rewrote LLD §1 as the final canonical repository tree plus a deep-module
+  ownership/invariant table; replaced the legacy deletion plan with the explicit
+  list of removed, architecture-guarded prototype trees.
+- Updated LLD tree entries for canonical owners added during batches 001–017
+  (core utils, tables/Alembic migrations, dashboard SQL fragments, EWS compat,
+  txn profiles, streaming ports/wiring, API deps/adapters/scoring/errors/events/
+  rate-limit/replay/schemas, frontend canonical helpers/split stream context,
+  and `tests/support.py`).
+- Updated HLD topology/observability/hardening sections: loopback-only internal
+  host bindings with only `frontend` (`3000:80`) public, edge `/metrics` 404,
+  XFF overwrite/proxy trust, shared CSP/security headers, multi-stage non-root
+  capability-dropped runtime, batched query shapes, and architecture guards.
+- Recorded the alignment in `ADR-0019`; extended the legacy-tree guard to cover
+  every listed removed prototype artifact/file/page, and corrected the HLD
+  hardening bullets to cite the actual guards and omit nonexistent Compose
+  resource-limit claims.
+
 ## Next batches (see `TASK_POOL.md`)
 
-1. LLD alignment (`DOC-001`).
-2. Remaining deferred items: pending legacy env alias retirement (`PEND-001`).
+1. Remaining deferred item: pending legacy env alias retirement (`PEND-001`).

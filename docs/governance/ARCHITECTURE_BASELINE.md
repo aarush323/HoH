@@ -188,3 +188,14 @@ Known violations at baseline:
   tests retain intentional direct `Settings(...)` constructions.
 - AST architecture guard forbids local settings factories in tests and direct
   service-disabled `create_app` calls outside `tests/support.py`.
+
+
+## Batch 018 documentation outcome (`DOC-001`)
+
+- HLD and LLD now describe the implemented canonical architecture rather than
+  the pre-migration target: final directory tree, deep-module ownership and
+  invariant table, removed architecture-guarded legacy trees, actual Compose
+  port bindings (loopback-only internal, frontend-only public), edge CSP/header
+  and `/metrics` handling, hardened runtime image, and batched storage paths.
+- Pending `PEND-001` env-alias retirement remains explicitly marked pending
+  confirmation in docs and task pool.

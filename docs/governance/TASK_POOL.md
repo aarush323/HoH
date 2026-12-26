@@ -23,5 +23,5 @@ Priority: P0 highest architectural entropy, P1 next, P2 polish.
 | EDGE-001 | P1 | Deployment | Loopback-only internal exposure, proxy trust, nginx CSP/headers/keepalive, non-root capability-dropped multi-stage runtime | done |
 | API-004 | P1 | Storage latency | Batch/concurrent dashboard snapshot and watchlist queries without changing contracts | done |
 | TEST-001 | P1 | Testing | Canonical test fixtures for settings/app/worker composition | done |
-| DOC-001 | P2 | Docs | Align docs/LLD deep-module target with final migrated structure | pending |
+| DOC-001 | P2 | Docs | Align docs/LLD deep-module target with final migrated structure | done |
 | PEND-001 | blocked | Config | Remove legacy env aliases after confirming deployment callers | pending confirmation |
