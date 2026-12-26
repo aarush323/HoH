@@ -5,8 +5,7 @@
    through prefers-color-scheme when no explicit attribute is set.
    ============================================================================= */
 
-/* ---------- Fonts ---------- */
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;450;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+/* Fonts load from index.html to avoid a render-blocking CSS @import. */
 
 /* ---------- Design tokens (light) ---------- */
 :root {

@@ -15,6 +15,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ChevronDown, ChevronUp, ArrowUpDown, IndianRupee, Search, ShieldCheck, Users, X } from 'lucide-react';
+import { asNumber, asString, isRecord, readKey } from '../api/normalize';
 import type { Customer, ShockBreakdownRow } from '../api/types';
 import { useCustomers, useDashboardStats, useShocks } from '../api/hooks';
 import { formatInr, formatPct } from '../components/StatCard';
@@ -27,30 +28,6 @@ import {
 } from '../components';
 
 /* ------------------------------------------------------------------ utils */
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function asNumber(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Number(value);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return null;
-}
-
-function asString(value: unknown): string | null {
-  if (typeof value === 'string' && value.length > 0) return value;
-  if (typeof value === 'number') return String(value);
-  return null;
-}
-
-function readKey(source: unknown, key: string): unknown {
-  if (!isRecord(source) || !(key in source)) return undefined;
-  return (source as Record<string, unknown>)[key];
-}
 
 /** Rates arrive as 0..1 ratios (or occasionally already-scaled percents). */
 function normalizeRate(value: unknown): number | null {

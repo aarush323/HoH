@@ -19,22 +19,27 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { tokenStore } from '../api/http';
+import { buildStreamUrl, refreshAccessToken, tokenStore } from '../api/http';
+import { useAuth } from '../auth/AuthContext';
 import type { LiveEvent } from '../api/types';
 
 export type StreamStatus = 'connecting' | 'open' | 'reconnecting' | 'closed';
 
-export interface LiveStreamContextValue {
+export interface LiveStreamStatusValue {
   status: StreamStatus;
-  /** Bounded newest-first buffer of deduplicated events. */
-  events: LiveEvent[];
   /** Monotonic reconnect attempt counter (drives UI "Reconnecting…" copy). */
   attempts: number;
+}
+
+export interface LiveStreamEventsValue {
+  /** Bounded newest-first buffer of deduplicated events. */
+  events: LiveEvent[];
   /** Drop buffered events (e.g. when the operator acknowledges the alert rail). */
   clear: () => void;
 }
 
-const LiveStreamContext = createContext<LiveStreamContextValue | null>(null);
+const LiveStreamStatusContext = createContext<LiveStreamStatusValue | null>(null);
+const LiveStreamEventsContext = createContext<LiveStreamEventsValue | null>(null);
 
 /** Ring-buffer capacity for the in-memory event feed. */
 const MAX_EVENTS = 200;
@@ -49,9 +54,15 @@ function backoffDelay(attempt: number): number {
 }
 
 export function LiveStreamProvider({ children }: { children: ReactNode }): React.JSX.Element {
+  const { logout } = useAuth();
+  const logoutRef = useRef(logout);
   const [status, setStatus] = useState<StreamStatus>('connecting');
   const [events, setEvents] = useState<LiveEvent[]>([]);
   const [attempts, setAttempts] = useState(0);
+
+  useEffect(() => {
+    logoutRef.current = logout;
+  }, [logout]);
 
   const seenIds = useRef<Set<string>>(new Set());
   const seenOrder = useRef<string[]>([]);
@@ -65,6 +76,7 @@ export function LiveStreamProvider({ children }: { children: ReactNode }): React
   useEffect(() => {
     const runId = ++runIdRef.current;
     let stopped = false;
+    let authRetried = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const controller = new AbortController();
     abortRef.current = controller;
@@ -159,24 +171,37 @@ export function LiveStreamProvider({ children }: { children: ReactNode }): React
       const token = tokenStore.access;
       if (!token) {
         setStatus('closed');
+        logoutRef.current();
         return;
       }
       setStatus(attempt === 0 ? 'connecting' : 'reconnecting');
       if (attempt > 0) setAttempts(attempt);
 
       try {
-        const res = await fetch(`/api/stream?token=${encodeURIComponent(token)}`, {
+        const res = await fetch(buildStreamUrl('/stream', token), {
           headers: { Accept: 'text/event-stream' },
           signal: controller.signal,
           // Never cache stream negotiations.
           cache: 'no-store',
         });
         if (res.status === 401 || res.status === 403) {
-          // Auth rejected the stream — stop; the app shell will bounce to login.
+          // Re-mint once via the single-flight refresh; otherwise end the session.
+          if (!authRetried) {
+            authRetried = true;
+            setStatus('reconnecting');
+            const refreshed = await refreshAccessToken();
+            if (stopped || controller.signal.aborted) return;
+            if (refreshed) {
+              timer = setTimeout(() => void connect(attempt + 1), 50);
+              return;
+            }
+          }
           setStatus('closed');
+          logoutRef.current();
           return;
         }
         if (!res.ok || !res.body) throw new Error(`SSE HTTP ${res.status}`);
+        authRetried = false;
         setStatus('open');
         setAttempts(0);
         await consume(res);
@@ -201,16 +226,30 @@ export function LiveStreamProvider({ children }: { children: ReactNode }): React
     };
   }, []);
 
-  const value = useMemo<LiveStreamContextValue>(
-    () => ({ status, events, attempts, clear }),
-    [status, events, attempts, clear],
+  const statusValue = useMemo<LiveStreamStatusValue>(
+    () => ({ status, attempts }),
+    [status, attempts],
+  );
+  const eventsValue = useMemo<LiveStreamEventsValue>(
+    () => ({ events, clear }),
+    [events, clear],
   );
 
-  return <LiveStreamContext.Provider value={value}>{children}</LiveStreamContext.Provider>;
+  return (
+    <LiveStreamStatusContext.Provider value={statusValue}>
+      <LiveStreamEventsContext.Provider value={eventsValue}>{children}</LiveStreamEventsContext.Provider>
+    </LiveStreamStatusContext.Provider>
+  );
 }
 
-export function useLiveStream(): LiveStreamContextValue {
-  const ctx = useContext(LiveStreamContext);
-  if (!ctx) throw new Error('useLiveStream must be used inside <LiveStreamProvider>');
+export function useLiveStreamStatus(): LiveStreamStatusValue {
+  const ctx = useContext(LiveStreamStatusContext);
+  if (!ctx) throw new Error('useLiveStreamStatus must be used inside <LiveStreamProvider>');
+  return ctx;
+}
+
+export function useLiveStreamEvents(): LiveStreamEventsValue {
+  const ctx = useContext(LiveStreamEventsContext);
+  if (!ctx) throw new Error('useLiveStreamEvents must be used inside <LiveStreamProvider>');
   return ctx;
 }

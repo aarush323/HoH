@@ -24,6 +24,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { useEndVoiceSession } from '../api/hooks';
+import { readVoiceToken, storeVoiceToken } from '../realtime/voiceToken';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { EmptyState } from '../components/EmptyState';
 import { Skeleton } from '../components/Skeleton';
@@ -84,30 +85,6 @@ function outcomeTone(outcome: string | undefined, escalate: boolean): string {
   return 'neutral';
 }
 
-/* ---------- session token storage ---------- */
-
-function tokenKey(sessionId: string): string {
-  return `es.voice.ws_token.${sessionId}`;
-}
-
-function readStoredToken(sessionId: string | undefined, queryToken: string | null): string | null {
-  if (!sessionId) return null;
-  if (queryToken) return queryToken;
-  try {
-    return window.sessionStorage.getItem(tokenKey(sessionId));
-  } catch {
-    return null;
-  }
-}
-
-function storeToken(sessionId: string, token: string): void {
-  try {
-    window.sessionStorage.setItem(tokenKey(sessionId), token);
-  } catch {
-    /* storage blocked — query token still works for this load */
-  }
-}
-
 /* ---------- transcript model ---------- */
 
 interface TranscriptEntry {
@@ -137,17 +114,13 @@ interface CallSummary {
 
 /* ---------- deterministic canvas waveform ---------- */
 
-function Waveform({ level, active }: { level: number; active: boolean }): React.JSX.Element {
+function Waveform({ getLevel, active }: { getLevel: () => number; active: boolean }): React.JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const levelRef = useRef(level);
-  const activeRef = useRef(active);
+  const getLevelRef = useRef(getLevel);
 
   useEffect(() => {
-    levelRef.current = level;
-  }, [level]);
-  useEffect(() => {
-    activeRef.current = active;
-  }, [active]);
+    getLevelRef.current = getLevel;
+  }, [getLevel]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -159,64 +132,89 @@ function Waveform({ level, active }: { level: number; active: boolean }): React.
     const bars: number[] = new Array<number>(BARS).fill(0);
     let raf = 0;
     let lastStep = 0;
+    let width = 0;
+    let height = 0;
+    let accent = '#4f46e5';
+    let accentSoft = '#eef2ff';
+    let border = '#e2e8f0';
+
+    const readPalette = (): void => {
+      const styles = getComputedStyle(canvas);
+      accent = styles.getPropertyValue('--accent').trim() || accent;
+      accentSoft = styles.getPropertyValue('--accent-soft').trim() || accentSoft;
+      border = styles.getPropertyValue('--border').trim() || border;
+    };
 
     const resize = (): void => {
       const rect = canvas.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
-      canvas.width = Math.max(1, Math.round(rect.width * dpr));
-      canvas.height = Math.max(1, Math.round(rect.height * dpr));
+      width = rect.width;
+      height = rect.height;
+      canvas.width = Math.max(1, Math.round(width * dpr));
+      canvas.height = Math.max(1, Math.round(height * dpr));
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      readPalette();
     };
-    resize();
-    window.addEventListener('resize', resize);
 
-    const draw = (now: number): void => {
-      raf = requestAnimationFrame(draw);
-      const rect = canvas.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-
-      if (now - lastStep >= 33) {
-        lastStep = now;
-        const target = activeRef.current ? Math.min(1, levelRef.current * 6) : 0;
-        const prev = bars[BARS - 1] ?? 0;
-        bars.shift();
-        bars.push(prev + (target - prev) * 0.55);
-      }
-
-      const styles = getComputedStyle(canvas);
-      const accent = styles.getPropertyValue('--accent').trim() || '#4f46e5';
-      const accentSoft = styles.getPropertyValue('--accent-soft').trim() || '#eef2ff';
-      const border = styles.getPropertyValue('--border').trim() || '#e2e8f0';
-
-      const w = rect.width;
-      const h = rect.height;
-      ctx.clearRect(0, 0, w, h);
-
+    const drawFrame = (): void => {
+      if (width <= 0 || height <= 0) return;
+      ctx.clearRect(0, 0, width, height);
       ctx.strokeStyle = border;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(0, h / 2);
-      ctx.lineTo(w, h / 2);
+      ctx.moveTo(0, height / 2);
+      ctx.lineTo(width, height / 2);
       ctx.stroke();
 
       const gap = 2;
-      const barW = Math.max(1, (w - gap * (BARS - 1)) / BARS);
+      const barW = Math.max(1, (width - gap * (BARS - 1)) / BARS);
       for (let i = 0; i < BARS; i++) {
         const value = bars[i] ?? 0;
-        const barH = Math.max(2, value * (h - 12));
+        const barH = Math.max(2, value * (height - 12));
         const x = i * (barW + gap);
-        const y = (h - barH) / 2;
+        const y = (height - barH) / 2;
         ctx.fillStyle = value > 0.02 ? accent : accentSoft;
         ctx.fillRect(x, y, barW, barH);
       }
     };
 
-    raf = requestAnimationFrame(draw);
+    resize();
+    const observer = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => {
+          resize();
+          drawFrame();
+        })
+      : null;
+    const onResize = (): void => {
+      resize();
+      drawFrame();
+    };
+    if (observer) observer.observe(canvas);
+    else window.addEventListener('resize', onResize);
+
+    const draw = (now: number): void => {
+      raf = requestAnimationFrame(draw);
+      if (now - lastStep >= 33) {
+        lastStep = now;
+        const target = Math.min(1, getLevelRef.current() * 6);
+        const prev = bars[BARS - 1] ?? 0;
+        bars.shift();
+        bars.push(prev + (target - prev) * 0.55);
+      }
+      drawFrame();
+    };
+
+    if (active) {
+      raf = requestAnimationFrame(draw);
+    } else {
+      drawFrame();
+    }
     return () => {
       cancelAnimationFrame(raf);
-      window.removeEventListener('resize', resize);
+      if (observer) observer.disconnect();
+      else window.removeEventListener('resize', onResize);
     };
-  }, []);
+  }, [active]);
 
   return (
     <canvas
@@ -317,10 +315,10 @@ export default function VoiceStudio(): React.JSX.Element {
   const [searchParams] = useSearchParams();
   const queryToken = searchParams.get('token');
 
-  const [token] = useState<string | null>(() => readStoredToken(sessionId, queryToken));
+  const [token] = useState<string | null>(() => (queryToken ? queryToken : readVoiceToken(sessionId)));
 
   useEffect(() => {
-    if (sessionId && queryToken) storeToken(sessionId, queryToken);
+    if (sessionId && queryToken) storeVoiceToken(sessionId, queryToken);
   }, [sessionId, queryToken]);
 
   const hasSession = Boolean(sessionId && token);
@@ -457,7 +455,7 @@ export default function VoiceStudio(): React.JSX.Element {
   });
 
   const { setMuted } = voice;
-  const endMutation = useEndVoiceSession();
+  const { mutate: endVoiceSession } = useEndVoiceSession();
 
   useEffect(() => {
     elapsedSecRef.current = voice.elapsedSec;
@@ -486,7 +484,7 @@ export default function VoiceStudio(): React.JSX.Element {
     endAttemptedRef.current = true;
     clearFallbackTimer();
     setEnding(false);
-    endMutation.mutate(sessionId, {
+    endVoiceSession(sessionId, {
       onSuccess: (res) => {
         setSummary((prev) =>
           prev ?? {
@@ -510,7 +508,7 @@ export default function VoiceStudio(): React.JSX.Element {
         );
       },
     });
-  }, [voice.status, sessionReady, summary, sessionId, endMutation, clearFallbackTimer]);
+  }, [voice.status, sessionReady, summary, sessionId, endVoiceSession, clearFallbackTimer]);
 
   const canInteract = sessionReady && voice.status === 'open' && !summary && !ending;
   const currentStageIdx = stageIndex(stage);
@@ -524,7 +522,7 @@ export default function VoiceStudio(): React.JSX.Element {
   const endCallFallback = useCallback((): void => {
     if (!sessionId || endAttemptedRef.current) return;
     endAttemptedRef.current = true;
-    endMutation.mutate(sessionId, {
+    endVoiceSession(sessionId, {
       onSuccess: (res) => {
         setEnding(false);
         setSummary((prev) =>
@@ -550,7 +548,7 @@ export default function VoiceStudio(): React.JSX.Element {
         );
       },
     });
-  }, [sessionId, endMutation]);
+  }, [sessionId, endVoiceSession]);
 
   const handleHangup = (): void => {
     if (ending || summary || !canInteract) return;
@@ -858,7 +856,7 @@ export default function VoiceStudio(): React.JSX.Element {
           </div>
 
           <div style={{ marginTop: 14 }}>
-            <Waveform level={voice.micLevel} active={voice.micStatus === 'on' && !voice.muted && canInteract} />
+            <Waveform getLevel={voice.getMicLevel} active={voice.micStatus === 'on' && !voice.muted && canInteract} />
             <div className="toolbar" style={{ marginTop: 8, justifyContent: 'space-between' }}>
               <span className="tiny faint">Input level</span>
               <span className="tiny faint mono">16 kHz PCM16 · VAD 650 ms EOU</span>

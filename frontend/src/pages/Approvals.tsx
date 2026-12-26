@@ -45,6 +45,8 @@ import {
   useVoiceSessionCreate,
 } from '../api/hooks';
 import { useAuth } from '../auth/AuthContext';
+import { methodLabel } from '../api/domain';
+import { storeVoiceToken } from '../realtime/voiceToken';
 import {
   ConfirmDialog,
   EmptyState,
@@ -72,24 +74,9 @@ const STATUS_TABS: ApprovalStatusFilter[] = [
   'ALL',
 ];
 
-const STATUS_TAB_LABEL: Record<ApprovalStatusFilter, string> = {
-  PENDING_APPROVAL: 'Pending Approval',
-  APPROVED: 'Approved',
-  IN_PROGRESS: 'In Progress',
-  EXECUTED: 'Executed',
-  FAILED: 'Failed',
-  REJECTED: 'Rejected',
-  HARD_STOPPED: 'Hard-Stopped',
-  ALL: 'All',
-};
-
-const METHOD_LABELS: Record<InterventionMethod, string> = {
-  payment_holiday: 'Payment Holiday',
-  restructuring: 'Restructuring',
-  financial_counseling: 'Financial Counseling',
-  rm_call: 'RM Call',
-  monitor_only: 'Monitor Only',
-};
+function statusTabLabel(status: ApprovalStatusFilter): string {
+  return status === 'ALL' ? 'All' : statusLabel(status);
+}
 
 const METHODS: InterventionMethod[] = [
   'payment_holiday',
@@ -98,11 +85,6 @@ const METHODS: InterventionMethod[] = [
   'rm_call',
   'monitor_only',
 ];
-
-function methodLabel(method: string | null | undefined): string {
-  if (!method) return '—';
-  return METHOD_LABELS[method as InterventionMethod] ?? method.replaceAll('_', ' ');
-}
 
 function channelLabel(channel: string | null | undefined): string {
   if (!channel) return '—';
@@ -234,7 +216,7 @@ function QueueView({
     () =>
       STATUS_TABS.map((key) => {
         const count = summary?.[key];
-        return { id: key, label: STATUS_TAB_LABEL[key], count: typeof count === 'number' ? count : undefined };
+        return { id: key, label: statusTabLabel(key), count: typeof count === 'number' ? count : undefined };
       }),
     [summary],
   );
@@ -278,7 +260,7 @@ function QueueView({
                   <td colSpan={8}>
                     <EmptyState
                       icon={ClipboardCheck}
-                      title={status === 'ALL' ? 'No intervention cases yet' : `No ${STATUS_TAB_LABEL[status].toLowerCase()} cases`}
+                      title={status === 'ALL' ? 'No intervention cases yet' : `No ${statusTabLabel(status).toLowerCase()} cases`}
                       hint="Cases are created by the EWS scoring pipeline and appear here as soon as the agentic workflow reaches a decision."
                     />
                   </td>
@@ -600,8 +582,12 @@ function ReviewerModal({
     setActionError(null);
     try {
       const created = await voiceCreate.mutateAsync({ interventionId: intervention.id });
-      sessionStorage.setItem(`es.voice.ws_token.${created.session_id}`, created.ws_token);
-      navigate(`/voice/${encodeURIComponent(created.session_id)}?token=${encodeURIComponent(created.ws_token)}`);
+      const stored = storeVoiceToken(created.session_id, created.ws_token);
+      navigate(
+        stored
+          ? `/voice/${encodeURIComponent(created.session_id)}`
+          : `/voice/${encodeURIComponent(created.session_id)}?token=${encodeURIComponent(created.ws_token)}`,
+      );
     } catch (err) {
       setActionError(err);
     }

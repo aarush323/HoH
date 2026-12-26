@@ -106,22 +106,23 @@ export function useCustomer(customerId: string): UseQueryResult<CustomerDetailRe
   });
 }
 
-export function useJourney(customerId: string): UseQueryResult<JourneyResponse> {
+export function useJourney(customerId: string, enabled = true): UseQueryResult<JourneyResponse> {
   return useQuery({
     queryKey: qk.journey(customerId),
     queryFn: ({ signal }) => api.getCustomerJourney(customerId, signal),
-    enabled: customerId.length > 0,
+    enabled: enabled && customerId.length > 0,
   });
 }
 
-export function useWhatIf(customerId: string): UseMutationResult<WhatIfResult, Error, api.WhatIfBody> {
-  const qc = useQueryClient();
+export interface WhatIfVariables {
+  body: api.WhatIfBody;
+  signal?: AbortSignal;
+}
+
+export function useWhatIf(customerId: string): UseMutationResult<WhatIfResult, Error, WhatIfVariables> {
   return useMutation({
-    mutationFn: (body) => api.postWhatIf(customerId, body),
+    mutationFn: ({ body, signal }) => api.postWhatIf(customerId, body, signal),
     retry: false,
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: qk.customer(customerId) });
-    },
   });
 }
 

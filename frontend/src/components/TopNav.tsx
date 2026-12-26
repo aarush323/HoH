@@ -9,7 +9,7 @@ import { NavLink } from 'react-router-dom';
 import { LogOut, Menu, Radio, ShieldCheck, UserRound } from 'lucide-react';
 import { Logo, Wordmark } from './Logo';
 import { ThemeToggle } from './ThemeToggle';
-import { useLiveStream } from '../realtime/LiveStreamContext';
+import { useLiveStreamStatus } from '../realtime/LiveStreamContext';
 import { useAuth } from '../auth/AuthContext';
 import type { Role } from '../api/types';
 
@@ -32,7 +32,7 @@ export const ROLE_LABEL: Record<Role, string> = {
 };
 
 function StreamStatusPill(): React.JSX.Element {
-  const { status, attempts } = useLiveStream();
+  const { status, attempts } = useLiveStreamStatus();
   const dot = status === 'open' ? 'ok' : status === 'closed' ? 'err' : 'warn';
   const label =
     status === 'open'

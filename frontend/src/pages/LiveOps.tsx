@@ -31,29 +31,12 @@ import {
 import { ApiError } from '../api/http';
 import * as api from '../api/endpoints';
 import { qk, useReplayControl } from '../api/hooks';
-import { useLiveStream, type StreamStatus } from '../realtime/LiveStreamContext';
+import { useLiveStreamEvents, useLiveStreamStatus, type StreamStatus } from '../realtime/LiveStreamContext';
+import { asNumber, asString, isRecord, readKey } from '../api/normalize';
 import type { LiveEvent, StageTrace } from '../api/types';
 import { RiskBadge, RiskBar, StageTrailInspector, EmptyState, ErrorBanner, Skeleton } from '../components';
 
 /* ------------------------------------------------------------------ utils */
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function asNumber(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-function asString(value: unknown): string | null {
-  return typeof value === 'string' && value.length > 0 ? value : null;
-}
-
-/** Read a property off an untyped JSON payload without `any`. */
-function readKey(source: unknown, key: string): unknown {
-  if (!isRecord(source) || !(key in source)) return undefined;
-  return (source as Record<string, unknown>)[key];
-}
 
 function formatClock(iso: string | null | undefined): string {
   if (!iso) return '—';
@@ -277,7 +260,8 @@ const STREAM_META: Record<StreamStatus, { label: string; dot: string }> = {
 /* ======================================================================== */
 
 export default function LiveOps(): React.JSX.Element {
-  const { status: streamStatus, events, attempts } = useLiveStream();
+  const { status: streamStatus, attempts } = useLiveStreamStatus();
+  const { events } = useLiveStreamEvents();
 
   /* Deep readiness — 503 (degraded) is a valid observed state, not a crash. */
   const readiness = useQuery({

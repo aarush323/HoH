@@ -60,7 +60,21 @@ import {
   Wallet,
   Zap,
 } from 'lucide-react';
-import { ApiError } from '../api/http';
+import { ApiError, isAbortError } from '../api/http';
+import { methodLabel, riskTierColor } from '../api/domain';
+import {
+  asArray,
+  asBoolean,
+  asNumber,
+  asString,
+  asTier,
+  firstNumber,
+  firstString,
+  isRecord,
+  parseJsonish,
+  readKey,
+} from '../api/normalize';
+import { storeVoiceToken } from '../realtime/voiceToken';
 import type { Attribution, InterventionMethod, RiskTier } from '../api/types';
 import * as endpoints from '../api/endpoints';
 import {
@@ -76,91 +90,17 @@ import {
   EmptyState,
   ErrorBanner,
   RiskBadge,
-  SERIES,
   ShapWaterfall,
   Skeleton,
-  Sparkline,
   Tabs,
-  chartTooltip,
   formatInr,
   formatPct,
 } from '../components';
+import { SERIES, Sparkline, chartTooltip } from '../components/Sparkline';
 
 /* ========================================================================== */
 /* primitives                                                                 */
 /* ========================================================================== */
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function readKey(source: unknown, key: string): unknown {
-  if (!isRecord(source) || !(key in source)) return undefined;
-  return source[key];
-}
-
-function asNumber(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Number(value);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return null;
-}
-
-function asString(value: unknown): string | null {
-  if (typeof value === 'string' && value.trim() !== '') return value;
-  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
-  return null;
-}
-
-function asBoolean(value: unknown): boolean {
-  return value === true || value === 1 || value === 'true';
-}
-
-function asArray(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function firstNumber(...values: unknown[]): number | null {
-  for (const value of values) {
-    const parsed = asNumber(value);
-    if (parsed !== null) return parsed;
-  }
-  return null;
-}
-
-function firstString(...values: unknown[]): string | null {
-  for (const value of values) {
-    const parsed = asString(value);
-    if (parsed !== null) return parsed;
-  }
-  return null;
-}
-
-function parseJsonish(value: unknown): unknown {
-  if (typeof value !== 'string') return value;
-  try {
-    return JSON.parse(value);
-  } catch {
-    return null;
-  }
-}
-
-function asTier(value: unknown): RiskTier | null {
-  const raw = asString(value)?.trim().toLowerCase();
-  if (raw === 'high') return 'High';
-  if (raw === 'medium') return 'Medium';
-  if (raw === 'low') return 'Low';
-  return null;
-}
-
-function tierColor(tier: RiskTier | null): string {
-  if (tier === 'High') return 'var(--high)';
-  if (tier === 'Medium') return 'var(--medium)';
-  if (tier === 'Low') return 'var(--low)';
-  return 'var(--accent)';
-}
 
 function shortWeek(value: string | null | undefined): string {
   if (!value) return '—';
@@ -599,19 +539,6 @@ const LEVERS: LeverSpec[] = [
 
 const RELIEF_METHODS: InterventionMethod[] = ['payment_holiday', 'restructuring', 'financial_counseling'];
 
-const METHOD_LABELS: Record<string, string> = {
-  payment_holiday: 'Payment Holiday',
-  restructuring: '30% Restructuring',
-  financial_counseling: 'Financial Counseling',
-  rm_call: 'RM Call',
-  monitor_only: 'Monitor Only',
-};
-
-function methodLabel(method: string | null | undefined): string {
-  if (!method) return '—';
-  return METHOD_LABELS[method] ?? method.replaceAll('_', ' ');
-}
-
 function leverBaseline(spec: LeverSpec, customer: CustomerView): number | null {
   const fromHistory = asNumber(customer.latest[spec.key]);
   if (fromHistory !== null) return fromHistory;
@@ -664,7 +591,7 @@ function reliefOverrides(method: InterventionMethod, base: Record<string, number
 
 function RiskGauge({ value, tier }: { value: number | null; tier: RiskTier | null }): React.JSX.Element {
   const clamped = value === null ? 0 : Math.min(1, Math.max(0, value));
-  const color = tierColor(tier);
+  const color = riskTierColor(tier);
   return (
     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2, minWidth: 128 }}>
       <svg viewBox="0 0 132 76" width="132" height="76" role="img" aria-label={value === null ? 'Risk unavailable' : `Calibrated default probability ${(clamped * 100).toFixed(1)} percent`}>
@@ -740,12 +667,12 @@ export default function Customer360(): React.JSX.Element {
   const customerId = id ?? '';
   const navigate = useNavigate();
 
-  const customerQuery = useCustomer(customerId);
-  const journeyQuery = useJourney(customerId);
-  const approvedQuery = useApprovals({ status: 'APPROVED', limit: 200 });
-  const voiceCreate = useVoiceSessionCreate();
-
   const [tab, setTab] = useState<TabId>('risk');
+
+  const customerQuery = useCustomer(customerId);
+  const journeyQuery = useJourney(customerId, tab === 'risk' || tab === 'case');
+  const approvedQuery = useApprovals({ status: 'APPROVED', customer_id: customerId, limit: 1 });
+  const voiceCreate = useVoiceSessionCreate();
 
   const customer = useMemo(() => normalizeCustomer(customerQuery.data, customerId), [customerQuery.data, customerId]);
   const journey = useMemo(() => normalizeJourney(journeyQuery.data, customer.history), [journeyQuery.data, customer.history]);
@@ -768,12 +695,8 @@ export default function Customer360(): React.JSX.Element {
       const sessionId = firstString(readKey(response, 'session_id'));
       const token = firstString(readKey(response, 'ws_token'));
       if (!sessionId || !token) return;
-      try {
-        window.sessionStorage.setItem(`es.voice.ws_token.${sessionId}`, token);
-      } catch {
-        /* storage unavailable — hand the token over as a query param */
-      }
-      navigate(`/voice/${encodeURIComponent(sessionId)}?token=${encodeURIComponent(token)}`);
+      const stored = storeVoiceToken(sessionId, token);
+      navigate(stored ? `/voice/${encodeURIComponent(sessionId)}` : `/voice/${encodeURIComponent(sessionId)}?token=${encodeURIComponent(token)}`);
     } catch {
       /* surfaced by the mutation error banner */
     }
@@ -1131,6 +1054,7 @@ function WhatIfTab({ customer }: { customer: CustomerView }): React.JSX.Element 
   const [preset, setPreset] = useState<InterventionMethod | null>(null);
   const whatIf = useWhatIf(customer.id);
   const { mutate } = whatIf;
+  const abortRef = useRef<AbortController | null>(null);
 
   const values = levers ?? baselines;
   const overrides = useMemo(() => {
@@ -1139,29 +1063,42 @@ function WhatIfTab({ customer }: { customer: CustomerView }): React.JSX.Element 
     return payload;
   }, [values]);
 
+  const runScore = useCallback(
+    (payload: Record<string, number>) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      mutate({ body: { overrides: payload }, signal: controller.signal });
+    },
+    [mutate],
+  );
+
   // One authoritative baseline call when the tab mounts (real model latency).
   const baselineSent = useRef(false);
   useEffect(() => {
     if (baselineSent.current) return;
     baselineSent.current = true;
-    mutate({ overrides });
-  }, [mutate, overrides]);
+    runScore(overrides);
+  }, [overrides, runScore]);
 
-  // Debounced live re-score while the operator drags a lever.
+  // Abort any in-flight score when the tab unmounts.
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  // Debounced live re-score while the operator drags a lever or applies a preset.
+  const mounted = useRef(false);
   useEffect(() => {
+    if (!mounted.current) {
+      mounted.current = true;
+      return;
+    }
     if (levers === null) return;
-    const handle = window.setTimeout(() => {
-      mutate({ overrides });
-    }, 280);
+    const handle = window.setTimeout(() => runScore(overrides), 280);
     return () => window.clearTimeout(handle);
-  }, [levers, mutate, overrides]);
+  }, [levers, overrides, runScore]);
 
-  const applyLevers = useCallback(
-    (next: Record<string, number>) => {
-      setLevers(next);
-    },
-    [],
-  );
+  const applyLevers = useCallback((next: Record<string, number>) => {
+    setLevers(next);
+  }, []);
 
   const applyPreset = useCallback(
     (method: InterventionMethod) => {
@@ -1174,18 +1111,15 @@ function WhatIfTab({ customer }: { customer: CustomerView }): React.JSX.Element 
       }
       setPreset(method);
       setLevers(next);
-      mutate({
-        overrides: { ...next, ...relief },
-      });
     },
-    [baselines, customer.latest, mutate, values],
+    [baselines, customer.latest, values],
   );
 
   const reset = useCallback(() => {
     setPreset(null);
     setLevers(null);
-    mutate({ overrides: baselines });
-  }, [baselines, mutate]);
+    runScore(baselines);
+  }, [baselines, runScore]);
 
   const result = normalizeWhatIf(whatIf.data);
   const before = result?.before ?? customer.score.risk;
@@ -1209,7 +1143,7 @@ function WhatIfTab({ customer }: { customer: CustomerView }): React.JSX.Element 
           </div>
         }
       >
-        {whatIf.isError && <ErrorBanner error={whatIf.error} title="What-If scoring failed" onRetry={() => mutate({ overrides })} />}
+        {whatIf.isError && !isAbortError(whatIf.error) && <ErrorBanner error={whatIf.error} title="What-If scoring failed" onRetry={() => runScore(overrides)} />}
 
         <div className="grid g2" style={{ gap: 'var(--space-5)' }}>
           <div>
@@ -1284,12 +1218,12 @@ function WhatIfTab({ customer }: { customer: CustomerView }): React.JSX.Element 
             <div style={{ display: 'flex', gap: 'var(--space-3)', flexWrap: 'wrap' }}>
               <div className="card flat tight" style={{ flex: '1 1 140px' }}>
                 <div className="eyebrow">Before</div>
-                <div className="stat-value" style={{ fontSize: 26, color: tierColor(tierBefore) }}>{formatPct(before, 1)}</div>
+                <div className="stat-value" style={{ fontSize: 26, color: riskTierColor(tierBefore) }}>{formatPct(before, 1)}</div>
                 <RiskBadge tier={tierBefore} />
               </div>
               <div className="card flat tight" style={{ flex: '1 1 140px' }}>
                 <div className="eyebrow">After</div>
-                <div className="stat-value" style={{ fontSize: 26, color: tierColor(tierAfter) }}>{formatPct(after, 1)}</div>
+                <div className="stat-value" style={{ fontSize: 26, color: riskTierColor(tierAfter) }}>{formatPct(after, 1)}</div>
                 <RiskBadge tier={tierAfter} />
               </div>
             </div>
@@ -1919,7 +1853,7 @@ function TxnTab({ customerId, customer }: { customerId: string; customer: Custom
             <ArrowRight size={18} aria-hidden style={{ color: 'var(--text-3)' }} />
             <div>
               <div className="eyebrow">After</div>
-              <div className="mono" style={{ fontSize: 22, fontWeight: 600, color: tierColor(preview.tierAfter) }}>{formatPct(preview.after, 1)}</div>
+              <div className="mono" style={{ fontSize: 22, fontWeight: 600, color: riskTierColor(preview.tierAfter) }}>{formatPct(preview.after, 1)}</div>
               <RiskBadge tier={preview.tierAfter} />
             </div>
             <span className={`chip tiny ${preview.after < preview.before ? 'ok' : 'danger'}`}>

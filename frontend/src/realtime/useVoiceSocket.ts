@@ -52,10 +52,10 @@ export interface UseVoiceSocketResult {
   muted: boolean;
   /** Agent TTS currently audible (drives the Barge-In indicator). */
   agentSpeaking: boolean;
-  /** Real wall-clock seconds since the socket opened. */
+  /** Real wall-clock seconds since the socket opened (whole-second UI ticks). */
   elapsedSec: number;
-  /** Rolling mic input level 0..1 (sampled ~20×/s for the waveform). */
-  micLevel: number;
+  /** Latest mic input level 0..1 read imperatively by the waveform loop. */
+  getMicLevel: () => number;
   startMic: () => Promise<void>;
   stopMic: () => void;
   setMuted: (value: boolean) => void;
@@ -167,7 +167,6 @@ export function useVoiceSocket(options: UseVoiceSocketOptions): UseVoiceSocketRe
   const [muted, setMutedState] = useState(false);
   const [agentSpeaking, setAgentSpeaking] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [micLevel, setMicLevel] = useState(0);
 
   // Mutable resources — never trigger reconnects on re-render.
   const wsRef = useRef<WebSocket | null>(null);
@@ -179,7 +178,6 @@ export function useVoiceSocket(options: UseVoiceSocketOptions): UseVoiceSocketRe
   const nextStartRef = useRef(0);
   const startedAtRef = useRef<number | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const levelTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const levelRef = useRef(0);
   const onEventRef = useRef(onEvent);
   useEffect(() => {
@@ -190,6 +188,8 @@ export function useVoiceSocket(options: UseVoiceSocketOptions): UseVoiceSocketRe
     onEventRef.current?.(event);
   }, []);
 
+  const getMicLevel = useCallback((): number => levelRef.current, []);
+
   /* ----- mic teardown (declared before connect — referenced in WS handlers) ----- */
 
   const stopMic = useCallback((): void => {
@@ -198,7 +198,6 @@ export function useVoiceSocket(options: UseVoiceSocketOptions): UseVoiceSocketRe
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
     setMicStatus('off');
-    setMicLevel(0);
     levelRef.current = 0;
   }, []);
 
@@ -278,9 +277,9 @@ export function useVoiceSocket(options: UseVoiceSocketOptions): UseVoiceSocketRe
       if (timerRef.current) clearInterval(timerRef.current);
       timerRef.current = setInterval(() => {
         if (startedAtRef.current !== null) {
-          setElapsedSec((Date.now() - startedAtRef.current) / 1000);
+          setElapsedSec(Math.floor((Date.now() - startedAtRef.current) / 1000));
         }
-      }, 250);
+      }, 1000);
     };
 
     ws.onmessage = (msg: MessageEvent): void => {
@@ -352,15 +351,12 @@ export function useVoiceSocket(options: UseVoiceSocketOptions): UseVoiceSocketRe
       // Do NOT connect worklet to destination — avoid echo; capture only.
       workletRef.current = worklet;
       worklet.port.postMessage({ type: 'mute', value: muted });
-      if (levelTimerRef.current) clearInterval(levelTimerRef.current);
-      levelTimerRef.current = setInterval(() => setMicLevel(levelRef.current), 50);
       setMicStatus('on');
     } catch (err) {
       workletRef.current?.disconnect();
       workletRef.current = null;
       streamRef.current?.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
-      setMicLevel(0);
       levelRef.current = 0;
       if (err instanceof DOMException && (err.name === 'NotAllowedError' || err.name === 'SecurityError')) {
         setMicStatus('denied');
@@ -419,10 +415,6 @@ export function useVoiceSocket(options: UseVoiceSocketOptions): UseVoiceSocketRe
       if (connectTimer) clearTimeout(connectTimer);
       stopMic();
       flushPlayback();
-      if (levelTimerRef.current) {
-        clearInterval(levelTimerRef.current);
-        levelTimerRef.current = null;
-      }
       if (timerRef.current) {
         clearInterval(timerRef.current);
         timerRef.current = null;
@@ -449,7 +441,7 @@ export function useVoiceSocket(options: UseVoiceSocketOptions): UseVoiceSocketRe
       muted,
       agentSpeaking,
       elapsedSec,
-      micLevel,
+      getMicLevel,
       startMic,
       stopMic,
       setMuted,
@@ -457,6 +449,6 @@ export function useVoiceSocket(options: UseVoiceSocketOptions): UseVoiceSocketRe
       sendBargeIn,
       hangup,
     }),
-    [status, micStatus, muted, agentSpeaking, elapsedSec, micLevel, startMic, stopMic, setMuted, sendTextTurn, sendBargeIn, hangup],
+    [status, micStatus, muted, agentSpeaking, elapsedSec, getMicLevel, startMic, stopMic, setMuted, sendTextTurn, sendBargeIn, hangup],
   );
 }

@@ -691,3 +691,46 @@ def test_hardening_keeps_canonical_sources_and_startup_paths() -> None:
     redis_client = (SRC / "storage" / "redis" / "client.py").read_text(encoding="utf-8")
     assert "def increment_window(" in redis_client
     assert "rate_limit_enabled" not in main
+
+
+# ---------------------------------------------------------------------------
+# Batch 014: frontend canonical modules, labels, tokens and chart isolation
+# ---------------------------------------------------------------------------
+def test_frontend_canonical_modules_own_shared_domain_logic() -> None:
+    frontend = ROOT / "frontend" / "src"
+    canonical = {
+        frontend / "api" / "normalize.ts",
+        frontend / "api" / "domain.ts",
+        frontend / "realtime" / "voiceToken.ts",
+    }
+    for path in canonical:
+        assert path.exists(), path
+
+    forbidden = (
+        "function isRecord(",
+        "function asNumber(",
+        "function asString(",
+        "function asBoolean(",
+        "function asArray(",
+        "const METHOD_LABELS",
+        "function methodLabel(",
+        "function tierColor(",
+        "const TIER_COLORS",
+        "es.voice.ws_token",
+    )
+    violations: list[str] = []
+    for path in sorted(frontend.rglob("*.ts*")):
+        if path in canonical or path.name.endswith(".test.ts") or path.name.endswith(".test.tsx"):
+            continue
+        text = path.read_text(encoding="utf-8")
+        for token in forbidden:
+            if token in text:
+                violations.append(f"{path.relative_to(ROOT)} contains {token}")
+    assert not violations, "\n".join(violations)
+
+    # Recharts-backed helpers stay out of the shared component barrel so
+    # non-chart pages do not pull the chart bundle into their route chunk.
+    barrel = (frontend / "components" / "index.ts").read_text(encoding="utf-8")
+    assert "Sparkline" not in barrel
+    tokens = (frontend / "styles" / "tokens.css").read_text(encoding="utf-8")
+    assert "@import url('https://fonts.googleapis.com" not in tokens

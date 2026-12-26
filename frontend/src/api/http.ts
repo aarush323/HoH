@@ -98,6 +98,10 @@ export class ApiError extends Error {
   }
 }
 
+export function isAbortError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 0 && error.message === 'Request aborted';
+}
+
 /* ---------- Single-flight refresh ---------- */
 
 let refreshInFlight: Promise<string | null> | null = null;

@@ -125,3 +125,24 @@ Known violations at baseline:
 - Kafka producer compression and consumer fetch/poll/session tuning are
   canonical `Settings` fields reflected in `.env.example` and replay CLI.
 - Architecture guards cover canonical hardening sources and ML startup path.
+
+
+## Batch 014 frontend outcome (`FE-001`)
+
+- Canonical frontend helpers: `frontend/src/api/normalize.ts` (payload coercion),
+  `frontend/src/api/domain.ts` (method labels/risk tier colors), and
+  `frontend/src/realtime/voiceToken.ts` (single voice token key/handoff).
+  Pages no longer define local normalizer, method-label, tier-color, or token-key
+  copies.
+- State/stream boundaries: `LiveStreamContext` splits status vs events contexts,
+  retries one expired stream token via single-flight refresh, logs out on
+  terminal auth failure, and uses canonical `buildStreamUrl`. What-If scoring is
+  baseline-once, debounced, abortable, and no longer invalidates customer state;
+  journey/approved-case queries are scoped to where they render.
+- Performance: voice mic level is an imperative ref read (no 20 Hz React state);
+  elapsed ticks at 1 Hz; waveform caches layout/palette and runs RAF only while
+  active; chart helpers leave the shared barrel so recharts builds as a separate
+  lazy chart chunk.
+- Guards: Python architecture tests forbid duplicate frontend normalizers/labels/
+  token keys, chart barrel re-exports, and CSS font `@import`; Vitest covers the
+  canonical helpers.

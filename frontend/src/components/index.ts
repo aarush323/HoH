@@ -18,7 +18,6 @@ export { ErrorBanner, describeError } from './ErrorBanner';
 export { StatCard, formatInr, formatPct } from './StatCard';
 export { Tabs } from './Tabs';
 export type { TabItem } from './Tabs';
-export { Sparkline, chartTooltip, SERIES } from './Sparkline';
 export { ShapWaterfall } from './ShapWaterfall';
 export { AttentionHeatmap } from './AttentionHeatmap';
 export { StageTrailInspector } from './StageTrailInspector';

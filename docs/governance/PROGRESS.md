@@ -292,6 +292,37 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
   production deleted-user refresh/me fail-open behavior.
 - Verification: full suite `343 passed`; `git diff --check` clean.
 
+### Batch 014 — Frontend canonical helpers, stream/voice performance (`FE-001`)
+- Added canonical frontend modules `api/normalize.ts` (lenient payload readers),
+  `api/domain.ts` (method labels + risk-tier colors), and
+  `realtime/voiceToken.ts` (single voice token key + sessionStorage handoff).
+  Migrated `Customer360`, `Approvals`, `Watchlist`, `LiveOps`, `ModelReport`,
+  and `VoiceStudio` off local duplicate helpers/literals.
+- Split `LiveStreamContext` into status and events contexts so 200-event SSE
+  updates no longer re-render status-only consumers; added single-flight refresh
+  retry on 401/403 and logout on terminal auth failure; reused canonical
+  `buildStreamUrl`; removed dead `buildLiveStreamUrl`.
+- Fixed What-If request churn: baseline-once on mount, 280 ms debounce for lever
+  and preset edits, abort superseded/unmounted scores, hide abort errors, and
+  stop invalidating the customer query on counterfactual success. Scoped the
+  approved-case lookup to the customer and gated journey fetches to tabs that
+  use them.
+- Reduced voice render/layout pressure: mic level moved to `getMicLevel` ref
+  read by the canvas waveform; elapsed seconds update at 1 Hz; waveform caches
+  size/palette and runs RAF only while active; `VoiceStudio` consumes stable
+  mutation `mutate` references; stored voice tokens avoid URL query exposure
+  where sessionStorage is available.
+- Removed chart helpers from the shared component barrel and migrated chart
+  pages to direct `components/Sparkline` imports (Vite emits a separate chart
+  chunk); removed duplicate Google Fonts CSS `@import` already loaded by
+  `index.html`.
+- Added frontend canonical helper tests (`canonical.test.ts`) and architecture
+  guards forbidding duplicate normalizers/labels/token keys, chart barrel
+  re-exports, and CSS font `@import` (`ADR-0015`).
+- Verification: frontend `vitest run` `14 passed`, `tsc -b && vite build` pass,
+  ESLint pass; backend architecture `25 passed`; full backend suite `344 passed`;
+  `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
 1. Continue frontend performance/design-system and state-flow hardening (`FE-001`), canonical test fixtures (`TEST-001`), and LLD alignment (`DOC-001`).

@@ -3,7 +3,7 @@
  * Thin wrappers over the typed client; React Query hooks consume these.
  */
 
-import { request, tokenStore, type RequestOptions } from './http';
+import { request, type RequestOptions } from './http';
 import type {
   ApprovalActionResponse,
   ApprovalStatusFilter,
@@ -203,13 +203,6 @@ export function endVoiceSession(sessionId: string, signal?: AbortSignal): Promis
     body: {},
     signal,
   });
-}
-
-/* ---------- SSE stream helper ---------- */
-
-export function buildLiveStreamUrl(): string {
-  const token = tokenStore.access;
-  return `/api/stream${token ? `?token=${encodeURIComponent(token)}` : ''}`;
 }
 
 export type { RequestOptions };

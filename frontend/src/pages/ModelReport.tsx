@@ -28,26 +28,12 @@ import {
 } from 'recharts';
 import { BarChart3, GitBranch, Gauge, ListChecks, Workflow } from 'lucide-react';
 import { useModelReport } from '../api/hooks';
-import { EmptyState, ErrorBanner, Skeleton, StatCard, chartTooltip, SERIES } from '../components';
+import { riskTierColor } from '../api/domain';
+import { asNumber, asString, isRecord, readKey } from '../api/normalize';
+import { EmptyState, ErrorBanner, Skeleton, StatCard } from '../components';
+import { SERIES, chartTooltip } from '../components/Sparkline';
 
 /* ------------------------------------------------------------------ utils */
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function asNumber(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-function asString(value: unknown): string | null {
-  return typeof value === 'string' && value.length > 0 ? value : null;
-}
-
-function readKey(source: unknown, key: string): unknown {
-  if (!isRecord(source) || !(key in source)) return undefined;
-  return (source as Record<string, unknown>)[key];
-}
 
 function fmt(value: number | null, digits = 4): string {
   return value == null ? '—' : value.toFixed(digits);
@@ -372,12 +358,6 @@ const RULE_LABELS: Record<string, string> = {
 function ruleLabel(key: string): string {
   return RULE_LABELS[key] ?? key.replaceAll('_', ' ');
 }
-
-const TIER_COLORS: Record<string, string> = {
-  High: 'var(--high)',
-  Medium: 'var(--medium)',
-  Low: 'var(--low)',
-};
 
 /* ======================================================================== */
 
@@ -779,7 +759,7 @@ export default function ModelReport(): React.JSX.Element {
                 {tiers.map((tier) => (
                   <tr key={tier.tier}>
                     <td>
-                      <b style={{ color: TIER_COLORS[tier.tier] ?? 'var(--text)', fontWeight: 600 }}>{tier.tier}</b>
+                      <b style={{ color: riskTierColor(tier.tier), fontWeight: 600 }}>{tier.tier}</b>
                     </td>
                     <td className="num mono-cell">{fmtPct1(tier.sharePct)}</td>
                     <td className="num mono-cell">{tier.count != null ? tier.count.toLocaleString() : '—'}</td>
