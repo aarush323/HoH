@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 from src.core.config import Settings
@@ -734,3 +735,66 @@ def test_frontend_canonical_modules_own_shared_domain_logic() -> None:
     assert "Sparkline" not in barrel
     tokens = (frontend / "styles" / "tokens.css").read_text(encoding="utf-8")
     assert "@import url('https://fonts.googleapis.com" not in tokens
+
+
+# ---------------------------------------------------------------------------
+# Batch 015: edge proxy, loopback service exposure, and runtime image hardening
+# ---------------------------------------------------------------------------
+def test_deployment_exposes_only_frontend_and_trusts_edge_proxy() -> None:
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    for binding in (
+        "127.0.0.1:9093:9093",
+        "127.0.0.1:9042:9042",
+        "127.0.0.1:5433:5432",
+        "127.0.0.1:6379:6379",
+        "127.0.0.1:8000:8000",
+        "127.0.0.1:9101:9101",
+        "127.0.0.1:9102:9102",
+        "127.0.0.1:9103:9103",
+    ):
+        assert binding in compose, binding
+    assert '"3000:80"' in compose
+    assert '"--proxy-headers", "--forwarded-allow-ips", "*", "--no-server-header"' in compose
+    assert compose.count("no-new-privileges:true") == 5
+    assert compose.count("cap_drop:\n      - ALL") == 5
+    assert "condition: service_healthy" in compose.split("container_name: earlysignal-frontend", 1)[1]
+
+    nginx = (ROOT / "nginx" / "default.conf").read_text(encoding="utf-8")
+    assert "server_tokens off;" in nginx
+    assert "client_max_body_size 4m;" in nginx
+    assert 'proxy_set_header Connection "";' in nginx
+    assert "proxy_set_header X-Forwarded-For $remote_addr;" in nginx
+    assert "$proxy_add_x_forwarded_for" not in nginx
+    assert "include /etc/nginx/security-headers.inc;" in nginx
+    for block in re.findall(r"location[^{]*\{([^}]*)\}", nginx):
+        if "add_header" in block:
+            assert "include /etc/nginx/security-headers.inc;" in block
+    metrics_block = nginx.split("location = /metrics", 1)[1]
+    assert "proxy_pass" not in metrics_block
+    assert "return 404;" in metrics_block
+
+    headers = (ROOT / "nginx" / "security-headers.inc").read_text(encoding="utf-8")
+    for header in (
+        "X-Content-Type-Options",
+        "X-Frame-Options",
+        "Referrer-Policy",
+        "Permissions-Policy",
+        "Content-Security-Policy",
+    ):
+        assert header in headers
+    assert "frame-ancestors 'none'" in headers
+    assert "object-src 'none'" in headers
+    assert "script-src 'self' blob:" in headers
+    assert "microphone=(self)" in headers
+    assert "fonts.googleapis.com" in headers and "fonts.gstatic.com" in headers
+    assert "connect-src 'self' ws: wss:" in headers
+
+    dockerfile = (ROOT / "Dockerfile.backend").read_text(encoding="utf-8")
+    assert "FROM python:3.12-slim AS deps" in dockerfile
+    assert "FROM python:3.12-slim AS runtime" in dockerfile
+    assert "COPY --from=deps /install /usr/local" in dockerfile
+    runtime_stage = dockerfile.split("AS runtime", 1)[1]
+    assert "gcc" not in runtime_stage and "libpq-dev" not in runtime_stage
+    assert "libgomp1" in runtime_stage
+    frontend_dockerfile = (ROOT / "Dockerfile.frontend").read_text(encoding="utf-8")
+    assert "nginx/security-headers.inc /etc/nginx/security-headers.inc" in frontend_dockerfile

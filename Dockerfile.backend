@@ -1,6 +1,7 @@
 # Early Signal (HoH v2) — Backend image (API + workers + migrator)
-# Python 3.12 slim, non-root user, torch CPU wheel, no 26MB CSV baked in.
-FROM python:3.12-slim AS base
+# Python 3.12 slim, multi-stage build, non-root user, torch CPU wheel,
+# no compiler toolchain or 26MB CSV baked into the runtime image.
+FROM python:3.12-slim AS deps
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -9,18 +10,34 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     OMP_NUM_THREADS=1 \
     PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu
 
-# Build-time system deps (libpq for psycopg2, curl-like healthcheck helper not needed — python urllib used)
+# Build-only toolchain (libpq headers/gcc only needed if a wheel builds from source).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libpq5 \
         gcc \
+        g++ \
         libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --prefix=/install -r /tmp/requirements.txt
+
+# ---------------------------------------------------------------------------
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    OMP_NUM_THREADS=1
+
+# Runtime shared libraries only (OpenMP for LightGBM/torch, libpq for drivers).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libgomp1 \
+        libpq5 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Install pinned dependencies first for layer caching (torch CPU via extra index)
-COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+COPY --from=deps /install /usr/local
 
 # Application source (storage / core / domain / ml / agentic / voice / streaming / api)
 COPY src/ /app/src/
@@ -43,5 +60,7 @@ USER appuser
 
 EXPOSE 8000 9101 9102 9103
 
-# Default command is overridden per-service in docker-compose.yml
-CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Default command is overridden per-service in docker-compose.yml.
+# Trust forwarded headers only because the API port is loopback-published and
+# sits behind the Nginx edge on the private compose network.
+CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*", "--no-server-header"]

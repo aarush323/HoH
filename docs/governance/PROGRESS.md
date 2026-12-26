@@ -323,7 +323,34 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
   ESLint pass; backend architecture `25 passed`; full backend suite `344 passed`;
   `git diff --check` clean.
 
+### Batch 015 — Edge proxy trust, loopback exposure, runtime image hardening (`EDGE-001`)
+- Bound Kafka, Cassandra, PostgreSQL, Redis, API, and worker metrics Compose
+  ports to `127.0.0.1`; only the frontend edge (`3000:80`) remains public.
+- Added API/worker `cap_drop: [ALL]` and `no-new-privileges`; frontend now
+  depends on the API healthcheck (`service_healthy`).
+- Enabled Uvicorn `--proxy-headers --forwarded-allow-ips * --no-server-header`
+  with Nginx forwarding real client/proto headers, so rate limiting and logs see
+  the client instead of the proxy container.
+- Centralized edge security headers/CSP in `nginx/security-headers.inc`
+  (re-included wherever a location sets `add_header`), disabled server tokens,
+  capped request bodies at 4 MB, enabled upstream keepalive, immutable hashed
+  assets + no-cache index, `gzip_vary`, and replaced the public `/metrics`
+  proxy with an exact-location 404.
+- Converted `Dockerfile.backend` to a `deps`/`runtime` multi-stage build:
+  compiler toolchain and headers stay in `deps`, runtime keeps only
+  `libgomp1`/`libpq5` plus non-root app source; frontend image copies the shared
+  header include.
+- Added architecture guards for loopback bindings, proxy trust flags, XFF
+  overwrite, capability drops, health dependency, nginx hardening/header
+  include, `/metrics` 404, and multi-stage runtime boundaries (`ADR-0016`).
+- Independent review caught client-supplied XFF bypassing rate-limit identity;
+  Nginx now overwrites `X-Forwarded-For` with `$remote_addr` on API and
+  WebSocket upstreams.
+- Verification: `docker compose config` valid; `nginx -t` successful;
+  architecture suite `26 passed`; full backend suite `345 passed`;
+  `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
-1. Continue frontend performance/design-system and state-flow hardening (`FE-001`), canonical test fixtures (`TEST-001`), and LLD alignment (`DOC-001`).
-2. Remaining deferred items: dashboard/watchlist query batching, API worker/proxy hardening, direct API port exposure, and pending legacy env alias retirement (`PEND-001`).
+1. Dashboard/watchlist query batching and API latency hardening (`API-004`), canonical test fixtures (`TEST-001`), and LLD alignment (`DOC-001`).
+2. Remaining deferred items: pending legacy env alias retirement (`PEND-001`).

@@ -20,6 +20,8 @@ Priority: P0 highest architectural entropy, P1 next, P2 polish.
 | DB-001 | P1 | Storage | Verify repo async/session ownership and transaction boundaries; remove fallback paths | done |
 | HARD-001 | P1 | Hardening | Rate limiting, auth fail-closed/RS256, SSE dedupe/frames, hot-path concurrency/offload, EWS warmup, Kafka tuning | done |
 | FE-001 | P1 | Frontend | Audit design tokens/components/state flow for duplicate styles, types, and fetch logic | done |
+| EDGE-001 | P1 | Deployment | Loopback-only internal exposure, proxy trust, nginx CSP/headers/keepalive, non-root capability-dropped multi-stage runtime | done |
+| API-004 | P1 | Storage latency | Batch/concurrent dashboard snapshot and watchlist queries without changing contracts | pending |
 | TEST-001 | P1 | Testing | Canonical test fixtures for settings/app/worker composition | pending |
 | DOC-001 | P2 | Docs | Align docs/LLD deep-module target with final migrated structure | pending |
 | PEND-001 | blocked | Config | Remove legacy env aliases after confirming deployment callers | pending confirmation |

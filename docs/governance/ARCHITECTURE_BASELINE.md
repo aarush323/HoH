@@ -146,3 +146,20 @@ Known violations at baseline:
 - Guards: Python architecture tests forbid duplicate frontend normalizers/labels/
   token keys, chart barrel re-exports, and CSS font `@import`; Vitest covers the
   canonical helpers.
+
+
+## Batch 015 deployment outcome (`EDGE-001`)
+
+- Public exposure is frontend-only (`3000:80`); Kafka, Cassandra, PostgreSQL,
+  Redis, API, and worker metrics ports bind to `127.0.0.1`. Backend services
+  drop all capabilities with `no-new-privileges`; frontend waits for API health.
+- Edge Nginx owns security headers/CSP via `nginx/security-headers.inc`,
+  re-included in locations that set `add_header`; disables server tokens, keeps
+  upstream connections alive, caps bodies at 4 MB, serves hashed assets
+  immutably with no-cache index, and returns 404 for `/metrics` without proxying.
+- Uvicorn trusts edge forwarded headers (`--proxy-headers`,
+  `--forwarded-allow-ips *`, `--no-server-header`) while the API port is
+  loopback-only; rate limiting and request logs see the real client IP.
+- Backend image is multi-stage (`deps` -> `runtime`): compiler toolchain and
+  headers only in build, runtime carries `libgomp1`/`libpq5`, non-root app source,
+  and no dataset CSVs. Guards enforce all of the above.
