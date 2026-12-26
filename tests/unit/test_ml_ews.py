@@ -290,6 +290,50 @@ class TestCounterfactuals:
 # ---------------------------------------------------------------------------
 
 
+class TestServingFastPathParity:
+    def test_last_trend_row_matches_batch_features(self, service, history):
+        h = service._prepare_history(history["C00005"])
+        expected = features.add_trend_features(h).iloc[-1]
+        got = features.last_trend_row(h)
+        trend_cols = [c for c in expected.index if "__" in c]
+        assert set(got) == set(trend_cols)
+        for col in trend_cols:
+            assert got[col] == pytest.approx(float(expected[col]), abs=1e-9), col
+
+    def test_encode_row_matches_codec_transform(self, service, history):
+        import pandas as pd
+
+        h = service._prepare_history(history["C00005"])
+        feats = service.bundle["codec"].transform(features.add_trend_features(h))
+        raw_row = h.iloc[-1].to_dict()
+        raw_row.update(features.last_trend_row(h))
+        expected = []
+        for col in service._booster_cols:
+            column = feats[col]
+            if isinstance(column.dtype, pd.CategoricalDtype):
+                code = float(column.cat.codes.iloc[-1])
+                expected.append(np.nan if code < 0 else code)
+            else:
+                expected.append(float(column.iloc[-1]))
+        got = service.bundle["codec"].encode_row(raw_row, service._booster_cols)[0]
+        assert np.allclose(got, np.array(expected), rtol=0, atol=1e-9, equal_nan=True)
+
+        unknown = dict(raw_row, shock_type="never_seen")
+        encoded = service.bundle["codec"].encode_row(unknown, service._booster_cols)[0]
+        shock_pos = service._booster_cols.index("shock_type")
+        assert np.isnan(encoded[shock_pos])
+
+    def test_build_last_window_matches_build_windows(self, service, history):
+        scaler = service.bundle["scaler"]
+        seq_len = service.bundle["seq_len"]
+        for weeks in (1, 6, 12):
+            h = service._prepare_history(history["C00005"].iloc[:weeks])
+            batch_x, batch_m, _, _ = features.build_windows(h, scaler, seq_len)
+            x, m = features.build_last_window(h, scaler, seq_len)
+            assert np.array_equal(x, batch_x[-1])
+            assert np.array_equal(m, batch_m[-1])
+
+
 class TestScoreResultContract:
     def test_full_score_result(self, service, history):
         res = service.score_from_history(history["C00005"])

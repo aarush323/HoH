@@ -137,6 +137,25 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
   guard forbidding API runtime probing (`ADR-0008`).
 - Verification: full suite `289 passed`; `git diff --check` clean.
 
+### Batch 008 — EWS serving fast paths (`PERF-001`)
+- Added serving-only fast paths in `src.ml.ews.features` while keeping the
+  canonical training batch implementation (`add_trend_features`,
+  `CategoryCodec.transform`, `SeqScaler.transform`, `build_windows`) intact:
+  - `last_trend_row` computes only the final week's causal trend features.
+  - `CategoryCodec.encode_row` produces the exact numeric category-code row
+    LightGBM consumes (unknown levels -> `NaN`).
+  - `SeqScaler.transform_array` and `build_last_window` build only the
+    left-padded causal sequence window ending at the latest week.
+- `ScorerService.score_raw` uses those fast paths directly and passes the
+  numeric row to LightGBM; `_prepare_history` skips redundant sorts, casts,
+  and categorical rewrites when input is already canonical.
+- Added parity tests against the batch implementations
+  (`TestServingFastPathParity`). Measured p50/p95 latency on sample customers:
+  - `score_raw(explain_seq=False)`: ~16.0 ms -> ~4.5 ms p50.
+  - `score_raw(explain_seq=True)`: ~20.0 ms -> ~8.5 ms p50.
+  - `simulate_relief`: ~33.3 ms -> ~10.1 ms p50.
+- Verification: full suite `292 passed`; `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
 1. Continue performance/latency hardening across API hot paths, storage, ML

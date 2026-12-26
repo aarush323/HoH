@@ -31,6 +31,40 @@ def add_trend_features(df: pd.DataFrame) -> pd.DataFrame:
     return pd.concat([df, pd.DataFrame(new, index=df.index)], axis=1)
 
 
+def last_trend_row(df: pd.DataFrame) -> dict[str, float]:
+    """Trend features for the final row of a single-customer frame.
+
+    Serving only needs the newest week's tabular features; computing every
+    row's rolling/window aggregates would add avoidable pandas overhead.
+    """
+    ids = df[C.ID].to_numpy()
+    if len(ids) > 1 and np.any(ids != ids[-1]):
+        df = df[ids == ids[-1]]
+    if len(df) > 1 and np.any(df[C.WEEK_IDX].to_numpy()[1:] < df[C.WEEK_IDX].to_numpy()[:-1]):
+        df = df.sort_values(C.WEEK_IDX, kind="stable")
+
+    values = df[C.TREND_COLS].to_numpy(dtype=float)
+    last = values[-1]
+    first = values[0]
+    prev = values[-2] if len(values) > 1 else last
+    rm3 = values[-3:].mean(axis=0)
+    ewm = first.copy()
+    for row in values[1:]:
+        ewm = 0.5 * ewm + 0.5 * row
+    max_sofar = values.max(axis=0)
+
+    out: dict[str, float] = {}
+    for i, col in enumerate(C.TREND_COLS):
+        out[f"{col}__d1"] = float(last[i] - prev[i]) if len(values) > 1 else 0.0
+        out[f"{col}__rm3"] = float(rm3[i])
+        out[f"{col}__ewm"] = float(ewm[i])
+        out[f"{col}__vs_first"] = float(last[i] - first[i])
+        out[f"{col}__max_sofar"] = float(max_sofar[i])
+    out["emi_bounced__cum"] = float(df["emi_bounced_flag"].sum())
+    out["shock__cum"] = float(df["external_shock_flag"].sum())
+    return out
+
+
 def _add_trend_single(df: pd.DataFrame) -> pd.DataFrame:
     """`add_trend_features` for exactly one customer (same math, no groupby).
 
@@ -82,6 +116,28 @@ class CategoryCodec:
             df[c] = pd.Categorical(df[c].astype(str), categories=self.levels[c])
         return df
 
+    def encode_row(self, row, cols):
+        """Encode one row into the numeric matrix LightGBM consumes.
+
+        Category strings map to the same positional codes as ``transform`` and
+        unknown levels become ``NaN`` (matching pandas Categorical codes).
+        """
+        vector = np.empty((1, len(cols)), dtype=np.float64)
+        for i, c in enumerate(cols):
+            if c in self.levels:
+                levels = self.levels[c]
+                value = str(row.get(c))
+                try:
+                    vector[0, i] = float(levels.index(value))
+                except ValueError:
+                    vector[0, i] = np.nan
+            else:
+                try:
+                    vector[0, i] = float(row.get(c, np.nan))
+                except (TypeError, ValueError):
+                    vector[0, i] = np.nan
+        return vector
+
 
 # ------------------------------------------------------------- sequential ---
 class SeqScaler:
@@ -102,8 +158,32 @@ class SeqScaler:
         self.std_ = X.std(0) + 1e-6
         return self
 
+    def transform_array(self, values):
+        return (self._pre(values) - self.mean_) / self.std_
+
     def transform(self, df):
-        return (self._pre(df[self.cols].to_numpy()) - self.mean_) / self.std_
+        return self.transform_array(df[self.cols].to_numpy())
+
+
+def build_last_window(df: pd.DataFrame, scaler: SeqScaler, seq_len: int = C.SEQ_LEN):
+    """Left-padded causal window ending at the final row of ``df``.
+
+    Equivalent to the last row of :func:`build_windows` without materialising
+    the windows for every earlier training/serving row.
+    """
+    ids = df[C.ID].to_numpy()
+    if len(ids) > 1 and np.any(ids != ids[-1]):
+        df = df[ids == ids[-1]]
+    if len(df) > 1 and np.any(df[C.WEEK_IDX].to_numpy()[1:] < df[C.WEEK_IDX].to_numpy()[:-1]):
+        df = df.sort_values(C.WEEK_IDX, kind="stable")
+    values = scaler.transform_array(df[scaler.cols].to_numpy())
+    width = values.shape[1]
+    length = min(len(values), seq_len)
+    x = np.zeros((seq_len, width), dtype=np.float32)
+    m = np.zeros(seq_len, dtype=np.float32)
+    x[seq_len - length:] = values[-length:]
+    m[seq_len - length:] = 1.0
+    return x, m
 
 
 def build_windows(df: pd.DataFrame, scaler: SeqScaler, seq_len: int = C.SEQ_LEN):

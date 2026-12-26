@@ -201,12 +201,30 @@ class ScorerService:
                 if not pd.api.types.is_datetime64_any_dtype(df[C.WEEK]):
                     df[C.WEEK] = pd.to_datetime(df[C.WEEK])
                 df = df.sort_values([C.ID, C.WEEK], kind="stable")
-            df[C.WEEK_IDX] = df.groupby(C.ID, sort=False).cumcount()
-        df[C.WEEK_IDX] = df[C.WEEK_IDX].astype(int)
-        df = df.sort_values([C.ID, C.WEEK_IDX], kind="stable")
+            if df[C.ID].nunique() == 1:
+                df[C.WEEK_IDX] = np.arange(len(df), dtype=int)
+            else:
+                df[C.WEEK_IDX] = df.groupby(C.ID, sort=False).cumcount()
+        if not pd.api.types.is_integer_dtype(df[C.WEEK_IDX].dtype):
+            df[C.WEEK_IDX] = df[C.WEEK_IDX].astype(int)
+        if len(df) > 1:
+            ids = df[C.ID].tolist()
+            weeks = df[C.WEEK_IDX].tolist()
+            if any(
+                ids[i] > ids[i + 1]
+                or (ids[i] == ids[i + 1] and weeks[i] > weeks[i + 1])
+                for i in range(len(ids) - 1)
+            ):
+                df = df.sort_values([C.ID, C.WEEK_IDX], kind="stable")
         for c in C.CAT_COLS:
             if c in df.columns:
-                df[c] = df[c].fillna("none").astype(str)
+                col = df[c]
+                if (
+                    col.dtype == object
+                    or not pd.api.types.is_string_dtype(col)
+                    or col.isna().any()
+                ):
+                    df[c] = col.fillna("none").astype(str)
         if "weeks_to_emi_due" not in df.columns or "emi_offset" not in df.columns:
             ews_data.add_emi_schedule(df)
         missing = sorted(
@@ -297,8 +315,10 @@ class ScorerService:
               "ending_week": str(week), "chronological": True})
 
         # 3. Feature engineering (causal trends) --------------------------
-        feats = b["codec"].transform(features.add_trend_features(hist))
-        row = feats.iloc[[-1]]
+        last_features = features.last_trend_row(hist)
+        raw_row = cur.to_dict()
+        raw_row.update(last_features)
+        row_values = b["codec"].encode_row(raw_row, self._booster_cols)
         step(ScoringStage.CAUSAL_TRENDS, STAGE_TITLES[ScoringStage.CAUSAL_TRENDS],
              {"tabular_features": len(b["tab_cols"]), "sequence_features": len(b["seq_cols"]),
               "trend_cols": len(C.TREND_COLS), "causal_only": True})
@@ -319,12 +339,9 @@ class ScorerService:
         # 5. LightGBM + exact TreeSHAP ------------------------------------
         # One pred_contrib pass yields the raw margin (sum of SHAP + bias);
         # sigmoid of it IS the LightGBM probability (verified against predict()).
-        X = row[self._booster_cols]
-        contrib = self.booster.predict(X, pred_contrib=True, num_threads=1)[0]
+        contrib = self.booster.predict(row_values, pred_contrib=True, num_threads=1)[0]
         margin = float(contrib.sum())
         p_lgb = float(1.0 / (1.0 + np.exp(-margin)))
-        raw_row = cur.to_dict()
-        raw_row.update({c: row[c].iloc[0] for c in b["tab_cols"] if c not in raw_row})
         lgb_f, bias = explain.lgb_factors(contrib, b["tab_cols"], raw_row)
         step(ScoringStage.LIGHTGBM, STAGE_TITLES[ScoringStage.LIGHTGBM],
              {"probability": round(p_lgb, 4), "log_odds": round(float(contrib.sum()), 4),
@@ -335,8 +352,7 @@ class ScorerService:
                               for f in lgb_f[:5]]})
 
         # 6. Causal sequence window ---------------------------------------
-        Xw, Mw, _, _ = features.build_windows(hist, b["scaler"], b["seq_len"])
-        x, m = Xw[-1], Mw[-1]
+        x, m = features.build_last_window(hist, b["scaler"], b["seq_len"])
         n_real = int(m.sum())
         week_numbers = list(range(w - n_real + 2, w + 2))
         step(ScoringStage.SEQUENCE_WINDOW, STAGE_TITLES[ScoringStage.SEQUENCE_WINDOW],
