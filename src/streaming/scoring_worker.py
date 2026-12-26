@@ -362,8 +362,8 @@ def build_scoring_worker(
     from .wiring import (
         CassandraFeatureStoreAdapter,
         PostgresScorePersistence,
-        RedisEventPublisher,
         resolve_cassandra_store,
+        resolve_publisher,
         resolve_scorer,
     )
 
@@ -375,7 +375,7 @@ def build_scoring_worker(
     predictions = overrides.pop("predictions", None) or PostgresScorePersistence()
     publisher = overrides.pop("publisher", None)
     if publisher is None:
-        publisher = RedisEventPublisher(settings)
+        publisher = resolve_publisher()
     return ScoringWorker(
         settings=settings,
         feature_store=feature_store,

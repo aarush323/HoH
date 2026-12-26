@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.storage.postgres.tables import customers
 
 # Columns a TelemetryRecord46 can populate on the profile snapshot.
-_PROFILE_COLUMNS = (
+PROFILE_COLUMNS = (
     "full_name",
     "phone_e164",
     "email",
@@ -27,7 +27,12 @@ _PROFILE_COLUMNS = (
     "emi_to_income_ratio",
 )
 
-_FLAG_COLUMNS = ("fraud_flag", "legal_npa_flag", "existing_restructuring", "kyc_lapsed")
+COMPLIANCE_FLAG_COLUMNS = (
+    "fraud_flag",
+    "legal_npa_flag",
+    "existing_restructuring",
+    "kyc_lapsed",
+)
 
 _RISK_COLUMNS = ("latest_week", "latest_risk_score", "latest_risk_tier", "latest_shock_type")
 
@@ -62,10 +67,10 @@ async def upsert_from_telemetry(
     risk = risk or {}
 
     values: dict[str, Any] = {"customer_id": str(customer_id)}
-    for col in _PROFILE_COLUMNS:
+    for col in PROFILE_COLUMNS:
         if profile.get(col) is not None:
             values[col] = profile[col]
-    for col in _FLAG_COLUMNS:
+    for col in COMPLIANCE_FLAG_COLUMNS:
         if col in profile and profile[col] is not None:
             values[col] = bool(profile[col])
 
@@ -92,7 +97,7 @@ async def upsert_from_telemetry(
         index_elements=[customers.c.customer_id],
         # Profile fields refresh unconditionally; risk fields only move forward.
         set_={
-            **{k: v for k, v in values.items() if k in _PROFILE_COLUMNS or k in _FLAG_COLUMNS},
+            **{k: v for k, v in values.items() if k in PROFILE_COLUMNS or k in COMPLIANCE_FLAG_COLUMNS},
             "updated_at": func.now(),
             **{col: stmt.excluded[col] for col in latest_set},
         },

@@ -264,8 +264,8 @@ def build_dispatch_worker(
     """Compose the production worker from canonical adapters."""
     from .wiring import (
         PostgresInterventionWriter,
-        RedisEventPublisher,
         resolve_executors,
+        resolve_publisher,
     )
 
     settings = settings or get_settings()
@@ -273,7 +273,7 @@ def build_dispatch_worker(
     executors = overrides.pop("executors", None) or resolve_executors()
     publisher = overrides.pop("publisher", None)
     if publisher is None:
-        publisher = RedisEventPublisher(settings)
+        publisher = resolve_publisher()
     return DispatchWorker(
         settings=settings,
         interventions=interventions,

@@ -14,6 +14,7 @@ Priority: P0 highest architectural entropy, P1 next, P2 polish.
 | ARCH-001 | P0 | Enforcement | Add AST architecture tests: layer directions, no cycles, forbidden legacy dirs | done |
 | CFG-001 | P1 | Config | Reconcile `.env.example`, `docker-compose.yml`, and core Settings field names | done |
 | PERF-001 | P1 | ML serving | Add measured EWS serving fast paths with batch-parity tests | done |
+| STR-003 | P1 | Streaming adapters | Replace reflection/alias probing with direct canonical contracts and explicit transactions | done |
 | ERR-001 | P1 | Reliability | Replace broad `import_optional`/`except Exception` masking with explicit startup errors | pending |
 | OBS-001 | P1 | Observability | Ensure one correlation/logging/metrics path and structured context propagation | in_progress |
 | DB-001 | P1 | Storage | Verify repo async/session ownership and transaction boundaries; remove fallback paths | pending |

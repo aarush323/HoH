@@ -436,3 +436,40 @@ def test_api_collaborators_use_canonical_contracts_without_runtime_probing() -> 
             if token in text:
                 violations.append(f"{relative} contains {token}")
     assert not violations, "\n".join(violations)
+
+
+def test_streaming_wiring_uses_canonical_contracts_without_runtime_probing() -> None:
+    forbidden = (
+        "importlib",
+        "inspect",
+        "_import_optional",
+        "def _import(",
+        "_first_attr",
+        "_find_callable",
+        "_signature",
+        "_accepts_var_kwargs",
+        "_adapted_kwargs",
+        "def _invoke(",
+        "def _method(",
+        "await_maybe",
+        "call_with_supported_kwargs",
+        "_EXECUTOR_CANDIDATES",
+        "_CUSTOMER_MODULE",
+        "_INTERVENTION_MODULE",
+        "_PREDICTION_MODULE",
+        "ScorerAdapter",
+        "RedisEventPublisher",
+    )
+    paths = [
+        SRC / "streaming" / "wiring.py",
+        SRC / "streaming" / "scoring_worker.py",
+        SRC / "streaming" / "agent_worker.py",
+        SRC / "streaming" / "dispatch_worker.py",
+    ]
+    violations = []
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        for token in forbidden:
+            if token in text:
+                violations.append(f"{path.relative_to(ROOT)} contains {token}")
+    assert not violations, "\n".join(violations)

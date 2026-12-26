@@ -415,8 +415,8 @@ def build_agent_worker(
     from .wiring import (
         PostgresComplianceReader,
         PostgresInterventionWriter,
-        RedisEventPublisher,
         resolve_policy,
+        resolve_publisher,
         resolve_workflow,
     )
 
@@ -427,7 +427,7 @@ def build_agent_worker(
     interventions = overrides.pop("interventions", None) or PostgresInterventionWriter()
     publisher = overrides.pop("publisher", None)
     if publisher is None:
-        publisher = RedisEventPublisher(settings)
+        publisher = resolve_publisher()
     return AgentWorker(
         settings=settings,
         compliance=compliance,

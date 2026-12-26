@@ -156,6 +156,27 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
   - `simulate_relief`: ~33.3 ms -> ~10.1 ms p50.
 - Verification: full suite `292 passed`; `git diff --check` clean.
 
+### Batch 009 — Canonical streaming adapters (`STR-003`)
+- Rewrote `src/streaming/wiring.py` to call canonical contracts directly and
+  deleted runtime module/attribute/signature probing (`_import`,
+  `_import_optional`, `_first_attr`, `_find_callable`, `_signature`,
+  `_accepts_var_kwargs`, `_adapted_kwargs`, `_invoke`, Cassandra alias `_method`).
+- Deleted `ScorerAdapter` (`ScorerService` satisfies `Scorer` directly) and
+  `RedisEventPublisher`; added `resolve_publisher()` over the canonical lazy
+  `RedisClient` singleton and migrated all worker builders to it.
+- Made adapter transaction ownership explicit: writes pass `commit=False` and
+  commit once after success; `begin_dispatch` now resolves the channel
+  recipient inside the claimed transaction before commit; `get_compliance_flags`
+  uses the dedicated repository accessor.
+- Exported customers repo `PROFILE_COLUMNS` and `COMPLIANCE_FLAG_COLUMNS` as
+  the single source of truth consumed by wiring.
+- Added wiring contract tests for persistence/compliance/interventions
+  transaction boundaries, dispatch duplicate/not-approved paths, agentic repo
+  commits, Cassandra record copy/defaulting, and publisher singleton; added an
+  architecture guard forbidding reflection/probing tokens in wiring and worker
+  builders.
+- Verification: full suite `300 passed`; `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
 1. Continue performance/latency hardening across API hot paths, storage, ML
