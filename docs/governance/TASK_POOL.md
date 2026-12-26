@@ -24,4 +24,9 @@ Priority: P0 highest architectural entropy, P1 next, P2 polish.
 | API-004 | P1 | Storage latency | Batch/concurrent dashboard snapshot and watchlist queries without changing contracts | done |
 | TEST-001 | P1 | Testing | Canonical test fixtures for settings/app/worker composition | done |
 | DOC-001 | P2 | Docs | Align docs/LLD deep-module target with final migrated structure | done |
+| AUTH-001 | P1 | Auth | Canonical password module with legacy-compatible verify and async offload | done |
+| AGENT-001 | P1 | Agentic | Stateless toolkit and per-case history prefetch; remove domain What-If duplicates | done |
+| PERF-002 | P2 | API latency | Offload model-report and replay CSV blocking reads off the event loop | done |
+| FE-002 | P1 | Frontend | Voice token policy, decode race, Customer360 baseline, shared labels/formatting, dead assets | pending |
+| OPS-001 | P1 | Deployment | Restart policies, stop grace, worker healthchecks, env evaluation, LOADLINE alignment | pending |
 | PEND-001 | blocked | Config | Remove legacy env aliases after confirming deployment callers | pending confirmation |

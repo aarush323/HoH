@@ -238,6 +238,148 @@ def test_verify_password_supports_direct_bcrypt() -> None:
     assert verify_password("wrong", hashed) is False
 
 
+def test_canonical_password_module_and_auth_reexports() -> None:
+    from src.api import auth as auth_module
+    from src.core import passwords
+
+    hashed = passwords.hash_password("correct horse battery staple")
+    assert hashed.startswith("pbkdf2_sha256$260000$")
+    assert passwords.verify_password("correct horse battery staple", hashed) is True
+    assert passwords.verify_password("wrong", hashed) is False
+    assert passwords.verify_password("", hashed) is False
+    assert passwords.verify_password("password", None) is False
+    assert passwords.verify_password("password", "malformed") is False
+    assert auth_module.hash_password is passwords.hash_password
+    assert auth_module.verify_password is passwords.verify_password
+
+
+def test_password_and_file_reads_offload_blocking_io(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    import src.api.events as api_events
+    import src.api.replay as replay_module
+    import src.storage.postgres.repos.users as users_repo
+    from src.api.replay import ReplayController
+    from src.api.routes import dashboard as dashboard_routes
+
+    main_thread = threading.get_ident()
+    hash_threads: list[int] = []
+    verify_threads: list[int] = []
+    report_threads: list[int] = []
+    replay_threads: list[int] = []
+
+    class _Result:
+        def __init__(self, row: dict[str, Any]) -> None:
+            self._row = row
+
+        def mappings(self) -> Any:
+            return SimpleNamespace(
+                one=lambda: self._row,
+                first=lambda: self._row,
+                all=lambda: [self._row],
+            )
+
+    class _Session:
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            self._rows = list(rows)
+
+        async def execute(self, *_args: Any, **_kwargs: Any) -> _Result:
+            return _Result(self._rows.pop(0))
+
+        async def commit(self) -> None:
+            return None
+
+    user_row = {
+        "id": "user-1",
+        "email": "a@b.test",
+        "password_hash": "stored-hash",
+        "is_active": True,
+        "role": "ANALYST",
+        "full_name": None,
+    }
+    monkeypatch.setattr(
+        users_repo,
+        "hash_password",
+        lambda password: (hash_threads.append(threading.get_ident()), f"hash:{password}")[1],
+    )
+    monkeypatch.setattr(
+        users_repo,
+        "verify_password",
+        lambda password, stored: (
+            verify_threads.append(threading.get_ident()),
+            password == "pw" and stored == "stored-hash",
+        )[1],
+    )
+
+    async def rbac_scenario() -> None:
+        created = await users_repo.create_user(
+            _Session([{**user_row, "password_hash": "hash:pw"}]),
+            "a@b.test",
+            "pw",
+            "ANALYST",
+        )
+        assert created["password_hash"] == "hash:pw"
+        authenticated = await users_repo.authenticate(
+            _Session([user_row]), "a@b.test", "pw"
+        )
+        assert authenticated is not None and authenticated["id"] == "user-1"
+        updated = await users_repo.update_user(
+            _Session([{**user_row, "full_name": "New Name"}]),
+            "user-1",
+            {"full_name": "New Name", "password": "newpw"},
+        )
+        assert updated["full_name"] == "New Name"
+
+    asyncio.run(rbac_scenario())
+    assert len(hash_threads) == 2 and all(t != main_thread for t in hash_threads)
+    assert verify_threads and verify_threads[0] != main_thread
+
+    def fake_report(path: Any) -> dict[str, Any]:
+        report_threads.append(threading.get_ident())
+        return {"ok": True, "path": str(path)}
+
+    monkeypatch.setattr(dashboard_routes, "_load_model_report", fake_report)
+    settings = Settings(_env_file=None, ews_report_path=str(tmp_path / "metrics.json"))
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(settings=settings))
+    )
+    report = asyncio.run(
+        dashboard_routes.model_report(request, principal=SimpleNamespace(role="ANALYST"))
+    )
+    assert report["ok"] is True
+    assert report_threads and report_threads[0] != main_thread
+
+    controller = ReplayController(settings=Settings(_env_file=None))
+
+    def fake_load_rows(path: Any, *, limit: int, wanted: set[str]) -> list[tuple[str, dict[str, Any]]]:
+        replay_threads.append(threading.get_ident())
+        assert limit == 1
+        return [("C1", {"customer_id": "C1"})]
+
+    monkeypatch.setattr(controller, "_load_rows", fake_load_rows)
+    monkeypatch.setattr(
+        replay_module,
+        "telemetry_event",
+        lambda record, *, correlation_id: SimpleNamespace(
+            record=record,
+            correlation_id=correlation_id,
+            event_type="telemetry",
+        ),
+    )
+    published: list[tuple[str, str | None]] = []
+
+    async def fake_publish(producer: Any, topic: str, event: Any, *, key=None, headers=None) -> bool:
+        published.append((topic, key))
+        return True
+
+    monkeypatch.setattr(api_events, "publish_json", fake_publish)
+    asyncio.run(
+        controller._csv_replay(object(), rate=1000.0, limit=1, customer_ids=None)
+    )
+    assert replay_threads and replay_threads[0] != main_thread
+    assert published == [(replay_module.TOPIC_TELEMETRY_RAW, "C1")]
+
+
 def test_sse_publish_dedupes_local_echo_and_emits_preformatted_frames() -> None:
     async def scenario() -> None:
         started = asyncio.Event()

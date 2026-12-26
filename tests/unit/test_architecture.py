@@ -905,3 +905,55 @@ def test_tests_use_canonical_settings_and_app_fixtures() -> None:
                     "create_app(..., initialize_services=True) is allowed outside support"
                 )
     assert not violations, "\n".join(violations)
+
+
+# ---------------------------------------------------------------------------
+# Batch 019: canonical passwords, stateless toolkit, one What-If contract,
+# async offload for blocking reads
+# ---------------------------------------------------------------------------
+def test_batch_019_keeps_single_owners_and_offloads_blocking_work() -> None:
+    canonical_passwords = SRC / "core" / "passwords.py"
+    assert canonical_passwords.exists()
+    for path in _runtime_paths():
+        if path == canonical_passwords:
+            continue
+        text = path.read_text(encoding="utf-8")
+        for token in ("pbkdf2_hmac", "CryptContext"):
+            assert token not in text, f"{path.relative_to(ROOT)} duplicates {token}"
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                modules = [node.module or ""]
+            else:
+                continue
+            for module in modules:
+                assert module.split(".")[0] not in {"bcrypt", "passlib"}, (
+                    f"{path.relative_to(ROOT)} duplicates password backend {module}"
+                )
+
+    auth = (SRC / "api" / "auth.py").read_text(encoding="utf-8")
+    assert "def hash_password(" not in auth
+    assert "def verify_password(" not in auth
+    assert "from ..core.passwords import hash_password, verify_password" in auth
+
+    users = (SRC / "storage" / "postgres" / "repos" / "users.py").read_text(encoding="utf-8")
+    assert users.count("await asyncio.to_thread") == 3
+
+    toolkit = (SRC / "agentic" / "tools.py").read_text(encoding="utf-8")
+    assert "_history_cache" not in toolkit
+
+    domain_schemas = (SRC / "domain" / "schemas.py").read_text(encoding="utf-8")
+    domain_init = (SRC / "domain" / "__init__.py").read_text(encoding="utf-8")
+    api_schemas = (SRC / "api" / "schemas.py").read_text(encoding="utf-8")
+    for token in ("WhatIfRequest", "WhatIfResponse", "WHATIF_FEATURE_NAMES"):
+        assert token not in domain_schemas
+        assert token not in domain_init
+    assert "class WhatIfRequest" in api_schemas
+    assert "class WhatIfResponse" in api_schemas
+
+    dashboard = (SRC / "api" / "routes" / "dashboard.py").read_text(encoding="utf-8")
+    assert "asyncio.to_thread(_load_model_report" in dashboard
+    replay = (SRC / "api" / "replay.py").read_text(encoding="utf-8")
+    assert "asyncio.to_thread(self._load_rows" in replay

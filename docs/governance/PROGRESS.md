@@ -402,6 +402,38 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
   hardening bullets to cite the actual guards and omit nonexistent Compose
   resource-limit claims.
 
+### Batch 019 — Canonical password owner, stateless agent toolkit, async read offload (`AUTH-001`, `AGENT-001`, `PERF-002`)
+- Added `src/core/passwords.py` as the single password implementation:
+  stdlib PBKDF2-SHA256 for new hashes plus backward-compatible verification for
+  existing passlib PBKDF2, direct bcrypt, passlib bcrypt/argon2 hashes.
+- `src/api/auth.py` now re-exports the canonical helpers (API callers unchanged);
+  `users` repo and migration RBAC seeding consume them. User create/update/
+  authenticate hash and verify via `asyncio.to_thread`; migration seed runs off
+  the event loop and salts each seeded account separately.
+- Removed mutable `AgenticToolkit._history_cache` shared across cases. The
+  strategist prefetches customer history once per case and passes it into all
+  What-If simulations via a keyword-only `history` argument; the LangChain tool
+  wrapper still exposes only `customer_id`/`method`. Prefetch failure logs once
+  and skips simulations instead of retrying per method.
+- Deleted unused duplicate `WhatIfRequest`, `WhatIfResponse`, and
+  `WHATIF_FEATURE_NAMES` from `src/domain/schemas.py`/`src/domain/__init__.py`;
+  `src/api/schemas.py` remains the single owner of the REST What-If contract.
+- Offloaded blocking reads off the API event loop: model report disk/JSON load
+  (`asyncio.to_thread`, preserving 404/corrupt-503 mapping) and replay CSV
+  loading (`_load_rows` in a worker thread, preserving filters/limit/errors).
+- Added behavioral tests for canonical password round-trip/re-exports, all
+  password and file-read offloads, stateless toolkit fetch-per-call, single
+  per-case history prefetch and failure behavior, and architecture guards for
+  single password implementation, no history cache, one What-If contract, and
+  offloaded reads (`ADR-0020`).
+- Independent review fixes applied: removed `history` from the exposed
+  LangChain tool schema, avoided per-method retry after history prefetch failure,
+  strengthened password architecture guards, and covered `update_user` offload.
+- Verification: targeted suites `70 passed`; full backend suite `354 passed`;
+  `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
-1. Remaining deferred item: pending legacy env alias retirement (`PEND-001`).
+1. Frontend voice token policy, `useVoiceSocket` decode race, Customer360 baseline, shared labels/formatting, dead assets.
+2. Deployment restart policies/graceful stop/worker healthchecks, Compose env evaluation, `docs/LOADLINE.md` alignment, pending eviction/resource decisions.
+3. Remaining deferred item: pending legacy env alias retirement (`PEND-001`).

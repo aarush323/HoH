@@ -107,7 +107,11 @@ class FakeScorer:
 
 
 class FakeHistoryRepo:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
     async def fetch_latest_window(self, customer_id, limit=12):
+        self.calls.append(customer_id)
         return [{"customer_id": customer_id, "week_idx": i} for i in range(limit)]
 
 
@@ -157,10 +161,10 @@ class RecordingProducer:
 
 
 def make_workflow(*, scorer=None, gateway=None, repo=None, producer=None,
-                  checkpointer=None, flags=None) -> AgenticCaseWorkflow:
+                  checkpointer=None, flags=None, history_repo=None) -> AgenticCaseWorkflow:
     toolkit = AgenticToolkit(
         scorer=scorer if scorer is not None else FakeScorer(),
-        history_repo=FakeHistoryRepo(),
+        history_repo=history_repo if history_repo is not None else FakeHistoryRepo(),
     )
     deps = WorkflowDeps(
         toolkit=toolkit,
@@ -503,6 +507,7 @@ async def test_toolkit_what_if_and_langchain_wrappers():
     tools = {t.name: t for t in toolkit.as_langchain_tools()}
     assert set(tools) == {"get_customer_history", "get_score_explanation",
                           "simulate_relief_what_if"}
+    assert set(tools["simulate_relief_what_if"].args) == {"customer_id", "method"}
     history = await tools["get_customer_history"].coroutine("CUST001")
     assert len(history) == 12
     what_if = await tools["simulate_relief_what_if"].coroutine("CUST001", "restructuring")
@@ -529,6 +534,56 @@ async def test_toolkit_supports_async_scorer_and_enum_methods():
         "risk_delta": pytest.approx(-0.3),
         "new_tier": "Medium",
     }
+
+
+async def test_toolkit_is_stateless_and_reads_history_per_call() -> None:
+    repo = FakeHistoryRepo()
+    histories: list[list[dict[str, Any]]] = []
+
+    class RecordingScorer:
+        def simulate_relief(self, history, method):
+            histories.append(list(history.to_dict("records")))
+            return (0.5, 0.25, -0.25, "Medium")
+
+    toolkit = AgenticToolkit(scorer=RecordingScorer(), history_repo=repo)
+    assert not hasattr(toolkit, "_history_cache")
+
+    await toolkit.simulate_relief_what_if("CUST001", "payment_holiday")
+    await toolkit.simulate_relief_what_if("CUST002", "restructuring")
+
+    assert repo.calls == ["CUST001", "CUST002"]
+    assert [rows[0]["customer_id"] for rows in histories] == ["CUST001", "CUST002"]
+
+
+async def test_strategist_prefetches_history_once_for_all_what_if_methods() -> None:
+    history_repo = FakeHistoryRepo()
+    scorer = FakeScorer()
+    workflow = make_workflow(scorer=scorer, history_repo=history_repo)
+
+    final = await workflow.run_case(case_payload())
+
+    assert len(scorer.calls) == len(final["eligible_methods"]) == 4
+    assert history_repo.calls == ["CUST001"]
+
+
+async def test_strategist_history_failure_is_fetched_once_and_skips_what_if() -> None:
+    class FailingHistoryRepo:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def fetch_latest_window(self, customer_id, limit=12):
+            self.calls += 1
+            raise RuntimeError("cassandra unavailable")
+
+    history_repo = FailingHistoryRepo()
+    scorer = FakeScorer()
+    workflow = make_workflow(scorer=scorer, history_repo=history_repo)
+
+    final = await workflow.run_case(case_payload())
+
+    assert history_repo.calls == 1
+    assert scorer.calls == []
+    assert final["counterfactual_results"] == []
 
 
 # ---------------------------------------------------------------------------

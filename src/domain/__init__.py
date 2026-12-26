@@ -76,7 +76,6 @@ from src.domain.schemas import (
     STATIC_COLUMNS,
     TELEMETRY_COLUMNS,
     TELEMETRY_NUMERIC_COLUMNS,
-    WHATIF_FEATURE_NAMES,
     Attribution,
     CaseBrief,
     ComplianceFlags,
@@ -87,8 +86,6 @@ from src.domain.schemas import (
     TelemetryRecord46,
     VoiceSummary,
     VoiceTurn,
-    WhatIfRequest,
-    WhatIfResponse,
 )
 
 __all__ = [
@@ -132,7 +129,6 @@ __all__ = [
     "SHOCK_COLUMNS",
     "LABEL_COLUMN",
     "NUMERIC_FEATURES",
-    "WHATIF_FEATURE_NAMES",
     "Attribution",
     "FiredRule",
     "StageTrace",
@@ -142,8 +138,6 @@ __all__ = [
     "CaseBrief",
     "VoiceTurn",
     "VoiceSummary",
-    "WhatIfRequest",
-    "WhatIfResponse",
     # events
     "KafkaEnvelope",
     "TelemetryEvent",

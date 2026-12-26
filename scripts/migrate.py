@@ -31,6 +31,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.core.config import get_settings  # noqa: E402
 from src.core.logging import configure_logging, get_logger  # noqa: E402
+from src.core.passwords import hash_password  # noqa: E402
 from src.domain.events import (  # noqa: E402
     TOPIC_DLQ,
     TOPIC_INTERVENTIONS,
@@ -340,12 +341,8 @@ async def setup_langgraph_checkpointer() -> bool:
 # ------------------------------------------------------------ 6. seed users
 
 def seed_rbac_users() -> None:
-    import bcrypt
     import psycopg
 
-    password_hash = bcrypt.hashpw(
-        SETTINGS.seed_dev_password.encode("utf-8"), bcrypt.gensalt()
-    ).decode("utf-8")
     conn = psycopg.connect(_pg_dsn(), connect_timeout=5)
     try:
         with conn:
@@ -357,7 +354,12 @@ def seed_rbac_users() -> None:
                         VALUES (%s, %s, %s, %s, TRUE)
                         ON CONFLICT (email) DO NOTHING
                         """,
-                        (email, password_hash, full_name, role),
+                        (
+                            email,
+                            hash_password(SETTINGS.seed_dev_password),
+                            full_name,
+                            role,
+                        ),
                     )
                 cur.execute("SELECT email, role FROM users ORDER BY email")
                 seeded = cur.fetchall()
@@ -383,7 +385,7 @@ async def main_async() -> int:
     await create_kafka_topics()
     await setup_langgraph_checkpointer()
     if SETTINGS.seed_demo_users:
-        seed_rbac_users()
+        await asyncio.to_thread(seed_rbac_users)
     else:
         log.info("rbac_seed_skipped")
 

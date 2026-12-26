@@ -17,7 +17,7 @@ ScorerService protocol expected (LLD §5.1):
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Optional
 
 import pandas as pd
@@ -79,14 +79,13 @@ def _normalize_relief_result(raw: Any, method: str) -> dict[str, Any]:
 
 @dataclass
 class AgenticToolkit:
-    """Read-only tool bundle over the EWS scorer and storage repositories."""
+    """Stateless read-only tool bundle over the EWS scorer and storage repositories."""
 
     scorer: Any = None
     history_repo: Any = None
     predictions_repo: Any = None
     customers_repo: Any = None
     default_history_limit: int = 12
-    _history_cache: dict[str, Any] = field(default_factory=dict, repr=False)
 
     # ------------------------------------------------------------------
     # Tool 1: customer history (Cassandra DESC window, chronological ASC)
@@ -98,9 +97,7 @@ class AgenticToolkit:
             return []
         limit = limit or self.default_history_limit
         window = await self.history_repo.fetch_latest_window(customer_id, limit=limit)
-        rows = [dict(r) for r in (window or [])]
-        self._history_cache[customer_id] = rows
-        return rows
+        return [dict(r) for r in (window or [])]
 
     # ------------------------------------------------------------------
     # Tool 2: score explanation (model_predictions + SHAP / fired rules)
@@ -129,11 +126,12 @@ class AgenticToolkit:
     # ------------------------------------------------------------------
     # Tool 3: counterfactual relief What-If via the calibrated EWS ensemble
     # ------------------------------------------------------------------
-    async def simulate_relief_what_if(self, customer_id: str, method: Any) -> dict[str, Any]:
+    async def simulate_relief_what_if(
+        self, customer_id: str, method: Any, *, history: Any = None
+    ) -> dict[str, Any]:
         if self.scorer is None:
             raise RuntimeError("AgenticToolkit.scorer is not configured")
         method_value = normalize_method(method)
-        history = self._history_cache.get(customer_id)
         if history is None:
             history = await self.get_customer_history(customer_id)
         history = _history_for_scorer(history, customer_id)
@@ -144,6 +142,9 @@ class AgenticToolkit:
     # LangChain tool wrappers (langgraph-compatible StructuredTools)
     # ------------------------------------------------------------------
     def as_langchain_tools(self) -> list[StructuredTool]:
+        async def _what_if_tool(customer_id: str, method: str) -> dict[str, Any]:
+            return await self.simulate_relief_what_if(customer_id, method)
+
         return [
             StructuredTool.from_function(
                 coroutine=self.get_customer_history,
@@ -162,7 +163,7 @@ class AgenticToolkit:
                 ),
             ),
             StructuredTool.from_function(
-                coroutine=self.simulate_relief_what_if,
+                coroutine=_what_if_tool,
                 name="simulate_relief_what_if",
                 description=(
                     "Counterfactual: re-score the customer's calibrated 4-week "

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any, Awaitable
@@ -75,6 +76,10 @@ def _metrics_path(settings: Settings) -> Path:
     return path if path.is_absolute() else Path.cwd() / path
 
 
+def _load_model_report(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 @router.get("/models/report")
 async def model_report(
     request: Request,
@@ -83,13 +88,13 @@ async def model_report(
     """Serve the trained EWS report (ROC/PR, calibration bins, ablations)."""
 
     path = _metrics_path(get_app_settings(request))
-    if not path.exists():
+    try:
+        return await asyncio.to_thread(_load_model_report, path)
+    except FileNotFoundError as exc:
         raise NotFound(
             "Model report has not been generated yet",
             detail={"path": str(path), "hint": "run scripts/train_ews.py"},
-        )
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        ) from exc
     except json.JSONDecodeError as exc:
         raise ServiceUnavailable(
             "Model report is corrupt", detail={"path": str(path), "error": str(exc)}

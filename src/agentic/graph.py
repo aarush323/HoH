@@ -341,18 +341,29 @@ def _make_strategist_node(deps: WorkflowDeps):
 
         results: list[dict[str, Any]] = []
         if deps.toolkit.scorer is not None:
-            for method in eligible:
-                try:
-                    result = await deps.toolkit.simulate_relief_what_if(
-                        state["customer_id"], method
-                    )
-                    results.append(result)
-                except Exception as exc:
-                    logger.warning(
-                        "strategist_what_if_failed",
-                        method=method,
-                        error=str(exc),
-                    )
+            history_ok = True
+            history: Any = None
+            try:
+                history = await deps.toolkit.get_customer_history(state["customer_id"])
+            except Exception as exc:
+                history_ok = False
+                logger.warning(
+                    "strategist_history_failed",
+                    error=str(exc),
+                )
+            if history_ok:
+                for method in eligible:
+                    try:
+                        result = await deps.toolkit.simulate_relief_what_if(
+                            state["customer_id"], method, history=history
+                        )
+                        results.append(result)
+                    except Exception as exc:
+                        logger.warning(
+                            "strategist_what_if_failed",
+                            method=method,
+                            error=str(exc),
+                        )
         else:
             logger.warning("strategist_scorer_missing")
 

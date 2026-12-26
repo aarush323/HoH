@@ -199,3 +199,23 @@ Known violations at baseline:
   and `/metrics` handling, hardened runtime image, and batched storage paths.
 - Pending `PEND-001` env-alias retirement remains explicitly marked pending
   confirmation in docs and task pool.
+
+
+## Batch 019 canonical auth/agentic/offload outcome (`AUTH-001`, `AGENT-001`, `PERF-002`)
+
+- `src/core/passwords.py` is the sole password hashing/verification owner
+  (PBKDF2-SHA256 new hashes; bcrypt/passlib/argon2 legacy verification), with
+  `src/api/auth.py` re-exporting for existing API callers. RBAC repos and the
+  migrator seed use it; blocking hash/verify/seed work runs via
+  `asyncio.to_thread`, and seeded accounts get distinct salts.
+- `AgenticToolkit` is stateless: the shared `_history_cache` is deleted, the
+  strategist fetches history once per case and reuses it across all What-If
+  simulations, and the LangChain tool schema exposes only customer/method.
+  Prefetch failures are logged once and skip simulations.
+- REST What-If schemas/constants live only in `src/api/schemas.py`; duplicate
+  domain contracts are deleted.
+- Model-report JSON reads and replay CSV loading run off the API event loop via
+  worker threads while preserving error mapping and filtering contracts.
+- Architecture guards enforce single password backend ownership, repo offloads,
+  no toolkit history cache, single What-If contract ownership, and offloaded
+  reads.

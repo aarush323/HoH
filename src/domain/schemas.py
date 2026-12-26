@@ -9,7 +9,9 @@ Contracts implemented here (LLD §2, §6):
   * Agentic/HITL contracts — :class:`CaseBrief`.
   * Voice contracts — :class:`VoiceTurn`, :class:`VoiceSummary`.
   * Policy inputs — :class:`ComplianceFlags`, :class:`PolicyRequest`.
-  * What-If contracts — :class:`WhatIfRequest`, :class:`WhatIfResponse`.
+
+The REST What-If request/response contract lives in ``src.api.schemas`` because
+it is an HTTP wire contract rather than a shared domain type.
 
 Every model is strict about unknown keys (``extra="forbid"``) so schema drift is
 a loud failure rather than a silently dropped feature.  Bounds are wide enough
@@ -61,7 +63,6 @@ __all__ = [
     "SHOCK_COLUMNS",
     "LABEL_COLUMN",
     "NUMERIC_FEATURES",
-    "WHATIF_FEATURE_NAMES",
     # Scoring contracts
     "Attribution",
     "FiredRule",
@@ -75,9 +76,6 @@ __all__ = [
     # Voice contracts
     "VoiceTurn",
     "VoiceSummary",
-    # What-If contracts
-    "WhatIfRequest",
-    "WhatIfResponse",
 ]
 
 
@@ -154,18 +152,6 @@ TELEMETRY_NUMERIC_COLUMNS: tuple[str, ...] = (
     "monthly_income_inr",
     "emi_amount_inr",
 ) + BEHAVIOURAL_NUMERIC_COLUMNS
-
-#: Feature levers a What-If request may override (numeric telemetry minus flags
-#: and target-encoded week indices).
-WHATIF_FEATURE_NAMES: frozenset[str] = (
-    frozenset(TELEMETRY_NUMERIC_COLUMNS)
-    - {
-        "paying_minimum_only_flag",
-        "emi_paid_flag",
-        "emi_bounced_flag",
-        "external_shock_flag",
-    }
-)
 
 #: Backwards/forwards compatible alias used by the ML wave.
 NUMERIC_FEATURES: tuple[str, ...] = TELEMETRY_NUMERIC_COLUMNS
@@ -632,85 +618,6 @@ class VoiceSummary(BaseModel):
         if self.turns_taken < len({turn.turn for turn in self.transcript}):
             raise ValueError("turns_taken cannot be lower than distinct transcript turns")
         return self
-
-
-# ---------------------------------------------------------------------------
-# What-If contracts (LLD §5.1)
-# ---------------------------------------------------------------------------
-
-
-class WhatIfRequest(BaseModel):
-    """Editable behavioural overrides for a live counterfactual re-score."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    overrides: dict[str, float] = Field(
-        default_factory=dict,
-        description="EWS feature -> replacement value. Unknown features are rejected.",
-    )
-    preset: InterventionMethod | None = Field(
-        default=None,
-        description="Optional relief preset expanded server-side by ScorerService.",
-    )
-    explain_seq: bool = Field(
-        default=True,
-        description="Include AttnGRU Integrated Gradients (disable for the <45ms path).",
-    )
-
-    @field_validator("overrides")
-    @classmethod
-    def _validate_overrides(cls, value: dict[str, float]) -> dict[str, float]:
-        unknown = sorted(set(value) - WHATIF_FEATURE_NAMES)
-        if unknown:
-            raise ValueError(
-                f"unknown or non-overridable feature(s): {', '.join(unknown)}"
-            )
-        for feature, number in value.items():
-            if number != number or number in (float("inf"), float("-inf")):
-                raise ValueError(f"override for {feature!r} must be a finite number")
-        return value
-
-    @model_validator(mode="after")
-    def _preset_must_be_relief_or_monitor(self) -> "WhatIfRequest":
-        if self.preset is InterventionMethod.RM_CALL:
-            raise ValueError("rm_call is a human contact, not a What-If relief preset")
-        return self
-
-
-class WhatIfResponse(BaseModel):
-    """Counterfactual result returned by ``POST /api/customers/{id}/score/what-if``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    customer_id: str = Field(min_length=1, max_length=32, pattern=_CUSTOMER_ID_PATTERN)
-    observation_week: date
-    risk_before: _Probability
-    risk_after: _Probability
-    risk_delta_pct: float | None = Field(
-        default=None,
-        description="Relative change in percent: (after-before)/before*100.",
-    )
-    tier_before: RiskTier
-    tier_after: RiskTier
-    applied_overrides: dict[str, float] = Field(default_factory=dict)
-    top_factors: list[Attribution] = Field(default_factory=list)
-    latency_ms: Annotated[float, Field(ge=0.0)] | None = None
-
-    @model_validator(mode="after")
-    def _fill_delta(self) -> "WhatIfResponse":
-        if self.risk_delta_pct is None:
-            if self.risk_before > 0:
-                self.risk_delta_pct = round(
-                    (self.risk_after - self.risk_before) / self.risk_before * 100.0, 4
-                )
-            else:
-                self.risk_delta_pct = 0.0 if self.risk_after == 0 else None
-        return self
-
-    @property
-    def improved(self) -> bool:
-        """True when the simulated intervention lowers calibrated risk."""
-        return self.risk_after < self.risk_before
 
 
 # ``PolicyRequest`` is declared with a forward reference to ``FiredRule`` (a

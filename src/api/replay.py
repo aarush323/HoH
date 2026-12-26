@@ -171,30 +171,41 @@ class ReplayController:
         customer_ids: Sequence[str] | None,
     ) -> None:
         path = self._dataset_path()
-        if not path.exists():
+        wanted = {str(cid) for cid in customer_ids or ()}
+        interval = 1.0 / max(rate, 0.001)
+        try:
+            rows = await asyncio.to_thread(self._load_rows, path, limit=limit, wanted=wanted)
+        except FileNotFoundError as exc:
             raise ServiceUnavailable(
                 "Replay dataset not available and scripts/replay_producer.py is missing",
                 detail={"dataset": str(path)},
-            )
-        wanted = {str(cid) for cid in customer_ids or ()}
-        interval = 1.0 / max(rate, 0.001)
+            ) from exc
         sent = 0
+        for customer_id, record in rows:
+            event = telemetry_event(record, correlation_id=f"replay-{customer_id}")
+            await self._publish(producer, event, customer_id)
+            sent += 1
+            self._processed = sent
+            await asyncio.sleep(interval)
+
+    @classmethod
+    def _load_rows(
+        cls, path: Path, *, limit: int, wanted: set[str]
+    ) -> list[tuple[str, dict[str, Any]]]:
+        rows: list[tuple[str, dict[str, Any]]] = []
         with path.open("r", encoding="utf-8", newline="") as handle:
             reader = csv.DictReader(handle)
             for row in reader:
-                if sent >= limit:
+                if len(rows) >= limit:
                     break
-                record = self._coerce_row(row)
+                record = cls._coerce_row(row)
                 customer_id = str(record.get("customer_id") or "")
                 if not customer_id:
                     continue
                 if wanted and customer_id not in wanted:
                     continue
-                event = telemetry_event(record, correlation_id=f"replay-{customer_id}")
-                await self._publish(producer, event, customer_id)
-                sent += 1
-                self._processed = sent
-                await asyncio.sleep(interval)
+                rows.append((customer_id, record))
+        return rows
 
     @staticmethod
     def _coerce_row(row: Mapping[str, str]) -> dict[str, Any]:

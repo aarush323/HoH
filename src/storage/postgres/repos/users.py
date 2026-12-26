@@ -1,38 +1,15 @@
-"""RBAC users + password hashing (bcrypt via passlib). LLD §4.1."""
+"""RBAC users backed by the canonical password helpers (LLD §4.1)."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import Any
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-try:  # bcrypt direct (passlib 1.9 is incompatible with bcrypt >= 4.1)
-    import bcrypt as _bcrypt
-
-    def hash_password(password: str) -> str:
-        return _bcrypt.hashpw(password.encode("utf-8"), _bcrypt.gensalt()).decode("utf-8")
-
-    def verify_password(password: str, password_hash: str) -> bool:
-        try:
-            return _bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
-        except Exception:  # noqa: BLE001 - malformed hash must not 500
-            return False
-
-except ImportError:  # pragma: no cover - fallback when bcrypt is unavailable
-    from passlib.context import CryptContext
-
-    _pwd = CryptContext(schemes=["bcrypt"], deprecated="auto")
-
-    def hash_password(password: str) -> str:
-        return _pwd.hash(password)
-
-    def verify_password(password: str, password_hash: str) -> bool:
-        try:
-            return _pwd.verify(password, password_hash)
-        except Exception:  # noqa: BLE001 - malformed hash must not 500
-            return False
+from src.core.passwords import hash_password, verify_password
 
 
 async def create_user(
@@ -47,12 +24,13 @@ async def create_user(
     """Insert a user (commit=True flushes immediately; pass False to batch)."""
     from src.storage.postgres.tables import users as users_table
 
+    password_hash = await asyncio.to_thread(hash_password, password)
     stmt = (
         users_table.insert()
         .values(
             id=user_id or uuid.uuid4(),
             email=email.strip().lower(),
-            password_hash=hash_password(password),
+            password_hash=password_hash,
             full_name=full_name,
             role=role,
             is_active=True,
@@ -98,7 +76,9 @@ async def update_user(session: AsyncSession, user_id: uuid.UUID, changes: dict,
     allowed = {"full_name", "role", "is_active"}
     values = {k: v for k, v in changes.items() if k in allowed}
     if "password" in changes:
-        values["password_hash"] = hash_password(changes["password"])
+        values["password_hash"] = await asyncio.to_thread(
+            hash_password, changes["password"]
+        )
     if not values:
         return await get_by_id(session, user_id)
     stmt = (
@@ -122,6 +102,8 @@ async def authenticate(session: AsyncSession, email: str, password: str) -> Any 
     user = await get_by_email(session, email)
     if user is None or not user["is_active"]:
         return None
-    if not verify_password(password, user["password_hash"]):
+    if not await asyncio.to_thread(
+        verify_password, password, user["password_hash"]
+    ):
         return None
     return user

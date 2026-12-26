@@ -31,6 +31,7 @@ HoH/
 │   │   ├── config.py                  # Sole Pydantic Settings/env reader (PG, Cassandra, Kafka, Redis, JWT, LLM, CORS, DEMO_MODE, hardening knobs)
 │   │   ├── logging.py                 # structlog JSON + correlation_id contextvar
 │   │   ├── metrics.py                 # Prometheus counters/histograms
+│   │   ├── passwords.py               # Canonical PBKDF2-SHA256 hashing + legacy bcrypt/passlib/argon2 verification
 │   │   └── utils.py                   # Pure shared coercers/json/time helpers used by adapters and tests
 │   ├── domain/
 │   │   ├── enums.py                   # RiskTier, Channel, InterventionStatus, StressType, InterventionMethod, Role
@@ -43,7 +44,7 @@ HoH/
 │   │   │   ├── tables.py              # SQLAlchemy Core table metadata for repos
 │   │   │   ├── migrations/            # Alembic env + 001_initial_schema.py, 002_voice_session_max_turns.py
 │   │   │   └── repos/
-│   │   │       ├── users.py           # RBAC users + password hashing
+│   │   │       ├── users.py           # RBAC users using canonical core password helpers (offloaded)
 │   │   │       ├── customers.py       # Customers + compliance flags + window-total paginated watchlist
 │   │   │       ├── predictions.py     # Model predictions + SHAP explanations (upsert by customer_id, observation_week)
 │   │   │       ├── interventions.py   # Unified atomic state machine + audit_events
@@ -75,7 +76,7 @@ HoH/
 │   │       └── sample_profiles.json   # Extracted fixture data (no 524-line Python literal)
 │   ├── agentic/
 │   │   ├── llm_gateway.py             # Structured output (Pydantic), retries, timeouts, Groq -> Cerebras -> Template fallback
-│   │   ├── tools.py                   # Read-only tools: get_customer_history, get_score_explanation, simulate_relief_what_if
+│   │   ├── tools.py                   # Stateless read-only tools: get_customer_history, get_score_explanation, simulate_relief_what_if
 │   │   ├── state.py                   # Typed CaseState (consistent snake_case)
 │   │   ├── graph.py                   # LangGraph + AsyncPostgresSaver checkpointer + native interrupt() HITL resume
 │   │   └── executors/
