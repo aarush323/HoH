@@ -1,0 +1,456 @@
+"""Hardening contracts for API rate limiting, auth, SSE, Kafka, and ML startup."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from types import SimpleNamespace
+from typing import Any
+
+import jwt
+import pytest
+from pydantic import ValidationError
+
+from src.api.adapters import TxnIntelligenceAdapter
+from src.api.auth import create_access_token, decode_token, verify_password
+from src.api.errors import Unauthorized
+from src.api.rate_limit import RateLimiter
+from src.api.sse import SSEHub
+from src.core.config import Settings
+from src.ml.service import ScorerService
+from src.storage.redis.client import RedisClient
+import src.ml.txn_intelligence as txn_intelligence
+import src.streaming.kafka_base as kafka_base
+
+
+def _settings(**overrides: Any) -> Settings:
+    base: dict[str, Any] = {
+        "environment": "test",
+        "demo_mode": False,
+        "seed_demo_users": False,
+        "rate_limit_enabled": True,
+        "rate_limit_default_per_minute": 2,
+        "rate_limit_auth_per_minute": 1,
+        "rate_limit_whatif_per_minute": 5,
+    }
+    base.update(overrides)
+    return Settings(_env_file=None, **base)
+
+
+class _Request:
+    def __init__(
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        host: str = "10.0.0.7",
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.method = method
+        self.url = SimpleNamespace(path=path)
+        self.client = SimpleNamespace(host=host)
+        self.headers = headers or {}
+
+
+def test_rate_limiter_local_scopes_identity_and_windows() -> None:
+    clock_now = [125.0]
+    settings = _settings()
+    limiter = RateLimiter(settings, clock=lambda: clock_now[0])
+    request = _Request("/api/customers")
+
+    first = asyncio.run(limiter.check(request))
+    assert first is not None
+    assert (first.allowed, first.limit, first.remaining, first.scope, first.backend) == (
+        True,
+        2,
+        1,
+        "default",
+        "local",
+    )
+    second = asyncio.run(limiter.check(request))
+    assert second is not None and second.allowed and second.remaining == 0
+    blocked = asyncio.run(limiter.check(request))
+    assert blocked is not None
+    assert not blocked.allowed
+    assert blocked.retry_after_seconds == 55
+    headers = blocked.headers(now=clock_now[0])
+    assert headers["X-RateLimit-Limit"] == "2"
+    assert headers["X-RateLimit-Remaining"] == "0"
+    assert headers["X-RateLimit-Reset"] == str(int(clock_now[0]) + 55)
+    assert headers["Retry-After"] == "55"
+
+    # A forged Authorization header cannot mint a fresh budget.
+    spoofed = _Request("/api/customers", headers={"authorization": "Bearer junk"})
+    assert not asyncio.run(limiter.check(spoofed)).allowed
+    # A verified second user behind the same NAT gets their own budget.
+    token_b = create_access_token("user-b", "b@bank.test", "ANALYST", settings=settings)
+    other_user = _Request(
+        "/api/customers", headers={"authorization": f"Bearer {token_b}"}
+    )
+    assert asyncio.run(limiter.check(other_user)).allowed
+    # Login budget stays peer-scoped even when a valid bearer token is attached.
+    auth_with_bearer = _Request(
+        "/api/auth/login",
+        method="POST",
+        host="10.0.0.8",
+        headers={"authorization": f"Bearer {token_b}"},
+    )
+    first_auth = asyncio.run(limiter.check(auth_with_bearer))
+    assert first_auth is not None and first_auth.allowed and first_auth.limit == 1
+    assert not asyncio.run(limiter.check(auth_with_bearer)).allowed
+    # Auth and What-If routes use their dedicated scopes/budgets.
+    auth_request = _Request("/api/auth/login", method="POST")
+    assert asyncio.run(limiter.check(auth_request)).limit == 1
+    assert not asyncio.run(limiter.check(auth_request)).allowed
+    whatif = _Request("/api/customers/C1/score/what-if", method="POST")
+    decision = asyncio.run(limiter.check(whatif))
+    assert decision is not None and decision.scope == "whatif" and decision.limit == 5
+
+    for path in ("/api/health", "/api/ready", "/metrics", "/api/docs", "/"):
+        assert asyncio.run(limiter.check(_Request(path))) is None
+    assert asyncio.run(limiter.check(_Request("/api/customers", method="OPTIONS"))) is None
+
+    disabled = RateLimiter(_settings(rate_limit_enabled=False))
+    assert asyncio.run(disabled.check(request)) is None
+
+
+def test_rate_limiter_local_fallback_is_strictly_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.api.rate_limit as rate_limit_module
+
+    monkeypatch.setattr(rate_limit_module, "_MAX_LOCAL_KEYS", 3)
+    limiter = RateLimiter(_settings(), clock=lambda: 125.0)
+    for index in range(10):
+        asyncio.run(
+            limiter.check(
+                _Request("/api/customers", host=f"10.0.0.{index}")
+            )
+        )
+    assert len(limiter._local_counts) <= 3
+
+
+def test_rate_limiter_prefers_redis_and_falls_back_locally() -> None:
+    async def scenario() -> RateLimiter:
+        class Redis:
+            def __init__(self) -> None:
+                self.keys: list[str] = []
+                self.fail = False
+
+            async def increment_window(self, key: str, window_seconds: int) -> tuple[int, int]:
+                self.keys.append(key)
+                if self.fail:
+                    raise RuntimeError("redis unavailable")
+                return 3, 17
+
+        redis = Redis()
+        limiter = RateLimiter(_settings(), clock=lambda: 1000.0)
+        decision = await limiter.check(_Request("/api/customers"), redis)
+        assert decision is not None
+        assert decision.backend == "redis"
+        assert not decision.allowed
+        assert decision.retry_after_seconds == 17
+        assert redis.keys[-1].startswith("rate_limit:default:16:")
+
+        redis.fail = True
+        fallback = await limiter.check(_Request("/api/customers"), redis)
+        assert fallback is not None
+        assert fallback.backend == "local"
+        assert fallback.allowed
+        return limiter
+
+    asyncio.run(scenario())
+
+
+def test_redis_increment_window_uses_atomic_script_and_clamps_window() -> None:
+    calls: list[tuple[Any, ...]] = []
+
+    class Core:
+        async def eval(self, *args: Any) -> list[int]:
+            calls.append(args)
+            return [4, 9]
+
+    client = object.__new__(RedisClient)
+    client._client = Core()
+    count, ttl = asyncio.run(client.increment_window("rate_limit:k", 0))
+    assert (count, ttl) == (4, 9)
+    script, numkeys, key, window = calls[0]
+    assert "INCR" in script and "EXPIRE" in script and "TTL" in script
+    assert (numkeys, key, window) == (1, "rate_limit:k", 1)
+
+
+def test_auth_honors_configured_algorithm_and_rs256_key_validation() -> None:
+    cryptography = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.rsa")
+    serialization = pytest.importorskip("cryptography.hazmat.primitives.serialization")
+    key = cryptography.generate_private_key(public_exponent=65537, key_size=2048)
+    private_pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("utf-8")
+    public_pem = key.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("utf-8")
+
+    rs256 = Settings(
+        _env_file=None, jwt_secret=private_pem, jwt_algorithm="RS256"
+    )
+    token = create_access_token("user-1", "a@b.test", "ANALYST", settings=rs256)
+    assert jwt.get_unverified_header(token)["alg"] == "RS256"
+    claims = decode_token(token, settings=rs256, expected_type="access")
+    assert claims["sub"] == "user-1" and claims["role"] == "ANALYST"
+
+    other_key = cryptography.generate_private_key(public_exponent=65537, key_size=2048)
+    other_pem = other_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("utf-8")
+    wrong = Settings(_env_file=None, jwt_secret=other_pem, jwt_algorithm="RS256")
+    with pytest.raises(Unauthorized):
+        decode_token(token, settings=wrong)
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, jwt_secret=public_pem, jwt_algorithm="RS256")
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            jwt_secret="not-a-private-key-but-long-enough",
+            jwt_algorithm="RS256",
+        )
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            jwt_secret="-----BEGIN PRIVATE KEY-----\nnot-base64\n-----END PRIVATE KEY-----",
+            jwt_algorithm="RS256",
+        )
+
+    hs512 = Settings(
+        _env_file=None,
+        jwt_secret="hs512-secret-value-long-enough",
+        jwt_algorithm="HS512",
+    )
+    hs_token = create_access_token("user-2", "c@d.test", "ADMIN", settings=hs512)
+    assert jwt.get_unverified_header(hs_token)["alg"] == "HS512"
+    assert decode_token(hs_token, settings=hs512)["sub"] == "user-2"
+    hs256 = Settings(
+        _env_file=None,
+        jwt_secret="hs512-secret-value-long-enough",
+        jwt_algorithm="HS256",
+    )
+    with pytest.raises(Unauthorized):
+        decode_token(hs_token, settings=hs256)
+
+
+def test_verify_password_supports_direct_bcrypt() -> None:
+    bcrypt = pytest.importorskip("bcrypt")
+    hashed = bcrypt.hashpw(b"correct horse", bcrypt.gensalt()).decode("utf-8")
+    assert verify_password("correct horse", hashed) is True
+    assert verify_password("wrong", hashed) is False
+
+
+def test_sse_publish_dedupes_local_echo_and_emits_preformatted_frames() -> None:
+    async def scenario() -> None:
+        started = asyncio.Event()
+        inbound: asyncio.Queue = asyncio.Queue()
+        published: list[str] = []
+
+        class PubSub:
+            async def listen(self):
+                while True:
+                    yield await inbound.get()
+
+        class Subscription:
+            async def __aenter__(self):
+                started.set()
+                return PubSub()
+
+            async def __aexit__(self, *_exc):
+                return False
+
+        class Redis:
+            def subscribe(self, _channel: str) -> Subscription:
+                return Subscription()
+
+            async def publish(self, _channel: str, payload: str) -> int:
+                published.append(payload)
+                # Simulate this subscriber receiving its own Redis echo.
+                await inbound.put({"type": "message", "data": payload})
+                return 1
+
+        hub = SSEHub(redis_client=Redis(), heartbeat_seconds=0.5)
+        first = hub.register()
+        second = hub.register()
+        assert await hub.start() is True
+        await asyncio.wait_for(started.wait(), timeout=1)
+
+        assert await hub.publish({"type": "risk_scored", "customer_id": "C-1"}) is True
+        await asyncio.sleep(0.05)
+        assert first.queue.qsize() == 1
+        assert second.queue.qsize() == 1
+        frame_a = await first.queue.get()
+        frame_b = await second.queue.get()
+        assert frame_a == frame_b
+        assert frame_a.startswith("data:")
+        assert json.loads(frame_a.removeprefix("data:").strip()) == {
+            "type": "risk_scored",
+            "customer_id": "C-1",
+        }
+        assert json.loads(published[0]) == {
+            "type": "risk_scored",
+            "customer_id": "C-1",
+        }
+
+        # A message from another publisher is delivered exactly once.
+        await inbound.put(
+            {
+                "type": "message",
+                "data": json.dumps({"type": "agent_update", "case_id": "case-3"}),
+            }
+        )
+        for _ in range(100):
+            if first.queue.qsize() == 1:
+                break
+            await asyncio.sleep(0.005)
+        foreign = await asyncio.wait_for(first.queue.get(), timeout=1)
+        assert json.loads(foreign.removeprefix("data:").strip()) == {
+            "type": "agent_update",
+            "case_id": "case-3",
+        }
+        await hub.stop()
+
+    asyncio.run(scenario())
+
+
+def test_kafka_settings_tune_producer_compression_and_consumer_fetching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    defaults = Settings(_env_file=None)
+    assert defaults.kafka_producer_compression == "gzip"
+    assert defaults.kafka_producer_compression_type == "gzip"
+    assert defaults.kafka_fetch_max_bytes == 52_428_800
+    assert defaults.kafka_max_partition_fetch_bytes == 1_048_576
+    assert defaults.kafka_fetch_max_wait_ms == 500
+    assert defaults.kafka_max_poll_interval_ms == 300_000
+    assert (
+        Settings(_env_file=None, kafka_producer_compression="none").kafka_producer_compression_type
+        is None
+    )
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, kafka_producer_compression="brotli")
+
+    producer_jobs: list[Any] = []
+
+    class FakeProducer:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.started = False
+            producer_jobs.append(self)
+
+        async def start(self) -> None:
+            self.started = True
+
+        async def stop(self) -> None:
+            self.started = False
+
+        async def flush(self) -> None:
+            return None
+
+    consumer_jobs: list[Any] = []
+
+    class FakeConsumer:
+        def __init__(self, *topics: str, **kwargs: Any) -> None:
+            self.topics = topics
+            self.kwargs = kwargs
+            consumer_jobs.append(self)
+
+    monkeypatch.setattr(kafka_base, "AIOKAFKA_AVAILABLE", True)
+    monkeypatch.setattr(kafka_base, "AIOKafkaProducer", FakeProducer)
+    monkeypatch.setattr(kafka_base, "AIOKafkaConsumer", FakeConsumer)
+
+    settings = Settings(
+        _env_file=None,
+        kafka_producer_compression="zstd",
+        kafka_session_timeout_ms=12_345,
+        kafka_max_poll_interval_ms=123_456,
+        kafka_fetch_max_bytes=2_000_000,
+        kafka_max_partition_fetch_bytes=500_000,
+        kafka_fetch_max_wait_ms=250,
+    )
+
+    async def scenario() -> None:
+        producer = kafka_base.IdempotentProducer(settings=settings)
+        await producer.start()
+        assert producer_jobs[0].kwargs["compression_type"] == "zstd"
+        await producer.stop()
+
+        class ProbeWorker(kafka_base.KafkaWorker):
+            name = "probe-worker"
+            topics = ("telemetry.weekly.raw",)
+            group_id = "probe-group"
+
+            async def handle(self, ctx: Any, value: Any) -> None:
+                return None
+
+        worker = ProbeWorker(settings=settings)
+        worker._build_consumer()
+
+    asyncio.run(scenario())
+    consumer = consumer_jobs[0]
+    assert consumer.topics == ("telemetry.weekly.raw",)
+    assert consumer.kwargs["session_timeout_ms"] == 12_345
+    assert consumer.kwargs["max_poll_interval_ms"] == 123_456
+    assert consumer.kwargs["fetch_max_bytes"] == 2_000_000
+    assert consumer.kwargs["max_partition_fetch_bytes"] == 500_000
+    assert consumer.kwargs["fetch_max_wait_ms"] == 250
+
+    # Disabling compression omits the aiokafka kwarg entirely.
+    async def no_compression() -> None:
+        producer = kafka_base.IdempotentProducer(
+            settings=Settings(_env_file=None, kafka_producer_compression="none")
+        )
+        await producer.start()
+        await producer.stop()
+
+    asyncio.run(no_compression())
+    assert "compression_type" not in producer_jobs[-1].kwargs
+
+
+def test_ews_warmup_uses_synthetic_batches_not_training_panel() -> None:
+    seq_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    booster_calls: list[tuple[tuple[int, ...], dict[str, Any]]] = []
+
+    class Seq:
+        def __call__(self, x: Any, mask: Any) -> None:
+            seq_calls.append((tuple(x.shape), tuple(mask.shape)))
+
+    class Booster:
+        def predict(self, x: Any, **kwargs: Any) -> None:
+            booster_calls.append((tuple(x.shape), kwargs))
+
+    service = object.__new__(ScorerService)
+    service.bundle = {"seq_len": 12, "seq_cols": ["a", "b", "c"]}
+    service.seq = Seq()
+    service.booster = Booster()
+    service._booster_cols = ["f1", "f2"]
+
+    service._warm_up()
+    assert seq_calls == [((1, 12, 3), (1, 12))]
+    assert booster_calls == [((1, 2), {"pred_contrib": True, "num_threads": 1})]
+
+
+def test_txn_intelligence_offloads_synchronous_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker_threads: list[int] = []
+
+    def fake_analyze(transactions: list[dict[str, Any]]) -> dict[str, Any]:
+        worker_threads.append(threading.get_ident())
+        return {"count": len(transactions)}
+
+    monkeypatch.setattr(txn_intelligence, "analyze_transactions", fake_analyze)
+    result = asyncio.run(
+        TxnIntelligenceAdapter().analyze_transactions([{"amount": 10}, {"amount": 20}])
+    )
+    assert result == {"count": 2}
+    assert worker_threads and worker_threads[0] != threading.get_ident()

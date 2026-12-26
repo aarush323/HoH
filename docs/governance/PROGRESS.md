@@ -256,10 +256,43 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
 - Verification: targeted observability/architecture/contract/Kafka suites
   `98 passed` after commit-boundary refinements; full suite `329 passed`; `git diff --check` clean.
 
+### Batch 013 — Production hardening, latency, and throughput (`HARD-001`)
+- Added canonical fixed-window HTTP rate limiting in `src/api/rate_limit.py`
+  with dedicated auth/default/what-if budgets, Redis atomic Lua window counters
+  (`RedisClient.increment_window`), strictly bounded local fallback, probe/docs
+  exemptions, standard `X-RateLimit-*`/`Retry-After` headers, canonical
+  `429 rate_limited` envelopes, CORS header exposure, and opaque correlation
+  preservation. Middleware order is correlation -> CORS -> rate limit -> routes.
+  Login/refresh budgets are peer-scoped; authenticated budgets use verified JWT
+  subjects so forged Authorization headers cannot mint fresh buckets.
+- Hardened authentication: JWT encode/decode honors configured
+  `JWT_ALGORITHM` (HS256/384/512, RS256 with validated PEM private key and
+  cached public-key verification), dev seed hash and passlib context are cached,
+  direct bcrypt verification avoids passlib overhead when available, and
+  production login/refresh/me fail closed with 503 on unavailable user
+  directories or 401 for deleted accounts while demo-mode behavior is preserved.
+- SSE optimizations: frames are serialized once per broadcast and queued
+  preformatted to all subscribers, local Redis echoes are deduplicated with a
+  bounded deque, `/api/stream` lazily starts the Redis subscriber hub, and the
+  per-request SSE gauge update was removed.
+- API latency: synchronous transaction-intelligence pipeline is offloaded via
+  `call_maybe_async`; customer detail gathers history and prediction reads
+  concurrently and customer journey gathers history/traces/interventions
+  concurrently while preserving degraded/read-only response semantics.
+- ML/Kafka throughput: EWS startup warmup uses synthetic tensors/boosters
+  instead of loading the training panel; Kafka producer compression and
+  consumer `fetch_max_bytes`/`max_partition_fetch_bytes`/`fetch_max_wait_ms`/
+  `max_poll_interval_ms`/`session_timeout_ms` are Settings-driven with canonical
+  `.env.example` keys and replay `--compression` support.
+- Added `tests/unit/test_hardening.py`, rate-limit/auth production integration
+  tests, and architecture guards for ML warmup, auth algorithm support, single
+  rate-limit middleware boundary, and Redis atomic window script (`ADR-0014`).
+- Independent review found and fixed spoofable header identity, unbounded local
+  fallback pruning, malformed RS256 PEM startup validation/500 handling, and
+  production deleted-user refresh/me fail-open behavior.
+- Verification: full suite `343 passed`; `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
-1. Continue performance/latency hardening across API hot paths, storage, ML
-   scoring, SSE/Redis backpressure, Kafka producer/worker settings, and
-   frontend loading/rendering.
-2. Continue reliability, observability, storage, frontend design tokens, and
-   canonical test fixture work.
+1. Continue frontend performance/design-system and state-flow hardening (`FE-001`), canonical test fixtures (`TEST-001`), and LLD alignment (`DOC-001`).
+2. Remaining deferred items: dashboard/watchlist query batching, API worker/proxy hardening, direct API port exposure, and pending legacy env alias retirement (`PEND-001`).

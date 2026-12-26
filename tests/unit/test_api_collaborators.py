@@ -218,6 +218,15 @@ def test_publish_json_sends_canonical_kafka_envelope() -> None:
     ]
 
 
+def _sse_frame_payload(frame: str) -> dict:
+    data_lines = [
+        line[len("data:"):].strip()
+        for line in frame.splitlines()
+        if line.startswith("data:")
+    ]
+    return json.loads("\n".join(data_lines))
+
+
 def test_sse_hub_uses_canonical_redis_subscribe_listen_publish() -> None:
     async def scenario():
         started = asyncio.Event()
@@ -266,10 +275,13 @@ def test_sse_hub_uses_canonical_redis_subscribe_listen_publish() -> None:
             }
         )
         received = await asyncio.wait_for(client.queue.get(), timeout=1)
-        assert received == {"type": "risk_scored", "customer_id": "C-1"}
+        assert _sse_frame_payload(received) == {
+            "type": "risk_scored",
+            "customer_id": "C-1",
+        }
         assert await hub.publish({"type": "local"}) is True
         local = await asyncio.wait_for(client.queue.get(), timeout=1)
-        assert local == {"type": "local"}
+        assert _sse_frame_payload(local) == {"type": "local"}
         await hub.stop()
         return redis, hub.channel
 

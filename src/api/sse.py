@@ -16,8 +16,11 @@ Design guarantees:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Mapping
 
@@ -66,19 +69,35 @@ def format_sse(payload: Any, event: str | None = None) -> str:
     return "\n".join(lines) + "\n\n"
 
 
-def _extract_payload(message: Any) -> Any | None:
-    """Normalise a redis pubsub message / raw frame into a JSON-able payload."""
-
+def _message_data(message: Any) -> Any:
     if message is None:
         return None
     if isinstance(message, Mapping):
         if message.get("type") in {"subscribe", "psubscribe", "unsubscribe"}:
             return None
-        data = message.get("data", message.get("payload"))
-    elif isinstance(message, (str, bytes, bytearray)):
-        data = message
-    else:
-        data = getattr(message, "data", None)
+        return message.get("data", message.get("payload"))
+    if isinstance(message, (str, bytes, bytearray)):
+        return message
+    return getattr(message, "data", None)
+
+
+def _data_text(data: Any) -> str | None:
+    if isinstance(data, (bytes, bytearray)):
+        data = data.decode("utf-8", "replace")
+    if not isinstance(data, str):
+        return None
+    text = data.strip()
+    return text or None
+
+
+def _fingerprint(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
+
+
+def _extract_payload(message: Any) -> Any | None:
+    """Normalise a redis pubsub message / raw frame into a JSON-able payload."""
+
+    data = _message_data(message)
     if isinstance(data, (bytes, bytearray)):
         data = data.decode("utf-8", "replace")
     if isinstance(data, str):
@@ -90,6 +109,12 @@ def _extract_payload(message: Any) -> Any | None:
         except json.JSONDecodeError:
             return text
     return jsonable(data) if data is not None else None
+
+
+def _frame_for(payload: Any) -> str:
+    if isinstance(payload, str) and payload.startswith(("data:", "event:", ":")):
+        return payload if payload.endswith("\n\n") else payload + "\n\n"
+    return format_sse(payload)
 
 
 class SSEHub:
@@ -112,6 +137,7 @@ class SSEHub:
         self._clients: set[SSEClient] = set()
         self._subscriber_task: asyncio.Task | None = None
         self._stopping = False
+        self._local_echoes: deque[tuple[str, float]] = deque(maxlen=256)
         self.published = 0
         self.dropped = 0
 
@@ -151,6 +177,7 @@ class SSEHub:
         for client in list(self._clients):
             self._close(client)
         self._clients.clear()
+        self._local_echoes.clear()
         set_sse_clients(0)
 
     # -- pub/sub -----------------------------------------------------------
@@ -162,6 +189,8 @@ class SSEHub:
                     async for message in pubsub.listen():
                         if self._stopping:
                             return
+                        if self._consume_local_echo(message):
+                            continue
                         payload = _extract_payload(message)
                         if payload is not None:
                             self.broadcast(payload)
@@ -207,12 +236,37 @@ class SSEHub:
         except asyncio.QueueFull:
             pass
 
+    def _remember_local_echo(self, message: str) -> None:
+        now = time.monotonic()
+        self._local_echoes.append((_fingerprint(message), now))
+
+    def _forget_local_echo(self, message: str) -> None:
+        target = _fingerprint(message)
+        for index, (fingerprint, _created) in enumerate(self._local_echoes):
+            if fingerprint == target:
+                del self._local_echoes[index]
+                break
+
+    def _consume_local_echo(self, message: Any) -> bool:
+        text = _data_text(_message_data(message))
+        if not text:
+            return False
+        now = time.monotonic()
+        while self._local_echoes and now - self._local_echoes[0][1] > 5.0:
+            self._local_echoes.popleft()
+        target = _fingerprint(text)
+        for index, (fingerprint, _created) in enumerate(self._local_echoes):
+            if fingerprint == target:
+                del self._local_echoes[index]
+                return True
+        return False
+
     def broadcast(self, payload: Any) -> int:
         """Fan a payload out to every subscriber (never blocks)."""
 
         if payload is None:
             return 0
-        frame = payload if isinstance(payload, str) else payload
+        frame = _frame_for(payload)
         delivered = 0
         for client in list(self._clients):
             try:
@@ -237,15 +291,23 @@ class SSEHub:
         self.broadcast(payload)
         if self._redis is None:
             return False
+        message = json.dumps(jsonable(payload), default=str)
+        subscriber_active = (
+            self._subscriber_task is not None and not self._subscriber_task.done()
+        )
+        if subscriber_active:
+            self._remember_local_echo(message)
         try:
-            await self._redis.publish(
-                self.channel, json.dumps(jsonable(payload), default=str)
-            )
-            return True
+            receivers = await self._redis.publish(self.channel, message)
         except Exception as exc:  # noqa: BLE001
+            if subscriber_active:
+                self._forget_local_echo(message)
             _log.warning("sse_redis_publish_error", error=repr(exc))
             record_sse_publish_failure(worker="api")
             return False
+        if subscriber_active and not receivers:
+            self._forget_local_echo(message)
+        return True
 
     # -- streaming ---------------------------------------------------------
     async def event_stream(self, client: SSEClient) -> AsyncIterator[str]:

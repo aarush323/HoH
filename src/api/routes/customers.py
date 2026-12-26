@@ -11,6 +11,7 @@ Read-only guarantees:
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -320,20 +321,27 @@ async def customer_detail(
     customer = await _get_customer(repo, customer_id)
     degraded: list[str] = []
 
-    history: list[dict[str, Any]] = []
-    if cassandra is None:
-        degraded.append("cassandra")
-    else:
+    async def _safe_history() -> list[dict[str, Any]] | None:
+        if cassandra is None:
+            return None
         try:
-            history = await _history(cassandra, customer_id)
+            return await _history(cassandra, customer_id)
         except ServiceUnavailable:
-            degraded.append("cassandra")
+            return None
 
-    prediction = None
+    async def _safe_prediction() -> dict[str, Any] | None:
+        if predictions_repo is None:
+            return None
+        return await _latest_prediction(predictions_repo, customer_id)
+
+    history_result, prediction = await asyncio.gather(
+        _safe_history(), _safe_prediction()
+    )
+    history = history_result or []
+    if history_result is None:
+        degraded.append("cassandra")
     if predictions_repo is None:
         degraded.append("predictions")
-    else:
-        prediction = await _latest_prediction(predictions_repo, customer_id)
 
     score = None
     if prediction:
@@ -371,16 +379,9 @@ async def customer_journey(
 
     await _get_customer(repo, customer_id)
 
-    history = await _history(cassandra, customer_id, limit=52)
-    traces = await fetch_score_traces(cassandra, customer_id, limit=24)
-
-    timeline = sorted(
-        history,
-        key=lambda entry: str(entry.get("observation_week") or ""),
-    )
-
-    interventions: list[dict[str, Any]] = []
-    if interventions_repo is not None:
+    async def _journey_interventions() -> list[dict[str, Any]]:
+        if interventions_repo is None:
+            return []
         try:
             result = await interventions_repo.list_interventions(
                 customer_id=customer_id,
@@ -388,12 +389,22 @@ async def customer_journey(
                 offset=0,
             )
         except ServiceUnavailable:
-            interventions = []
+            return []
         except Exception:  # noqa: BLE001 - read-only context, never fatal
-            interventions = []
-        else:
-            rows, _total = _normalise_page(result)
-            interventions = rows
+            return []
+        rows, _total = _normalise_page(result)
+        return rows
+
+    history, traces, interventions = await asyncio.gather(
+        _history(cassandra, customer_id, limit=52),
+        fetch_score_traces(cassandra, customer_id, limit=24),
+        _journey_interventions(),
+    )
+
+    timeline = sorted(
+        history,
+        key=lambda entry: str(entry.get("observation_week") or ""),
+    )
 
     return JourneyResponse(
         customer_id=customer_id,

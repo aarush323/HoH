@@ -268,6 +268,8 @@ async def replay(args: argparse.Namespace) -> int:
         args.bootstrap_servers,
         client_id="early-signal-replay-producer",
         linger_ms=args.linger_ms,
+        compression_type=args.compression,
+        settings=SETTINGS,
     )
     stats = {"sent": 0, "skipped_dedup": 0, "filtered": 0, "failed": 0, "weeks": 0}
     stop = asyncio.Event()
@@ -480,6 +482,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--linger-ms", type=int, default=SETTINGS.kafka_producer_linger_ms
+    )
+    parser.add_argument(
+        "--compression",
+        choices=("none", "gzip", "snappy", "lz4", "zstd"),
+        default=SETTINGS.kafka_producer_compression,
     )
     parser.add_argument(
         "--log-every", type=int, default=SETTINGS.replay_log_every

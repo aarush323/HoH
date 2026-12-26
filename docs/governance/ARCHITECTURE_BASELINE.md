@@ -105,3 +105,23 @@ Known violations at baseline:
   `REPLAY_DEDUP_TTL`, DB URL aliases) only after deployment configs and callers
   are migrated.
 - Decide whether external consumers rely on permissive API response aliases.
+
+
+## Batch 013 hardening outcome (`HARD-001`)
+
+- API rate limiting is owned by `src/api/rate_limit.py` with one middleware
+  boundary ordered inside correlation/CORS; Redis shared counters use the
+  single atomic Lua `RedisClient.increment_window` path with a strictly bounded
+  local fallback. Verified JWT subjects (not raw headers) distinguish
+  authenticated budgets; auth routes are peer-budgeted.
+- Authentication honors `Settings.jwt_algorithm`, validates RS256 private PEMs
+  at startup, verifies via cached public keys, caches dev seed hashing/passlib,
+  and fails closed in production when user directory data is unavailable.
+- SSE broadcasts one preformatted frame per subscriber, deduplicates local
+  Redis echoes, and starts the hub lazily on `/api/stream`.
+- Customer detail/journey independent reads run concurrently; synchronous
+  transaction intelligence runs off the event loop; EWS warmup uses synthetic
+  batch inference instead of the training panel.
+- Kafka producer compression and consumer fetch/poll/session tuning are
+  canonical `Settings` fields reflected in `.env.example` and replay CLI.
+- Architecture guards cover canonical hardening sources and ML startup path.

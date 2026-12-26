@@ -225,7 +225,16 @@ class IdempotentProducer:
         self._enable_idempotence = enable_idempotence
         self._retries = retries
         self._linger_ms = linger_ms
-        self._compression_type = compression_type
+        configured_compression = (
+            self._settings.kafka_producer_compression_type
+            if compression_type is None
+            else compression_type
+        )
+        self._compression_type = (
+            None
+            if configured_compression in (None, "", "none")
+            else configured_compression
+        )
         self._producer = producer
         self._owns_producer = producer is None
         self._started = False
@@ -503,6 +512,11 @@ class KafkaWorker(abc.ABC):
             "enable_auto_commit": False,
             "auto_offset_reset": self.settings.kafka_auto_offset_reset,
             "max_poll_records": self.max_poll_records,
+            "session_timeout_ms": self.settings.kafka_session_timeout_ms,
+            "max_poll_interval_ms": self.settings.kafka_max_poll_interval_ms,
+            "fetch_max_bytes": self.settings.kafka_fetch_max_bytes,
+            "max_partition_fetch_bytes": self.settings.kafka_max_partition_fetch_bytes,
+            "fetch_max_wait_ms": self.settings.kafka_fetch_max_wait_ms,
         }
         consumer_kwargs.update(self.settings.kafka_security_kwargs)
         return AIOKafkaConsumer(*self.topics, **consumer_kwargs)
@@ -515,6 +529,7 @@ class KafkaWorker(abc.ABC):
                 settings=self.settings,
                 client_id=f"{self.name}-producer",
                 linger_ms=self.settings.kafka_producer_linger_ms,
+                compression_type=self.settings.kafka_producer_compression_type,
                 logger=self.log,
             )
         with contextlib.suppress(AttributeError):

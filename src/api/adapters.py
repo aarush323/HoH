@@ -20,7 +20,7 @@ from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from ..core.config import get_settings
 from ..core.logging import get_logger
-from ..core.utils import to_mapping, uuid_or_none
+from ..core.utils import call_maybe_async, to_mapping, uuid_or_none
 from .errors import ServiceUnavailable
 
 __all__ = [
@@ -709,7 +709,8 @@ class TxnIntelligenceAdapter:
                 detail={"error": repr(exc)},
             ) from exc
         try:
-            return dict(analyze_transactions(transactions) or {})
+            analysis = await call_maybe_async(analyze_transactions, transactions)
+            return dict(analysis or {})
         except Exception as exc:  # noqa: BLE001 - pipeline failure maps to 503
             raise ServiceUnavailable(
                 "Transaction analysis failed", detail={"error": repr(exc)}

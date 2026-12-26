@@ -162,15 +162,26 @@ class ScorerService:
         self.high_thr = float(self.thresholds["high"])
 
     def _warm_up(self) -> None:
-        """Touch torch + LightGBM once so the first live request isn't slow."""
+        """Touch torch + LightGBM once so the first live request isn't slow.
+
+        Uses synthetic tensors/matrices instead of loading the full training
+        panel CSV, keeping API/worker startup fast and memory-light.
+        """
         try:
-            test_customers = self.bundle.get("test_customers") or []
-            if not test_customers or not Path(C.DATA_PATH).exists():
-                return
-            panel = ews_data.load_panel()
-            hist = panel[panel[C.ID] == test_customers[0]]
-            if len(hist):
-                self.score_raw(hist)
+            seq_len = int(self.bundle.get("seq_len") or 12)
+            seq_features = len(list(self.bundle.get("seq_cols") or C.SEQ_COLS))
+            if seq_len > 0 and seq_features > 0:
+                x = torch.zeros((1, seq_len, seq_features), dtype=torch.float32)
+                mask = torch.ones((1, seq_len), dtype=torch.bool)
+                with torch.inference_mode():
+                    self.seq(x, mask)
+            booster_cols = list(getattr(self, "_booster_cols", []) or [])
+            if booster_cols:
+                self.booster.predict(
+                    np.zeros((1, len(booster_cols)), dtype=np.float64),
+                    pred_contrib=True,
+                    num_threads=1,
+                )
         except Exception:  # pragma: no cover - warm-up must never break init
             pass
 

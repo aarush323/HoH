@@ -1,4 +1,4 @@
-"""JWT (HS256) authentication, RBAC dependencies and password hashing.
+"""JWT (HS*/RS256) authentication, RBAC dependencies and password hashing.
 
 Security invariants enforced here:
 
@@ -20,6 +20,7 @@ import hmac
 import os
 import uuid
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Awaitable, Callable, Mapping
 
 import jwt
@@ -27,9 +28,10 @@ from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from ..core.config import Settings, get_settings
+from ..core.logging import get_logger
 from ..core.utils import to_mapping, utcnow
 from ..domain.enums import role_level, role_value
-from .errors import Forbidden, Unauthorized
+from .errors import Forbidden, ServiceUnavailable, Unauthorized
 
 __all__ = [
     "DEV_PASSWORD",
@@ -63,6 +65,13 @@ DEV_SEEDS: dict[str, dict[str, str]] = {
 
 _DEV_NAMESPACE = uuid.UUID("6f9619ff-8b86-d011-b42d-00c04fc964ff")
 
+_log = get_logger("src.api.auth")
+
+
+@lru_cache(maxsize=1)
+def _dev_password_hash() -> str:
+    return hash_password(DEV_PASSWORD)
+
 
 def dev_seed_user(email: str) -> dict[str, Any] | None:
     """Deterministic dev user record (stable ids across restarts/tests)."""
@@ -76,7 +85,7 @@ def dev_seed_user(email: str) -> dict[str, Any] | None:
         "full_name": seed["full_name"],
         "role": seed["role"],
         "is_active": True,
-        "password_hash": hash_password(DEV_PASSWORD),
+        "password_hash": _dev_password_hash(),
     }
 
 
@@ -142,17 +151,36 @@ def _verify_pbkdf2(password: str, stored: str) -> bool | None:
     return None
 
 
-def _verify_with_passlib(password: str, stored: str) -> bool | None:
-    try:  # optional dependency; never required
-        import passlib.exc  # noqa: F401
+def _verify_bcrypt(password: str, stored: str) -> bool | None:
+    try:
+        import bcrypt
+    except ImportError:
+        return None
+    try:
+        return bool(
+            bcrypt.checkpw(password.encode("utf-8"), stored.encode("utf-8"))
+        )
+    except Exception:
+        return False
+
+
+@lru_cache(maxsize=1)
+def _passlib_context() -> Any:
+    try:
         from passlib.context import CryptContext
     except Exception:
         return None
+    return CryptContext(
+        schemes=["bcrypt", "pbkdf2_sha256", "pbkdf2_sha512", "argon2"],
+        deprecated="auto",
+    )
+
+
+def _verify_with_passlib(password: str, stored: str) -> bool | None:
+    context = _passlib_context()
+    if context is None:
+        return None
     try:
-        context = CryptContext(
-            schemes=["bcrypt", "pbkdf2_sha256", "pbkdf2_sha512", "argon2"],
-            deprecated="auto",
-        )
         return bool(context.verify(password, stored))
     except Exception:
         return False
@@ -166,7 +194,13 @@ def verify_password(password: str, stored: str | None) -> bool:
     result = _verify_pbkdf2(password, stored)
     if result is not None:
         return result
-    if stored.startswith(("$2a$", "$2b$", "$2y$", "$argon2", "$pbkdf2-")):
+    if stored.startswith(("$2a$", "$2b$", "$2y$")):
+        bcrypt_result = _verify_bcrypt(password, stored)
+        if bcrypt_result is not None:
+            return bcrypt_result
+        passlib_result = _verify_with_passlib(password, stored)
+        return bool(passlib_result)
+    if stored.startswith(("$argon2", "$pbkdf2-")):
         passlib_result = _verify_with_passlib(password, stored)
         if passlib_result is not None:
             return passlib_result
@@ -183,7 +217,17 @@ _WS = "ws"
 
 
 def _secret(settings: Settings) -> tuple[str, str]:
-    return settings.jwt_secret, "HS256"
+    return settings.jwt_secret, settings.jwt_algorithm
+
+
+@lru_cache(maxsize=8)
+def _rsa_verify_key(secret: str) -> Any:
+    if "PRIVATE KEY" not in secret:
+        return secret
+    from cryptography.hazmat.primitives import serialization
+
+    key = serialization.load_pem_private_key(secret.encode("utf-8"), password=None)
+    return key.public_key()
 
 
 def _encode(claims: dict[str, Any], *, settings: Settings | None, ttl_seconds: int) -> str:
@@ -274,16 +318,19 @@ def decode_token(
     if not token or not isinstance(token, str):
         raise Unauthorized("Missing bearer token")
     secret, algorithm = _secret(settings or get_settings())
+    verify_key = _rsa_verify_key(secret) if algorithm == "RS256" else secret
     try:
         claims = jwt.decode(
             token,
-            secret,
+            verify_key,
             algorithms=[algorithm],
             options={"require": ["exp", "sub"]},
         )
     except jwt.ExpiredSignatureError as exc:
         raise Unauthorized("Token expired", code="token_expired") from exc
     except jwt.InvalidTokenError as exc:
+        raise Unauthorized("Invalid token", code="invalid_token") from exc
+    except Exception as exc:  # noqa: BLE001 - malformed key material never 500s
         raise Unauthorized("Invalid token", code="invalid_token") from exc
 
     token_type = str(claims.get("token_type") or _ACCESS)
@@ -354,11 +401,19 @@ async def authenticate(
     if not normalised or not password:
         raise Unauthorized("Invalid email or password")
 
+    allow_dev_seeds = bool(resolved.demo_mode or resolved.seed_demo_users)
     user: dict[str, Any] | None = None
-    try:
-        user = await _repo_authenticate(users_repo, normalised, password)
-    except Exception:  # repo unavailable / mocked: fall through to dev seeds
-        user = None
+    if users_repo is None:
+        if not allow_dev_seeds:
+            raise ServiceUnavailable("Authentication provider unavailable")
+    else:
+        try:
+            user = await _repo_authenticate(users_repo, normalised, password)
+        except Exception as exc:  # noqa: BLE001 - map repo outage honestly
+            if not allow_dev_seeds:
+                _log.warning("auth_repo_unavailable", error=repr(exc))
+                raise ServiceUnavailable("Authentication provider unavailable") from exc
+            user = None
 
     if user:
         if not bool(user.get("is_active", True)):
@@ -369,7 +424,7 @@ async def authenticate(
 
     # Documented dev accounts (scripts/migrate.py seeds). Never available in
     # production: SEED_DEMO_USERS/DEMO_MODE are both forced false there.
-    if resolved.demo_mode or resolved.seed_demo_users:
+    if allow_dev_seeds:
         seed = dev_seed_user(normalised)
         if seed is not None and hmac.compare_digest(password, DEV_PASSWORD):
             return seed

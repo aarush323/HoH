@@ -670,3 +670,24 @@ def test_entrypoints_bootstrap_structured_logging_and_preserve_correlation() -> 
             if token in text:
                 violations.append(f"{path.relative_to(ROOT)} contains {token}")
     assert not violations, "\n".join(violations)
+
+
+# ---------------------------------------------------------------------------
+# Batch 013: production hardening, rate limiting, auth, SSE and ML startup
+# ---------------------------------------------------------------------------
+def test_hardening_keeps_canonical_sources_and_startup_paths() -> None:
+    # ML warmup must not depend on loading the training panel on startup.
+    ml_service = (SRC / "ml" / "service.py").read_text(encoding="utf-8")
+    assert "load_panel(" not in ml_service
+
+    # Auth must honor configured JWT algorithm and never hardcode HS256 decode.
+    auth = (SRC / "api" / "auth.py").read_text(encoding="utf-8")
+    assert 'algorithms=["HS256"]' not in auth
+    assert "settings.jwt_algorithm" in auth
+
+    # Rate limiting has one middleware boundary backed by one atomic Redis script.
+    main = (SRC / "api" / "main.py").read_text(encoding="utf-8")
+    assert "build_rate_limit_middleware(" in main
+    redis_client = (SRC / "storage" / "redis" / "client.py").read_text(encoding="utf-8")
+    assert "def increment_window(" in redis_client
+    assert "rate_limit_enabled" not in main

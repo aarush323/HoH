@@ -39,6 +39,7 @@ from starlette.websockets import WebSocketDisconnect  # noqa: E402
 from src.api.auth import (  # noqa: E402
     DEV_PASSWORD,
     create_access_token,
+    create_refresh_token,
     create_ws_token,
     decode_token,
     hash_password,
@@ -1763,7 +1764,11 @@ def test_cors_is_a_strict_allowlist(harness: Harness) -> None:
         "/api/health", headers={"Origin": "http://console.earlysignal.test"}
     )
     assert actual.headers["access-control-allow-origin"] == "http://console.earlysignal.test"
-    assert actual.headers["access-control-expose-headers"] == "X-Correlation-ID"
+    exposed = {
+        value.strip()
+        for value in actual.headers["access-control-expose-headers"].split(",")
+    }
+    assert {"X-Correlation-ID", "X-RateLimit-Limit", "Retry-After"} <= exposed
 
     blocked = harness.client.options(
         "/api/dashboard/stats",
@@ -1776,3 +1781,188 @@ def test_unknown_route_is_404_envelope(harness: Harness) -> None:
     response = harness.client.get("/api/does-not-exist", headers=harness.headers())
     assert response.status_code == 404
     assert envelope(response)["error"]["code"] == "not_found"
+
+
+# ---------------------------------------------------------------------------
+# production hardening: rate limiting and fail-closed auth
+# ---------------------------------------------------------------------------
+
+
+def test_rate_limit_returns_canonical_envelope_headers_and_cors() -> None:
+    harness = Harness(settings=make_settings(rate_limit_default_per_minute=2))
+    try:
+        origin = "http://console.earlysignal.test"
+        headers = {
+            **harness.headers("ANALYST"),
+            "Origin": origin,
+            "X-Correlation-ID": "rate-trace/1",
+        }
+        for expected_remaining in ("1", "0"):
+            ok = harness.client.get("/api/customers", headers=headers)
+            assert ok.status_code == 200, ok.text
+            assert ok.headers["X-RateLimit-Limit"] == "2"
+            assert ok.headers["X-RateLimit-Remaining"] == expected_remaining
+            assert int(ok.headers["X-RateLimit-Reset"]) > time.time()
+            assert ok.headers["X-Correlation-ID"] == "rate-trace/1"
+
+        blocked = harness.client.get("/api/customers", headers=headers)
+        assert blocked.status_code == 429
+        assert blocked.headers["X-Correlation-ID"] == "rate-trace/1"
+        assert blocked.headers["Retry-After"]
+        assert blocked.headers["access-control-allow-origin"] == origin
+        exposed = {
+            value.strip()
+            for value in blocked.headers["access-control-expose-headers"].split(",")
+        }
+        assert {"X-Correlation-ID", "X-RateLimit-Limit", "Retry-After"} <= exposed
+        body = envelope(blocked)
+        assert body["error"]["code"] == "rate_limited"
+        assert body["error"]["detail"] == {
+            "scope": "default",
+            "limit": 2,
+            "window_seconds": 60,
+        }
+        assert body["correlation_id"] == "rate-trace/1"
+    finally:
+        harness.close()
+
+
+def test_rate_limit_applies_auth_budget_exempts_probes_and_can_be_disabled() -> None:
+    harness = Harness(
+        settings=make_settings(
+            rate_limit_default_per_minute=1, rate_limit_auth_per_minute=1
+        )
+    )
+    try:
+        payload = {"email": "analyst@earlysignal.local", "password": DEV_PASSWORD}
+        first = harness.client.post("/api/auth/login", json=payload)
+        assert first.status_code == 200, first.text
+        assert first.headers["X-RateLimit-Limit"] == "1"
+        second = harness.client.post("/api/auth/login", json=payload)
+        assert second.status_code == 429
+        assert envelope(second)["error"]["detail"]["scope"] == "auth"
+
+        # Health/metrics are exempt from budgets no matter how often they are polled.
+        for _ in range(3):
+            assert harness.client.get("/api/health").status_code == 200
+            assert harness.client.get("/metrics").status_code == 200
+
+        # OPTIONS preflight is handled before the limiter and never consumes budget.
+        preflight = harness.client.options(
+            "/api/customers",
+            headers={
+                "Origin": "http://console.earlysignal.test",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert preflight.status_code == 200
+    finally:
+        harness.close()
+
+    disabled = Harness(
+        settings=make_settings(
+            rate_limit_enabled=False, rate_limit_default_per_minute=1
+        )
+    )
+    try:
+        for _ in range(3):
+            response = disabled.client.get("/api/customers", headers=disabled.headers())
+            assert response.status_code == 200
+            assert "X-RateLimit-Limit" not in response.headers
+    finally:
+        disabled.close()
+
+
+def test_production_auth_fails_closed_when_user_directory_unavailable() -> None:
+    production = make_settings(
+        environment="production",
+        demo_mode=False,
+        seed_demo_users=False,
+        jwt_secret="production-secret-value-1234567890",
+        cors_origins="https://console.earlysignal.test",
+        rate_limit_auth_per_minute=100,
+        rate_limit_default_per_minute=100,
+    )
+    access = create_access_token(
+        "prod-user", "prod@bank.test", "ANALYST", settings=production
+    )
+    refresh = create_refresh_token(
+        "prod-user", "prod@bank.test", "ANALYST", settings=production
+    )
+
+    app = create_app(
+        production,
+        initialize_services=False,
+        state={"users_repo_factory": lambda: None},
+    )
+    with TestClient(app, raise_server_exceptions=False) as client:
+        login = client.post(
+            "/api/auth/login",
+            json={"email": "analyst@earlysignal.local", "password": DEV_PASSWORD},
+        )
+        assert login.status_code == 503
+        assert envelope(login)["error"]["code"] == "service_unavailable"
+
+        rotated = client.post(
+            "/api/auth/refresh", json={"refresh_token": refresh}
+        )
+        assert rotated.status_code == 503
+        assert envelope(rotated)["error"]["code"] == "service_unavailable"
+
+        me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {access}"})
+        assert me.status_code == 503
+        assert envelope(me)["error"]["code"] == "service_unavailable"
+
+    class BrokenUsersRepo:
+        async def authenticate(self, **_: Any) -> Any:
+            raise ServiceUnavailable("postgres is down")
+
+        async def get_by_id(self, *_: Any) -> Any:
+            raise RuntimeError("postgres is down")
+
+    app = create_app(
+        production,
+        initialize_services=False,
+        state={"users_repo": BrokenUsersRepo()},
+    )
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"email": "risk.lead@bank.test", "password": "anything"},
+            ).status_code
+            == 503
+        )
+        assert (
+            client.post(
+                "/api/auth/refresh", json={"refresh_token": refresh}
+            ).status_code
+            == 503
+        )
+        assert (
+            client.get(
+                "/api/auth/me", headers={"Authorization": f"Bearer {access}"}
+            ).status_code
+            == 503
+        )
+
+    class MissingUsersRepo:
+        async def get_by_id(self, *_: Any) -> Any:
+            return None
+
+    app = create_app(
+        production,
+        initialize_services=False,
+        state={"users_repo": MissingUsersRepo()},
+    )
+    with TestClient(app, raise_server_exceptions=False) as client:
+        missing_refresh = client.post(
+            "/api/auth/refresh", json={"refresh_token": refresh}
+        )
+        assert missing_refresh.status_code == 401
+        assert envelope(missing_refresh)["error"]["code"] == "account_not_found"
+        missing_me = client.get(
+            "/api/auth/me", headers={"Authorization": f"Bearer {access}"}
+        )
+        assert missing_me.status_code == 401
+        assert envelope(missing_me)["error"]["code"] == "account_not_found"

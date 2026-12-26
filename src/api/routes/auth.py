@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 
 from ...core.config import Settings
+from ...core.logging import get_logger
 from ...core.utils import to_mapping
 from ...domain.enums import ROLE_LEVELS, role_level, role_value
 from ..auth import (
@@ -19,10 +20,12 @@ from ..auth import (
     require_role,
 )
 from ..deps import get_app_settings, get_users_repo_optional
-from ..errors import Unauthorized
+from ..errors import ServiceUnavailable, Unauthorized
 from ..schemas import LoginRequest, MeResponse, RefreshRequest, TokenResponse, UserOut
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+_log = get_logger("src.api.routes.auth")
 
 _PERMISSIONS: dict[str, list[str]] = {
     "ANALYST": [
@@ -88,6 +91,25 @@ async def login(
     return TokenResponse(**_token_pair(user, settings))
 
 
+async def _stored_user(
+    users_repo: Any | None, user_id: str, settings: Settings
+) -> dict[str, Any]:
+    if users_repo is None:
+        if settings.is_production:
+            raise ServiceUnavailable("User directory unavailable")
+        return {}
+    try:
+        user = to_mapping(await users_repo.get_by_id(user_id))
+    except Exception as exc:  # noqa: BLE001 - role change / deletion mid-session
+        if settings.is_production:
+            _log.warning("auth_user_lookup_failed", error=repr(exc))
+            raise ServiceUnavailable("User directory unavailable") from exc
+        return {}
+    if not user and settings.is_production:
+        raise Unauthorized("User account not found", code="account_not_found")
+    return user
+
+
 @router.post("/refresh", response_model=TokenResponse)
 async def refresh(
     body: RefreshRequest,
@@ -104,15 +126,11 @@ async def refresh(
         "role": principal.role,
         "is_active": True,
     }
-    if users_repo is not None:
-        try:
-            stored = to_mapping(await users_repo.get_by_id(principal.user_id))
-        except Exception:  # role change / deletion mid-session
-            stored = {}
-        if stored:
-            if not bool(stored.get("is_active", True)):
-                raise Unauthorized("Account is disabled", code="account_disabled")
-            user.update({key: value for key, value in stored.items() if value is not None})
+    stored = await _stored_user(users_repo, principal.user_id, settings)
+    if stored:
+        if not bool(stored.get("is_active", True)):
+            raise Unauthorized("Account is disabled", code="account_disabled")
+        user.update({key: value for key, value in stored.items() if value is not None})
     return TokenResponse(**_token_pair(user, settings))
 
 
@@ -128,13 +146,10 @@ async def me(
         "role": principal.role,
         "is_active": True,
     }
-    if users_repo is not None:
-        try:
-            stored = to_mapping(await users_repo.get_by_id(principal.user_id))
-        except Exception:
-            stored = {}
-        if stored:
-            user.update({key: value for key, value in stored.items() if value is not None})
+    settings = get_app_settings(request)
+    stored = await _stored_user(users_repo, principal.user_id, settings)
+    if stored:
+        user.update({key: value for key, value in stored.items() if value is not None})
     return MeResponse(
         user=_user_out(user),
         permissions=permissions_for(user.get("role") or principal.role),

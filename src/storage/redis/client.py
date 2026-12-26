@@ -118,6 +118,30 @@ class RedisClient:
         raw = await self._ensure_client().get(key)
         return json.loads(raw) if raw else None
 
+    # ------------------------------------------------------- fixed windows
+    _INCREMENT_WINDOW_SCRIPT = """
+local current = redis.call('INCR', KEYS[1])
+if current == 1 then
+  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+end
+local ttl = redis.call('TTL', KEYS[1])
+if ttl < 0 then
+  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+  ttl = tonumber(ARGV[1])
+end
+return {current, ttl}
+"""
+
+    async def increment_window(
+        self, key: str, window_seconds: int
+    ) -> tuple[int, int]:
+        """Atomically increment a fixed-window counter; returns ``(count, ttl)``."""
+        window = max(1, int(window_seconds))
+        count, ttl = await self._ensure_client().eval(
+            self._INCREMENT_WINDOW_SCRIPT, 1, key, window
+        )
+        return int(count), int(ttl)
+
     # --------------------------------------------------------------- dedup
     async def sadd_dedup(self, key: str, member: str, ttl: int | None = None) -> bool:
         """Atomic SADD — returns True iff ``member`` was NEW (not a duplicate).

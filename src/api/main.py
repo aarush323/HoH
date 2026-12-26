@@ -34,7 +34,6 @@ from ..core.metrics import (
     observe_api_request,
     record_api_error,
     record_api_request,
-    set_sse_clients,
 )
 from ..core.utils import call_maybe_async
 from .deps import build_collaborator
@@ -43,6 +42,7 @@ from .errors import (
     install_exception_handlers,
     unhandled_error_response,
 )
+from .rate_limit import RateLimiter, build_rate_limit_middleware
 from .routes import API_ROUTERS, WS_ROUTERS
 
 __all__ = ["app", "create_app"]
@@ -360,10 +360,6 @@ async def _correlation_middleware(
         if response.status_code >= 400:
             record_api_error(status=response.status_code)
 
-    hub = getattr(request.app.state, "sse_hub", None)
-    if hub is not None:
-        set_sse_clients(hub.client_count)
-
     return response
 
 
@@ -420,13 +416,22 @@ def create_app(
 
     origins = app_settings.cors_origins
     allow_all = "*" in origins
+    # Starlette wraps in reverse registration order: the last registered
+    # middleware is outermost. Desired order: correlation -> CORS -> rate limit.
+    app.middleware("http")(build_rate_limit_middleware(RateLimiter(app_settings)))
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"] if allow_all else origins,
         allow_credentials=not allow_all,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-Correlation-ID", "X-Request-ID"],
-        expose_headers=["X-Correlation-ID"],
+        expose_headers=[
+            "X-Correlation-ID",
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+            "X-RateLimit-Reset",
+            "Retry-After",
+        ],
         max_age=600,
     )
 

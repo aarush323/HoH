@@ -159,6 +159,10 @@ class Settings(BaseSettings):
     kafka_max_poll_records: int = Field(default=100, ge=1, le=5000)
     kafka_poll_timeout_ms: int = Field(default=1000, ge=100, le=60_000)
     kafka_session_timeout_ms: int = Field(default=30_000, ge=1000)
+    kafka_max_poll_interval_ms: int = Field(default=300_000, ge=1000)
+    kafka_fetch_max_bytes: int = Field(default=52_428_800, ge=1024)
+    kafka_max_partition_fetch_bytes: int = Field(default=1_048_576, ge=1024)
+    kafka_fetch_max_wait_ms: int = Field(default=500, ge=0, le=10_000)
     kafka_security_protocol: Literal[
         "PLAINTEXT", "SASL_PLAINTEXT", "SASL_SSL", "SSL"
     ] = "PLAINTEXT"
@@ -174,6 +178,9 @@ class Settings(BaseSettings):
     kafka_retry_backoff_ms: int = Field(default=250, ge=10)
     kafka_retry_max_delay_ms: int = Field(default=5000, ge=10)
     kafka_producer_linger_ms: int = Field(default=10, ge=0, le=1000)
+    kafka_producer_compression: Literal[
+        "none", "gzip", "snappy", "lz4", "zstd"
+    ] = "gzip"
     kafka_scoring_group_id: str = Field(default="scoring-worker", max_length=128)
     kafka_agent_group_id: str = Field(default="agent-worker", max_length=128)
     kafka_dispatch_group_id: str = Field(default="dispatch-worker", max_length=128)
@@ -381,6 +388,21 @@ class Settings(BaseSettings):
                     "KAFKA_SASL_USERNAME and KAFKA_SASL_PASSWORD are required "
                     f"when KAFKA_SECURITY_PROTOCOL={self.kafka_security_protocol}"
                 )
+        if self.jwt_algorithm == "RS256":
+            if "PRIVATE KEY" not in self.jwt_secret:
+                raise ValueError(
+                    "JWT_SECRET must be a PEM private key when JWT_ALGORITHM=RS256"
+                )
+            try:
+                from cryptography.hazmat.primitives import serialization
+
+                serialization.load_pem_private_key(
+                    self.jwt_secret.encode("utf-8"), password=None
+                )
+            except Exception as exc:
+                raise ValueError(
+                    "JWT_SECRET must be a valid PEM private key when JWT_ALGORITHM=RS256"
+                ) from exc
         return self
 
     @model_validator(mode="after")
@@ -455,6 +477,11 @@ class Settings(BaseSettings):
     def kafka_broker_list(self) -> list[str]:
         """Bootstrap servers as a list."""
         return [broker.strip() for broker in self.kafka_bootstrap_servers.split(",") if broker.strip()]
+
+    @property
+    def kafka_producer_compression_type(self) -> str | None:
+        """aiokafka ``compression_type`` value (``None`` disables compression)."""
+        return None if self.kafka_producer_compression == "none" else self.kafka_producer_compression
 
     @property
     def kafka_security_kwargs(self) -> dict[str, Any]:

@@ -164,6 +164,7 @@ async def stream(
     """Server-Sent Events: Redis Pub/Sub fan-out, 15s heartbeat, zero DB queries."""
 
     principal = _principal_from_token(request, token)
+    await hub.start()
     try:
         client = hub.register(meta={"user_id": principal.user_id, "role": principal.role})
     except SSEHubFull as exc:
