@@ -25,10 +25,23 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
   aligned `VoiceSessionConfig.max_turns` ceiling with the API/domain bound (20).
 - Verification: voice unit suites (37 tests) and full test suite passed.
 
+### Batch 002 — Streaming composition boundary and architecture guards
+- Moved production worker builders out of `src.streaming.wiring` into each worker
+  module, removing the `wiring <-> worker` package cycle. `wiring` now owns adapters
+  only; each worker composes its own adapters lazily.
+- Added `tests/unit/test_architecture.py` enforcing:
+  - no circular imports across `src`,
+  - pure/framework-free `src.domain`,
+  - `src.core` depending only on `src.domain`/`src.core`,
+  - no lower layer importing `src.api`,
+  - streaming adapters not importing worker modules,
+  - absence of legacy parallel source trees.
+- Verification: streaming wiring/Kafka integration tests (24), architecture tests (6),
+  and full suite (259) passed.
+
 ## Next batches (see `TASK_POOL.md`)
 
-1. Break streaming composition/wiring cycle and add architecture AST guard tests.
-2. Consolidate duplicated Kafka event names/topics and logging/metrics wrappers in
+1. Consolidate duplicated Kafka event names/topics and logging/metrics wrappers in
    `src.streaming._deps` onto `src.domain.events`, `src.core.logging`, `src.core.metrics`.
 3. Collapse duplicate API configuration (`ApiSettings` / `_compat`) onto core Settings
    through a compatibility-safe migration.

@@ -265,11 +265,29 @@ class DispatchWorker(KafkaWorker):
 
 
 def build_dispatch_worker(
-    settings: _deps.StreamingSettings | None = None, **kwargs: Any
+    settings: _deps.StreamingSettings | None = None, **overrides: Any
 ) -> DispatchWorker:
-    from .wiring import build_dispatch_worker as _build
+    """Compose the production worker from canonical adapters."""
+    from .wiring import (
+        PostgresInterventionWriter,
+        RedisEventPublisher,
+        resolve_executors,
+    )
 
-    return _build(settings=settings, **kwargs)
+    settings = settings or _deps.StreamingSettings.from_env()
+    interventions = overrides.pop("interventions", None) or PostgresInterventionWriter()
+    executors = overrides.pop("executors", None) or resolve_executors()
+    publisher = overrides.pop("publisher", None)
+    if publisher is None:
+        publisher = RedisEventPublisher(settings)
+    return DispatchWorker(
+        settings=settings,
+        interventions=interventions,
+        executors=executors,
+        publisher=publisher,
+        health_port=overrides.pop("health_port", settings.dispatch_health_port),
+        **overrides,
+    )
 
 
 def main(argv: Any = None) -> int:

@@ -24,8 +24,9 @@ Known violations at baseline:
 
 1. `src/voice` package cycle: eager `__init__` + `from . import guardrails` in
    `session`/`state_machine`. **Fixed in Batch 001.**
-2. `src/streaming`: `wiring` imports worker classes in `build_*_worker`, while
-   worker modules import `wiring` in their `build_*`/`main` entrypoints. **Pending.**
+2. `src/streaming`: `wiring` imported worker classes in `build_*_worker`, while
+   worker modules imported `wiring` in their `build_*`/`main` entrypoints.
+   **Fixed in Batch 002.**
 3. Compatibility bridges duplicate lower layers:
    - `src/api/_compat.py` duplicates `ApiSettings`/settings access, role/status
      maps, logging/correlation, JSON helpers, and reflection probing.

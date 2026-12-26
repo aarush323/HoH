@@ -355,12 +355,35 @@ class ScoringWorker(KafkaWorker):
 
 
 def build_scoring_worker(
-    settings: _deps.StreamingSettings | None = None, **kwargs: Any
+    settings: _deps.StreamingSettings | None = None, **overrides: Any
 ) -> ScoringWorker:
-    """Compose the production worker (imported lazily to keep imports cheap)."""
-    from .wiring import build_scoring_worker as _build
+    """Compose the production worker from canonical adapters."""
+    from .wiring import (
+        CassandraFeatureStoreAdapter,
+        PostgresScorePersistence,
+        RedisEventPublisher,
+        resolve_cassandra_store,
+        resolve_scorer,
+    )
 
-    return _build(settings=settings, **kwargs)
+    settings = settings or _deps.StreamingSettings.from_env()
+    feature_store = overrides.pop("feature_store", None) or CassandraFeatureStoreAdapter(
+        resolve_cassandra_store()
+    )
+    scorer = overrides.pop("scorer", None) or resolve_scorer()
+    predictions = overrides.pop("predictions", None) or PostgresScorePersistence()
+    publisher = overrides.pop("publisher", None)
+    if publisher is None:
+        publisher = RedisEventPublisher(settings)
+    return ScoringWorker(
+        settings=settings,
+        feature_store=feature_store,
+        scorer=scorer,
+        predictions=predictions,
+        publisher=publisher,
+        health_port=overrides.pop("health_port", settings.scoring_health_port),
+        **overrides,
+    )
 
 
 def main(argv: Any = None) -> int:

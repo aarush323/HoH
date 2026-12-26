@@ -413,11 +413,35 @@ class AgentWorker(KafkaWorker):
 
 
 def build_agent_worker(
-    settings: _deps.StreamingSettings | None = None, **kwargs: Any
+    settings: _deps.StreamingSettings | None = None, **overrides: Any
 ) -> AgentWorker:
-    from .wiring import build_agent_worker as _build
+    """Compose the production worker from canonical adapters."""
+    from .wiring import (
+        PostgresComplianceReader,
+        PostgresInterventionWriter,
+        RedisEventPublisher,
+        resolve_policy,
+        resolve_workflow,
+    )
 
-    return _build(settings=settings, **kwargs)
+    settings = settings or _deps.StreamingSettings.from_env()
+    compliance = overrides.pop("compliance", None) or PostgresComplianceReader()
+    policy = overrides.pop("policy", None) or resolve_policy()
+    workflow = overrides.pop("workflow", None) or resolve_workflow()
+    interventions = overrides.pop("interventions", None) or PostgresInterventionWriter()
+    publisher = overrides.pop("publisher", None)
+    if publisher is None:
+        publisher = RedisEventPublisher(settings)
+    return AgentWorker(
+        settings=settings,
+        compliance=compliance,
+        policy=policy,
+        workflow=workflow,
+        interventions=interventions,
+        publisher=publisher,
+        health_port=overrides.pop("health_port", settings.agent_health_port),
+        **overrides,
+    )
 
 
 def main(argv: Any = None) -> int:
