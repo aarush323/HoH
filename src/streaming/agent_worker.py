@@ -22,23 +22,27 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from datetime import date
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
-from . import _deps
-from ._deps import (
-    build_event,
+from src.core.config import Settings, get_settings
+from src.core.logging import get_logger
+from src.core.metrics import record_agent_case, record_sse_publish_failure
+from src.core.utils import (
     call_maybe_async,
-    canonical_tier,
     coerce_float,
     coerce_int,
     ensure_uuid,
-    get_logger,
+    new_id,
     normalize_token,
     parse_date,
     pick,
-    tier_requires_case,
     to_mapping,
-    validate_event,
+    utcnow,
+)
+from src.domain.events import (
+    EVENT_TYPE_INTERVENTION,
+    InterventionEvent,
+    RiskScoredEvent,
 )
 from .kafka_base import KafkaWorker, MessageContext, NonRetryableError
 from .ports import (
@@ -48,9 +52,15 @@ from .ports import (
     InterventionWriter,
     PolicyEvaluator,
     PolicyView,
+    canonical_tier,
     normalize_case,
     normalize_policy,
 )
+
+
+def _requires_case(tier: Any, fired_rules: Sequence[Any] | None = None) -> bool:
+    """Agentic worker trigger rule: HIGH/MEDIUM tier or fired warning rules."""
+    return normalize_token(tier) in {"high", "medium"} or bool(fired_rules)
 
 
 def _extract_intervention_id(value: Any) -> int | str | None:
@@ -92,8 +102,8 @@ class AgentWorker(KafkaWorker):
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
-        self.topics = (self.settings.risk_scored_topic,)
-        self.group_id = self.settings.agent_group_id
+        self.topics = (self.settings.kafka_topic_risk_scored,)
+        self.group_id = self.settings.kafka_agent_group_id
         self._compliance = compliance
         self._policy = policy
         self._workflow = workflow
@@ -102,8 +112,8 @@ class AgentWorker(KafkaWorker):
 
     # -- handler -----------------------------------------------------------
     async def handle(self, ctx: MessageContext, value: Any) -> None:
-        event = validate_event("RiskScoredEvent", value)
-        fields = to_mapping(event if event is not None else value)
+        event = RiskScoredEvent.model_validate(value)
+        fields = to_mapping(event)
         customer_id = pick(fields, "customer_id")
         if not customer_id:
             raise NonRetryableError("risk.scored event is missing customer_id")
@@ -114,13 +124,11 @@ class AgentWorker(KafkaWorker):
         week = parse_date(pick(fields, "observation_week"))
         prediction_id = _coerce_id(pick(fields, "prediction_id"))
         correlation_id = ensure_uuid(
-            ctx.correlation_id or fields.get("correlation_id") or _deps.new_id()
+            ctx.correlation_id or fields.get("correlation_id") or new_id()
         )
 
-        if not tier_requires_case(risk_tier, fired_rules):
-            self.metrics.inc(
-                "hoh_agent_cases_total", {"outcome": "skipped", "tier": risk_tier}
-            )
+        if not _requires_case(risk_tier, fired_rules):
+            record_agent_case(outcome="skipped", tier=risk_tier)
             self.log.info(
                 "case_skipped",
                 customer_id=customer_id,
@@ -182,9 +190,7 @@ class AgentWorker(KafkaWorker):
             return
 
         if decision.monitor_only and not decision.eligible_methods:
-            self.metrics.inc(
-                "hoh_agent_cases_total", {"outcome": "monitor_only", "tier": risk_tier}
-            )
+            record_agent_case(outcome="monitor_only", tier=risk_tier)
             self.log.info(
                 "case_monitor_only",
                 customer_id=customer_id,
@@ -255,7 +261,6 @@ class AgentWorker(KafkaWorker):
             actor_id=None,
             idempotency_key=idempotency_key,
             correlation_id=correlation_id,
-            event_type="intervention.pending_approval",
             sse_payload={
                 "type": "approval_created",
                 "intervention_id": intervention_id,
@@ -268,9 +273,7 @@ class AgentWorker(KafkaWorker):
                 "graph_thread_id": case.graph_thread_id,
             },
         )
-        self.metrics.inc(
-            "hoh_agent_cases_total", {"outcome": "pending_approval", "tier": risk_tier}
-        )
+        record_agent_case(outcome="pending_approval", tier=risk_tier)
         self.log.info(
             "case_pending_approval",
             customer_id=customer_id,
@@ -332,7 +335,6 @@ class AgentWorker(KafkaWorker):
             actor_id=None,
             idempotency_key=idempotency_key,
             correlation_id=correlation_id,
-            event_type="intervention.hard_stopped",
             sse_payload={
                 "type": "hard_stopped",
                 "intervention_id": intervention_id,
@@ -343,9 +345,7 @@ class AgentWorker(KafkaWorker):
                 "reason": reason,
             },
         )
-        self.metrics.inc(
-            "hoh_agent_cases_total", {"outcome": "hard_stopped", "tier": risk_tier}
-        )
+        record_agent_case(outcome="hard_stopped", tier=risk_tier)
         self.log.warning(
             "case_hard_stopped",
             customer_id=customer_id,
@@ -365,32 +365,28 @@ class AgentWorker(KafkaWorker):
         actor_id: str,
         idempotency_key: str,
         correlation_id: str,
-        event_type: str,
         sse_payload: Mapping[str, Any],
     ) -> None:
         if intervention_id is not None:
-            event = build_event(
-                "InterventionEvent",
-                {
-                    "event_id": _deps.new_id(),
-                    "correlation_id": correlation_id,
-                    "occurred_at": _deps.utcnow(),
-                    "intervention_id": intervention_id,
-                    "customer_id": customer_id,
-                    "observation_week": week,
-                    "status": status,
-                    "channel": channel,
-                    "method": method,
-                    "actor_id": actor_id,
-                    "idempotency_key": idempotency_key,
-                },
+            event = InterventionEvent(
+                event_id=new_id(),
+                correlation_id=correlation_id,
+                occurred_at=utcnow(),
+                intervention_id=intervention_id,
+                customer_id=customer_id,
+                observation_week=week,
+                status=status,
+                channel=channel,
+                method=method,
+                actor_id=actor_id,
+                idempotency_key=idempotency_key,
             )
             await self.send_event(
-                self.settings.interventions_topic,
+                self.settings.kafka_topic_interventions,
                 event,
                 key=customer_id,
                 correlation_id=correlation_id,
-                event_type=event_type,
+                event_type=EVENT_TYPE_INTERVENTION,
             )
         else:  # pragma: no cover - defensive; the graph always persists a case
             self.log.error(
@@ -405,15 +401,15 @@ class AgentWorker(KafkaWorker):
             return
         try:
             await call_maybe_async(
-                self._publisher.publish, self.settings.sse_channel, payload
+                self._publisher.publish, self.settings.redis_sse_channel, payload
             )
         except Exception as exc:  # noqa: BLE001 - SSE is best-effort
             self.log.warning("sse_publish_failed", error=str(exc))
-            self.metrics.inc("hoh_sse_publish_failures_total", {"worker": self.name})
+            record_sse_publish_failure(worker=self.name)
 
 
 def build_agent_worker(
-    settings: _deps.StreamingSettings | None = None, **overrides: Any
+    settings: Settings | None = None, **overrides: Any
 ) -> AgentWorker:
     """Compose the production worker from canonical adapters."""
     from .wiring import (
@@ -424,7 +420,7 @@ def build_agent_worker(
         resolve_workflow,
     )
 
-    settings = settings or _deps.StreamingSettings.from_env()
+    settings = settings or get_settings()
     compliance = overrides.pop("compliance", None) or PostgresComplianceReader()
     policy = overrides.pop("policy", None) or resolve_policy()
     workflow = overrides.pop("workflow", None) or resolve_workflow()
@@ -439,19 +435,19 @@ def build_agent_worker(
         workflow=workflow,
         interventions=interventions,
         publisher=publisher,
-        health_port=overrides.pop("health_port", settings.agent_health_port),
+        health_port=overrides.pop("health_port", settings.agent_worker_health_port),
         **overrides,
     )
 
 
 def main(argv: Any = None) -> int:
-    settings = _deps.StreamingSettings.from_env()
+    settings = get_settings()
     logger = get_logger("early_signal.streaming.agent_worker")
     logger.info(
         "starting_worker",
         worker="agent-worker",
         bootstrap_servers=settings.kafka_bootstrap_servers,
-        topic=settings.risk_scored_topic,
+        topic=settings.kafka_topic_risk_scored,
     )
     worker = build_agent_worker(settings=settings)
     try:

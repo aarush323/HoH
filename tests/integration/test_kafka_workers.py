@@ -31,7 +31,16 @@ from uuid import uuid4
 
 import pytest
 
-from src.streaming import _deps, kafka_base
+from src.core.config import Settings
+from src.core.logging import get_correlation_id
+from src.core.utils import utcnow
+from src.domain import events
+from src.domain.events import (
+    TOPIC_INTERVENTIONS,
+    TOPIC_RISK_SCORED,
+    TOPIC_TELEMETRY_RAW,
+)
+from src.streaming import kafka_base
 from src.streaming.agent_worker import AgentWorker
 from src.streaming.dispatch_worker import DispatchWorker
 from src.streaming.kafka_base import (
@@ -55,7 +64,7 @@ from src.streaming.scoring_worker import ScoringWorker
 
 pytestmark = pytest.mark.asyncio
 
-SETTINGS = _deps.StreamingSettings(kafka_bootstrap_servers="test-broker:9092")
+SETTINGS = Settings(_env_file=None, kafka_bootstrap_servers="test-broker:9092")
 
 # Canonical UUID correlation ids (the domain envelopes reject non-UUID tokens).
 CORR = "11111111-1111-4111-8111-111111111111"
@@ -86,25 +95,6 @@ class NullLogger:
 
     def exception(self, *_: Any, **__: Any) -> None:
         return None
-
-
-class NullMetrics:
-    def __init__(self) -> None:
-        self.counters: list[tuple[str, dict[str, Any], float]] = []
-        self.observations: list[tuple[str, float, dict[str, Any]]] = []
-
-    def inc(
-        self, name: str, labels: Mapping[str, Any] | None = None, amount: float = 1
-    ) -> None:
-        self.counters.append((name, dict(labels or {}), amount))
-
-    def observe(
-        self, name: str, value: float, labels: Mapping[str, Any] | None = None
-    ) -> None:
-        self.observations.append((name, value, dict(labels or {})))
-
-    def render(self) -> str:
-        return ""
 
 
 class FakeProducer:
@@ -197,7 +187,7 @@ class FakeMessage:
         self,
         value: Any,
         *,
-        topic: str = _deps.TOPIC_TELEMETRY,
+        topic: str = TOPIC_TELEMETRY_RAW,
         partition: int = 0,
         offset: int = 0,
         key: str | bytes | None = b"C00001",
@@ -229,7 +219,6 @@ def make_worker(cls: type[KafkaWorker], *, consumer=None, producer=None, **kwarg
         settings=SETTINGS,
         retry_policy=RetryPolicy(attempts=3, base_delay=0.0, max_delay=0.0),
         logger=NullLogger(),
-        metrics=NullMetrics(),
         install_signal_handlers=False,
         **kwargs,
     )
@@ -240,7 +229,7 @@ class FailingWorker(KafkaWorker):
 
     def __init__(self, error: Exception | None = None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self.topics = (_deps.TOPIC_TELEMETRY,)
+        self.topics = (TOPIC_TELEMETRY_RAW,)
         self.group_id = "test-failing-group"
         self.calls = 0
         self.error = error or RuntimeError("poison pill")
@@ -255,7 +244,7 @@ class FlakyWorker(KafkaWorker):
 
     def __init__(self, failures: int = 2, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self.topics = (_deps.TOPIC_TELEMETRY,)
+        self.topics = (TOPIC_TELEMETRY_RAW,)
         self.group_id = "test-flaky-group"
         self.calls = 0
         self.failures = failures
@@ -271,12 +260,12 @@ class CorrelationWorker(KafkaWorker):
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self.topics = (_deps.TOPIC_TELEMETRY,)
+        self.topics = (TOPIC_TELEMETRY_RAW,)
         self.group_id = "test-correlation-group"
         self.observed: list[str | None] = []
 
     async def handle(self, ctx: MessageContext, value: Any) -> None:
-        correlation_id = _deps.current_correlation_id()
+        correlation_id = get_correlation_id()
         self.observed.append(correlation_id)
         await self.send_event(
             "test.output", {"customer_id": ctx.customer_key, "seen": correlation_id}
@@ -287,7 +276,6 @@ class CorrelationWorker(KafkaWorker):
 # Serialization / retry policy
 # ---------------------------------------------------------------------------
 async def test_event_envelope_and_header_roundtrip() -> None:
-    events = _deps.get_events_module()
     from src.domain.schemas import TelemetryRecord46
 
     record = TelemetryRecord46.example_row()
@@ -302,7 +290,7 @@ async def test_event_envelope_and_header_roundtrip() -> None:
     event = events.TelemetryEvent(
         event_id=str(uuid4()),
         correlation_id=CORR,
-        ingested_at=_deps.utcnow(),
+        ingested_at=utcnow(),
         record=record,
     )
     payload = serialize_value(event)
@@ -322,8 +310,8 @@ async def test_event_envelope_and_header_roundtrip() -> None:
     dlq = events.DLQEnvelope(
         event_id=str(uuid4()),
         correlation_id=CORR,
-        failed_at=_deps.utcnow(),
-        source_topic=_deps.TOPIC_TELEMETRY,
+        failed_at=utcnow(),
+        source_topic=TOPIC_TELEMETRY_RAW,
         partition=2,
         offset=99,
         retry_count=3,
@@ -334,12 +322,12 @@ async def test_event_envelope_and_header_roundtrip() -> None:
     dlq_roundtrip = json.loads(serialize_value(dlq))
     assert dlq_roundtrip["partition"] == 2
     assert dlq_roundtrip["retry_count"] == 3
-    assert dlq_roundtrip["source_topic"] == _deps.TOPIC_TELEMETRY
+    assert dlq_roundtrip["source_topic"] == TOPIC_TELEMETRY_RAW
 
     risk = events.RiskScoredEvent(
         event_id=str(uuid4()),
         correlation_id=CORR,
-        scored_at=_deps.utcnow(),
+        scored_at=utcnow(),
         prediction_id=42,
         customer_id="C00001",
         observation_week="2023-05-01",
@@ -371,7 +359,7 @@ async def test_event_envelope_and_header_roundtrip() -> None:
     intervention = events.InterventionEvent(
         event_id=str(uuid4()),
         correlation_id=CORR,
-        occurred_at=_deps.utcnow(),
+        occurred_at=utcnow(),
         intervention_id=7,
         customer_id="C00001",
         observation_week="2023-05-01",
@@ -413,10 +401,10 @@ async def test_poison_pill_routes_to_dlq_and_commits_offset() -> None:
     await worker.poll_once()
 
     assert worker.calls == 3  # 3-attempt retry policy
-    dlq_messages = producer.messages(SETTINGS.dlq_topic)
+    dlq_messages = producer.messages(SETTINGS.kafka_topic_dlq)
     assert len(dlq_messages) == 1
     envelope = dlq_messages[0]
-    assert envelope["source_topic"] == _deps.TOPIC_TELEMETRY
+    assert envelope["source_topic"] == TOPIC_TELEMETRY_RAW
     assert envelope["partition"] == 0
     assert envelope["offset"] == 4
     assert envelope["retry_count"] == 3
@@ -424,7 +412,7 @@ async def test_poison_pill_routes_to_dlq_and_commits_offset() -> None:
     assert envelope["error_message"] == "handler exploded"
     assert envelope["correlation_id"] == CORR_POISON
     assert "C00001" in envelope["raw_payload"]
-    assert producer.headers(SETTINGS.dlq_topic)[0]["correlation_id"] == CORR_POISON
+    assert producer.headers(SETTINGS.kafka_topic_dlq)[0]["correlation_id"] == CORR_POISON
 
     # Poison pill must not stall the partition: offset+1 committed.
     assert consumer.committed_offsets() == [5]
@@ -448,7 +436,7 @@ async def test_no_commit_and_seek_when_dlq_publish_fails() -> None:
     assert consumer.commits == []  # never commit when DLQ publish failed
     assert len(consumer.seeks) == 1
     tp, offset = consumer.seeks[0]
-    assert (tp.topic, tp.partition, offset) == (_deps.TOPIC_TELEMETRY, 0, 11)
+    assert (tp.topic, tp.partition, offset) == (TOPIC_TELEMETRY_RAW, 0, 11)
 
 
 async def test_transient_retry_succeeds_and_commits() -> None:
@@ -460,7 +448,7 @@ async def test_transient_retry_succeeds_and_commits() -> None:
     await worker.poll_once()
 
     assert worker.calls == 3
-    assert producer.messages(SETTINGS.dlq_topic) == []
+    assert producer.messages(SETTINGS.kafka_topic_dlq) == []
     assert consumer.committed_offsets() == [3]
 
 
@@ -625,20 +613,17 @@ def telemetry_payload(
     record["external_shock_flag"] = 1
     record["shock_type"] = "job_loss"
     record.update(extra)
-    event = _deps.build_event(
-        "TelemetryEvent",
-        {
-            "event_id": str(uuid4()),
-            "correlation_id": CORR_SCORE,
-            "ingested_at": _deps.utcnow(),
-            "record": record,
-        },
+    event = events.TelemetryEvent(
+        event_id=str(uuid4()),
+        correlation_id=CORR_SCORE,
+        ingested_at=utcnow(),
+        record=record,
     )
     return json.loads(serialize_value(event))
 
 
 def context(
-    topic: str = _deps.TOPIC_TELEMETRY,
+    topic: str = TOPIC_TELEMETRY_RAW,
     *,
     correlation_id: str = CORR,
     key: str = "C00001",
@@ -669,7 +654,7 @@ async def test_scoring_worker_duplicate_replay_is_idempotent() -> None:
         publisher=publisher,
     )
     payload = telemetry_payload()
-    ctx = context(_deps.TOPIC_TELEMETRY, correlation_id=CORR_SCORE)
+    ctx = context(TOPIC_TELEMETRY_RAW, correlation_id=CORR_SCORE)
 
     await worker.handle(ctx, payload)
     await worker.handle(ctx, payload)  # at-least-once duplicate delivery
@@ -683,17 +668,17 @@ async def test_scoring_worker_duplicate_replay_is_idempotent() -> None:
     assert row["risk_tier"] == "High"
     assert row["prediction_id"] == 101
 
-    risk_events = producer.messages(SETTINGS.risk_scored_topic)
+    risk_events = producer.messages(SETTINGS.kafka_topic_risk_scored)
     assert len(risk_events) == 2
     assert risk_events[0]["customer_id"] == "C00001"
     assert risk_events[0]["risk_tier"] == "High"
     assert risk_events[0]["prediction_id"] == 101
     assert risk_events[0]["fired_rules"][0]["rule_id"] == "RBI_EMI_BOUNCE"
     assert risk_events[0]["top_factors"][0]["feature"] == "salary_drop_pct"
-    assert producer.headers(SETTINGS.risk_scored_topic)[0]["correlation_id"] == CORR_SCORE
+    assert producer.headers(SETTINGS.kafka_topic_risk_scored)[0]["correlation_id"] == CORR_SCORE
     assert producer.sent[0]["key"] == "C00001"
 
-    assert publisher.events and publisher.events[0][0] == SETTINGS.sse_channel
+    assert publisher.events and publisher.events[0][0] == SETTINGS.redis_sse_channel
     delta = publisher.events[0][1]
     assert delta["type"] == "risk_scored"
     assert delta["customer_id"] == "C00001"
@@ -721,7 +706,7 @@ async def test_scoring_worker_invalid_json_is_dead_lettered() -> None:
     await worker.poll_once()
 
     assert scorer.calls == 0
-    envelopes = producer.messages(SETTINGS.dlq_topic)
+    envelopes = producer.messages(SETTINGS.kafka_topic_dlq)
     assert len(envelopes) == 1
     assert envelopes[0]["retry_count"] == 0
     assert envelopes[0]["error_type"] == "JSONDecodeError"
@@ -821,24 +806,21 @@ def risk_payload(
         }
         for rule_id in (["RBI_EMI_BOUNCE"] if fired_rules is None else fired_rules)
     ]
-    event = _deps.build_event(
-        "RiskScoredEvent",
-        {
-            "event_id": str(uuid4()),
-            "correlation_id": CORR_AGENT,
-            "scored_at": _deps.utcnow(),
-            "prediction_id": 101,
-            "customer_id": customer_id,
-            "observation_week": "2023-05-01",
-            "week_idx": 17,
-            "risk_score": score,
-            "risk_tier": tier,
-            "lgb_prob": 0.79,
-            "gru_prob": 0.84,
-            "model_version": "ews-test-1",
-            "top_factors": [],
-            "fired_rules": rules,
-        },
+    event = events.RiskScoredEvent(
+        event_id=str(uuid4()),
+        correlation_id=CORR_AGENT,
+        scored_at=utcnow(),
+        prediction_id=101,
+        customer_id=customer_id,
+        observation_week="2023-05-01",
+        week_idx=17,
+        risk_score=score,
+        risk_tier=tier,
+        lgb_prob=0.79,
+        gru_prob=0.84,
+        model_version="ews-test-1",
+        top_factors=[],
+        fired_rules=rules,
     )
     return json.loads(serialize_value(event))
 
@@ -859,21 +841,21 @@ async def test_agent_worker_emits_pending_approval_and_sse() -> None:
         interventions=interventions,
         publisher=publisher,
     )
-    await worker.handle(context(_deps.TOPIC_RISK_SCORED), risk_payload())
+    await worker.handle(context(TOPIC_RISK_SCORED), risk_payload())
 
     assert compliance.calls == ["C00001"]
     assert len(workflow.calls) == 1
     assert policy.calls[0]["compliance_flags"]["fraud_flag"] is False
     assert policy.calls[0]["risk_tier"] == "High"
 
-    events = producer.messages(SETTINGS.interventions_topic)
-    assert len(events) == 1
-    assert events[0]["status"] == "PENDING_APPROVAL"
-    assert events[0]["intervention_id"] == 77
-    assert events[0]["channel"] == "whatsapp"
-    assert events[0]["method"] == "payment_holiday"
-    assert events[0]["idempotency_key"]
-    assert producer.headers(SETTINGS.interventions_topic)[0]["event_type"] == "intervention.pending_approval"
+    intervention_events = producer.messages(SETTINGS.kafka_topic_interventions)
+    assert len(intervention_events) == 1
+    assert intervention_events[0]["status"] == "PENDING_APPROVAL"
+    assert intervention_events[0]["intervention_id"] == 77
+    assert intervention_events[0]["channel"] == "whatsapp"
+    assert intervention_events[0]["method"] == "payment_holiday"
+    assert intervention_events[0]["idempotency_key"]
+    assert producer.headers(SETTINGS.kafka_topic_interventions)[0]["event_type"] == events.EVENT_TYPE_INTERVENTION
 
     assert publisher.events[0][1]["type"] == "approval_created"
     assert publisher.events[0][1]["graph_thread_id"] == "case:C00001:2023-05-01"
@@ -898,13 +880,13 @@ async def test_agent_worker_hard_stop_bypasses_workflow() -> None:
         interventions=interventions,
         publisher=publisher,
     )
-    await worker.handle(context(_deps.TOPIC_RISK_SCORED), risk_payload(tier="High"))
+    await worker.handle(context(TOPIC_RISK_SCORED), risk_payload(tier="High"))
 
     assert len(interventions.hard_stops) == 1
     assert interventions.hard_stops[0]["reason"] == "Confirmed fraud flag"
     assert workflow.calls == []  # deterministic gate short-circuits the LLM graph
 
-    events = producer.messages(SETTINGS.interventions_topic)
+    events = producer.messages(SETTINGS.kafka_topic_interventions)
     assert len(events) == 1
     assert events[0]["status"] == "HARD_STOPPED"
     assert events[0]["channel"] == "none"
@@ -924,11 +906,11 @@ async def test_agent_worker_skips_low_tier_without_rules() -> None:
         publisher=FakePublisher(),
     )
     await worker.handle(
-        context(_deps.TOPIC_RISK_SCORED),
+        context(TOPIC_RISK_SCORED),
         risk_payload(tier="Low", fired_rules=[]),
     )
     assert workflow.calls == []
-    assert producer.messages(SETTINGS.interventions_topic) == []
+    assert producer.messages(SETTINGS.kafka_topic_interventions) == []
 
 
 # ---------------------------------------------------------------------------
@@ -1004,21 +986,18 @@ def intervention_payload(
     idempotency_key: str = "idem-dispatch-1",
     customer_id: str = "C00001",
 ) -> dict[str, Any]:
-    event = _deps.build_event(
-        "InterventionEvent",
-        {
-            "event_id": str(uuid4()),
-            "correlation_id": CORR_DISPATCH,
-            "occurred_at": _deps.utcnow(),
-            "intervention_id": intervention_id,
-            "customer_id": customer_id,
-            "observation_week": "2023-05-01",
-            "status": status,
-            "channel": channel,
-            "method": "payment_holiday",
-            "actor_id": ACTOR,
-            "idempotency_key": idempotency_key,
-        },
+    event = events.InterventionEvent(
+        event_id=str(uuid4()),
+        correlation_id=CORR_DISPATCH,
+        occurred_at=utcnow(),
+        intervention_id=intervention_id,
+        customer_id=customer_id,
+        observation_week="2023-05-01",
+        status=status,
+        channel=channel,
+        method="payment_holiday",
+        actor_id=ACTOR,
+        idempotency_key=idempotency_key,
     )
     return json.loads(serialize_value(event))
 
@@ -1037,7 +1016,7 @@ async def test_dispatch_worker_transitions_approved_to_executed_once() -> None:
     )
     payload = intervention_payload()
 
-    await worker.handle(context(_deps.TOPIC_INTERVENTIONS), payload)
+    await worker.handle(context(TOPIC_INTERVENTIONS), payload)
     assert store.status["77"] == "EXECUTED"
     assert len(executor.calls) == 1
     assert executor.calls[0]["idempotency_key"] == "idem-dispatch-1"
@@ -1047,7 +1026,7 @@ async def test_dispatch_worker_transitions_approved_to_executed_once() -> None:
     assert publisher.events[0][1]["type"] == "intervention_executed"
 
     # Duplicate delivery of the same approved event must be a no-op.
-    await worker.handle(context(_deps.TOPIC_INTERVENTIONS), payload)
+    await worker.handle(context(TOPIC_INTERVENTIONS), payload)
     assert len(executor.calls) == 1
     assert store.status["77"] == "EXECUTED"
     assert len(publisher.events) == 1
@@ -1065,7 +1044,7 @@ async def test_dispatch_worker_marks_failed_when_executor_declines() -> None:
         publisher=publisher,
     )
     await worker.handle(
-        context(_deps.TOPIC_INTERVENTIONS),
+        context(TOPIC_INTERVENTIONS),
         intervention_payload(channel="email"),
     )
 
@@ -1086,11 +1065,11 @@ async def test_dispatch_worker_skips_voice_and_non_approved_events() -> None:
         publisher=FakePublisher(),
     )
     await worker.handle(
-        context(_deps.TOPIC_INTERVENTIONS),
+        context(TOPIC_INTERVENTIONS),
         intervention_payload(channel="voice"),
     )
     await worker.handle(
-        context(_deps.TOPIC_INTERVENTIONS),
+        context(TOPIC_INTERVENTIONS),
         intervention_payload(status="PENDING_APPROVAL"),
     )
     assert store.claims == 0
@@ -1196,11 +1175,11 @@ async def test_agent_worker_end_to_end_with_real_policy_engine() -> None:
         interventions=FakeAgentInterventions(),
         publisher=publisher,
     )
-    await worker.handle(context(_deps.TOPIC_RISK_SCORED), risk_payload(tier="High"))
+    await worker.handle(context(TOPIC_RISK_SCORED), risk_payload(tier="High"))
 
     # Real PolicyEngine hard-stop: the workflow must never be invoked.
     assert workflow.payload is None
-    events = producer.messages(SETTINGS.interventions_topic)
+    events = producer.messages(SETTINGS.kafka_topic_interventions)
     assert events and events[0]["status"] == "HARD_STOPPED"
 
 
@@ -1231,7 +1210,7 @@ async def test_agent_worker_real_policy_flows_into_workflow_payload() -> None:
         interventions=FakeAgentInterventions(),
         publisher=FakePublisher(),
     )
-    await worker.handle(context(_deps.TOPIC_RISK_SCORED), risk_payload(tier="High"))
+    await worker.handle(context(TOPIC_RISK_SCORED), risk_payload(tier="High"))
 
     assert workflow.payload is not None
     payload = workflow.payload
@@ -1246,7 +1225,7 @@ async def test_agent_worker_real_policy_flows_into_workflow_payload() -> None:
         "kyc_lapsed": False,
     }
     assert payload["fired_rules"][0]["rule_id"] == "RBI_EMI_BOUNCE"
-    events = producer.messages(SETTINGS.interventions_topic)
+    events = producer.messages(SETTINGS.kafka_topic_interventions)
     assert events[0]["status"] == "PENDING_APPROVAL"
     assert events[0]["intervention_id"] == 91
 
@@ -1292,7 +1271,7 @@ async def test_cassandra_adapter_maps_real_store_signatures() -> None:
         "C00001",
         date(2023, 5, 1),
         {
-            "scored_at": _deps.utcnow(),
+            "scored_at": utcnow(),
             "model_version": "m1",
             "total_ms": 12.5,
             "stages": [{"stage": "cassandra_seek"}],

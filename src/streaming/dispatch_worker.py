@@ -23,17 +23,19 @@ import asyncio
 import hashlib
 from typing import Any, Mapping
 
-from . import _deps
-from ._deps import (
+from src.core.config import Settings, get_settings
+from src.core.logging import get_logger
+from src.core.metrics import record_dispatch_outcome, record_sse_publish_failure
+from src.core.utils import (
     as_str,
     call_maybe_async,
     ensure_uuid,
-    get_logger,
+    new_id,
     normalize_token,
     pick,
     to_mapping,
-    validate_event,
 )
+from src.domain.events import InterventionEvent
 from .kafka_base import KafkaWorker, MessageContext, NonRetryableError
 from .ports import (
     EventPublisher,
@@ -66,28 +68,27 @@ class DispatchWorker(KafkaWorker):
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
-        self.topics = (self.settings.interventions_topic,)
-        self.group_id = self.settings.dispatch_group_id
+        self.topics = (self.settings.kafka_topic_interventions,)
+        self.group_id = self.settings.kafka_dispatch_group_id
         self._interventions = interventions
         self._executors = {normalize_token(k): v for k, v in (executors or {}).items()}
         self._publisher = publisher
 
     async def handle(self, ctx: MessageContext, value: Any) -> None:
-        event = validate_event("InterventionEvent", value)
-        fields = to_mapping(event if event is not None else value)
+        event = InterventionEvent.model_validate(value)
+        fields = to_mapping(event)
         status = normalize_token(pick(fields, "status"))
         channel = normalize_token(pick(fields, "channel"))
         customer_id = pick(fields, "customer_id")
         intervention_id = pick(fields, "intervention_id", "id")
         method = normalize_token(pick(fields, "method", "recommended_method")) or None
         correlation_id = ensure_uuid(
-            ctx.correlation_id or fields.get("correlation_id") or _deps.new_id()
+            ctx.correlation_id or fields.get("correlation_id") or new_id()
         )
 
         if status != "approved":
-            self.metrics.inc(
-                "hoh_dispatch_total",
-                {"outcome": "skipped_status", "channel": channel or "none"},
+            record_dispatch_outcome(
+                outcome="skipped_status", channel=channel or "none"
             )
             self.log.info(
                 "dispatch_skipped_status",
@@ -96,9 +97,8 @@ class DispatchWorker(KafkaWorker):
             )
             return
         if channel in {"voice", "none", ""}:
-            self.metrics.inc(
-                "hoh_dispatch_total",
-                {"outcome": "skipped_channel", "channel": channel or "none"},
+            record_dispatch_outcome(
+                outcome="skipped_channel", channel=channel or "none"
             )
             self.log.info(
                 "dispatch_skipped_channel",
@@ -125,9 +125,7 @@ class DispatchWorker(KafkaWorker):
         )
         claim = normalize_claim(claim_raw)
         if claim != "claimed":
-            self.metrics.inc(
-                "hoh_dispatch_total", {"outcome": claim, "channel": channel}
-            )
+            record_dispatch_outcome(outcome=claim, channel=channel)
             self.log.info(
                 "dispatch_claim_skipped",
                 intervention_id=intervention_id,
@@ -195,9 +193,7 @@ class DispatchWorker(KafkaWorker):
                     "correlation_id": correlation_id,
                 }
             )
-            self.metrics.inc(
-                "hoh_dispatch_total", {"outcome": "executed", "channel": channel}
-            )
+            record_dispatch_outcome(outcome="executed", channel=channel)
             self.log.info(
                 "intervention_executed",
                 intervention_id=intervention_id,
@@ -241,9 +237,7 @@ class DispatchWorker(KafkaWorker):
                 "correlation_id": correlation_id,
             }
         )
-        self.metrics.inc(
-            "hoh_dispatch_total", {"outcome": "failed", "channel": channel}
-        )
+        record_dispatch_outcome(outcome="failed", channel=channel)
         self.log.error(
             "intervention_failed",
             intervention_id=intervention_id,
@@ -257,15 +251,15 @@ class DispatchWorker(KafkaWorker):
             return
         try:
             await call_maybe_async(
-                self._publisher.publish, self.settings.sse_channel, payload
+                self._publisher.publish, self.settings.redis_sse_channel, payload
             )
         except Exception as exc:  # noqa: BLE001 - SSE is best-effort
             self.log.warning("sse_publish_failed", error=str(exc))
-            self.metrics.inc("hoh_sse_publish_failures_total", {"worker": self.name})
+            record_sse_publish_failure(worker=self.name)
 
 
 def build_dispatch_worker(
-    settings: _deps.StreamingSettings | None = None, **overrides: Any
+    settings: Settings | None = None, **overrides: Any
 ) -> DispatchWorker:
     """Compose the production worker from canonical adapters."""
     from .wiring import (
@@ -274,7 +268,7 @@ def build_dispatch_worker(
         resolve_executors,
     )
 
-    settings = settings or _deps.StreamingSettings.from_env()
+    settings = settings or get_settings()
     interventions = overrides.pop("interventions", None) or PostgresInterventionWriter()
     executors = overrides.pop("executors", None) or resolve_executors()
     publisher = overrides.pop("publisher", None)
@@ -285,19 +279,19 @@ def build_dispatch_worker(
         interventions=interventions,
         executors=executors,
         publisher=publisher,
-        health_port=overrides.pop("health_port", settings.dispatch_health_port),
+        health_port=overrides.pop("health_port", settings.dispatch_worker_health_port),
         **overrides,
     )
 
 
 def main(argv: Any = None) -> int:
-    settings = _deps.StreamingSettings.from_env()
+    settings = get_settings()
     logger = get_logger("early_signal.streaming.dispatch_worker")
     logger.info(
         "starting_worker",
         worker="dispatch-worker",
         bootstrap_servers=settings.kafka_bootstrap_servers,
-        topic=settings.interventions_topic,
+        topic=settings.kafka_topic_interventions,
     )
     worker = build_dispatch_worker(settings=settings)
     try:

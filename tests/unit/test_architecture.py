@@ -176,3 +176,25 @@ def test_legacy_parallel_trees_do_not_exist() -> None:
         "txn_intelligence",
     ]
     assert not [name for name in legacy if (ROOT / name).exists()]
+
+
+def test_legacy_streaming_dependency_shim_does_not_exist() -> None:
+    assert not (SRC / "streaming" / "_deps.py").exists()
+
+
+def test_runtime_code_has_no_duplicate_event_or_metric_shims() -> None:
+    forbidden = (
+        "StreamingSettings",
+        "get_events_module",
+        "validate_event",
+        "build_event",
+        "_CoreMetricsAdapter",
+        "hoh_dispatch_total",
+    )
+    violations: list[str] = []
+    for path in sorted(SRC.rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        for token in forbidden:
+            if token in text:
+                violations.append(f"{path.relative_to(ROOT)} contains {token}")
+    assert not violations, "\n".join(violations)

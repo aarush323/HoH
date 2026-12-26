@@ -15,14 +15,21 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
-from ._deps import (
+from src.core.utils import (
     as_str,
-    canonical_tier,
     coerce_float,
     normalize_token,
     pick,
     to_mapping,
 )
+
+
+def canonical_tier(value: Any) -> str:
+    """Normalise ``High``/``HIGH``/``RiskTier.HIGH`` to the display value."""
+    token = normalize_token(value)
+    return {"high": "High", "medium": "Medium", "low": "Low"}.get(
+        token, as_str(value) or "Low"
+    )
 
 # ---------------------------------------------------------------------------
 # Dependency protocols

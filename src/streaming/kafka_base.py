@@ -32,18 +32,27 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from . import _deps
-from ._deps import (
-    StreamingSettings,
-    bind_correlation_id,
-    current_correlation_id,
-    ensure_uuid,
+from src.core.config import Settings, get_settings
+from src.core.logging import (
+    bind_correlation_id_token,
+    get_correlation_id,
     get_logger,
-    get_metrics,
-    json_dumps,
-    release_correlation_id,
-    utcnow,
+    reset_correlation_id,
 )
+from src.core.metrics import (
+    metrics_content_type,
+    metrics_payload,
+    observe_kafka_processing,
+    record_dlq_event,
+    record_kafka_commit_failure,
+    record_kafka_consumed,
+    record_kafka_dlq_publish_failure,
+    record_kafka_handler_failure,
+    record_kafka_produced,
+    record_retry,
+)
+from src.core.utils import ensure_uuid, json_dumps, new_id, utcnow
+from src.domain.events import DLQEnvelope, EVENT_TYPE_DLQ, SCHEMA_VERSION
 
 try:  # aiokafka is imported lazily at worker start; this keeps module import cheap
     from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
@@ -59,7 +68,7 @@ except Exception:  # pragma: no cover - exercised when aiokafka is absent
 
 
 DEFAULT_CORRELATION_HEADER = "correlation_id"
-DEFAULT_SCHEMA_VERSION = _deps.SCHEMA_VERSION
+DEFAULT_SCHEMA_VERSION = SCHEMA_VERSION
 
 
 def topic_partition(topic: str, partition: int) -> Any:
@@ -100,11 +109,11 @@ class RetryPolicy:
         return delay
 
     @classmethod
-    def from_settings(cls, settings: StreamingSettings) -> "RetryPolicy":
+    def from_settings(cls, settings: Settings) -> "RetryPolicy":
         return cls(
-            attempts=settings.retry_attempts,
-            base_delay=settings.retry_base_delay,
-            max_delay=settings.retry_max_delay,
+            attempts=settings.kafka_max_retry_attempts,
+            base_delay=settings.kafka_retry_backoff_ms / 1000.0,
+            max_delay=settings.kafka_retry_max_delay_ms / 1000.0,
         )
 
 
@@ -204,16 +213,11 @@ class IdempotentProducer:
         linger_ms: int = 10,
         compression_type: str | None = None,
         producer: Any | None = None,
-        settings: StreamingSettings | None = None,
+        settings: Settings | None = None,
         logger: Any | None = None,
-        metrics: Any | None = None,
     ) -> None:
-        self._settings = settings
-        self._bootstrap = (
-            bootstrap_servers
-            or (settings.kafka_bootstrap_servers if settings else None)
-            or _deps.get_settings().kafka_bootstrap_servers
-        )
+        self._settings = settings or get_settings()
+        self._bootstrap = bootstrap_servers or self._settings.kafka_bootstrap_servers
         self._client_id = client_id
         self._acks = acks
         self._enable_idempotence = enable_idempotence
@@ -224,7 +228,6 @@ class IdempotentProducer:
         self._owns_producer = producer is None
         self._started = False
         self.log = logger or get_logger("early_signal.streaming.producer")
-        self.metrics = metrics or get_metrics()
 
     @property
     def raw(self) -> Any:
@@ -275,7 +278,7 @@ class IdempotentProducer:
         payload = serialize_value(value)
         if headers is None:
             header_list = build_headers(
-                correlation_id or current_correlation_id(),
+                correlation_id or get_correlation_id(),
                 event_type,
                 schema_version or DEFAULT_SCHEMA_VERSION,
             )
@@ -287,9 +290,11 @@ class IdempotentProducer:
         else:
             header_list = list(headers)
         key_bytes = key.encode("utf-8") if isinstance(key, str) else key
-        return await self._producer.send(
+        result = await self._producer.send(
             topic, value=payload, key=key_bytes, headers=header_list
         )
+        record_kafka_produced(topic=topic)
+        return result
 
     async def send_event(
         self,
@@ -304,7 +309,7 @@ class IdempotentProducer:
         fields = event if isinstance(event, Mapping) else {}
         cid = ensure_uuid(
             correlation_id
-            or current_correlation_id()
+            or get_correlation_id()
             or fields.get("correlation_id")
             or getattr(event, "correlation_id", None)
         )
@@ -380,8 +385,8 @@ class HealthServer:
             if path in ("/health", "/healthz", "/ready", "/readyz", "/"):
                 body = json_dumps(self._worker.health_snapshot()).encode("utf-8")
             elif path == "/metrics":
-                content_type = "text/plain; version=0.0.4"
-                body = (self._worker.metrics.render() or "").encode("utf-8")
+                content_type = metrics_content_type()
+                body = metrics_payload()
             else:
                 status = "404 Not Found"
                 body = b'{"error":"not_found"}'
@@ -413,29 +418,27 @@ class KafkaWorker(abc.ABC):
     def __init__(
         self,
         *,
-        settings: StreamingSettings | None = None,
+        settings: Settings | None = None,
         producer: Any | None = None,
         consumer: Any | None = None,
         retry_policy: RetryPolicy | None = None,
-        metrics: Any | None = None,
         logger: Any | None = None,
         poll_timeout_ms: int | None = None,
         max_poll_records: int | None = None,
         health_port: int | None = None,
         install_signal_handlers: bool = True,
     ) -> None:
-        self.settings = settings or _deps.get_settings()
+        self.settings = settings or get_settings()
         self.log = logger or get_logger(f"early_signal.streaming.{self.name}")
-        self.metrics = metrics or get_metrics()
         self.retry = retry_policy or RetryPolicy.from_settings(self.settings)
         self.topics = tuple(self.topics)
         self.poll_timeout_ms = (
-            self.settings.poll_timeout_ms
+            self.settings.kafka_poll_timeout_ms
             if poll_timeout_ms is None
             else int(poll_timeout_ms)
         )
         self.max_poll_records = (
-            self.settings.max_poll_records
+            self.settings.kafka_max_poll_records
             if max_poll_records is None
             else int(max_poll_records)
         )
@@ -490,7 +493,7 @@ class KafkaWorker(abc.ABC):
             group_id=self.group_id,
             client_id=f"{self.name}-{uuid.uuid4().hex[:8]}",
             enable_auto_commit=False,
-            auto_offset_reset="earliest",
+            auto_offset_reset=self.settings.kafka_auto_offset_reset,
             max_poll_records=self.max_poll_records,
         )
 
@@ -501,9 +504,8 @@ class KafkaWorker(abc.ABC):
             self._producer = IdempotentProducer(
                 settings=self.settings,
                 client_id=f"{self.name}-producer",
-                linger_ms=self.settings.producer_linger_ms,
+                linger_ms=self.settings.kafka_producer_linger_ms,
                 logger=self.log,
-                metrics=self.metrics,
             )
         with contextlib.suppress(AttributeError):
             await self._producer.start()
@@ -622,9 +624,7 @@ class KafkaWorker(abc.ABC):
                 self.log.error(
                     "offset_commit_failed", worker=self.name, error=str(exc)
                 )
-                self.metrics.inc(
-                    "hoh_kafka_commit_failures_total", {"worker": self.name}
-                )
+                record_kafka_commit_failure(worker=self.name)
 
     # -- message handling --------------------------------------------------
     def _context(self, message: Any) -> MessageContext:
@@ -666,22 +666,19 @@ class KafkaWorker(abc.ABC):
         log = self.log.bind(
             topic=ctx.topic, partition=ctx.partition, offset=ctx.offset
         ) if hasattr(self.log, "bind") else self.log
-        token = bind_correlation_id(ctx.correlation_id)
+        _cid, token = bind_correlation_id_token(ctx.correlation_id)
         try:
             try:
                 value = decode_value(ctx.raw_value)
             except Exception as exc:
-                self.metrics.inc(
-                    "hoh_kafka_messages_total",
-                    {"worker": self.name, "topic": ctx.topic, "status": "poison"},
-                )
+                record_kafka_consumed(topic=ctx.topic, status="poison")
                 return await self._route_to_dlq(ctx, exc, attempts=0, log=log)
             if ctx.correlation_id is None and isinstance(value, Mapping):
                 candidate = value.get("correlation_id")
                 if candidate:
                     ctx.correlation_id = ensure_uuid(candidate)
-                    release_correlation_id(token)
-                    token = bind_correlation_id(ctx.correlation_id)
+                    reset_correlation_id(token)
+                    _cid, token = bind_correlation_id_token(ctx.correlation_id)
             attempts = 0
             last_error: BaseException | None = None
             while attempts < self.retry.attempts:
@@ -690,14 +687,9 @@ class KafkaWorker(abc.ABC):
                     await self.handle(ctx, value)
                     elapsed = time.perf_counter() - started
                     self._messages_processed += 1
-                    self.metrics.inc(
-                        "hoh_kafka_messages_total",
-                        {"worker": self.name, "topic": ctx.topic, "status": "processed"},
-                    )
-                    self.metrics.observe(
-                        "hoh_kafka_processing_seconds",
-                        elapsed,
-                        {"worker": self.name, "topic": ctx.topic},
+                    record_kafka_consumed(topic=ctx.topic, status="ok")
+                    observe_kafka_processing(
+                        elapsed, worker=self.name, topic=ctx.topic
                     )
                     log.info("message_processed", attempts=attempts, duration_ms=round(elapsed * 1000, 2))
                     return True
@@ -713,31 +705,26 @@ class KafkaWorker(abc.ABC):
                         error_type=type(exc).__name__,
                         error=str(exc),
                     )
-                    self.metrics.inc(
-                        "hoh_kafka_handler_failures_total",
-                        {
-                            "worker": self.name,
-                            "topic": ctx.topic,
-                            "error_type": type(exc).__name__,
-                        },
+                    record_kafka_handler_failure(
+                        worker=self.name,
+                        topic=ctx.topic,
+                        error_type=type(exc).__name__,
                     )
                     if not retryable or attempts >= self.retry.attempts:
                         break
                     delay = self.retry.delay_for(attempts)
-                    stale_token = token
+                    record_retry(topic=ctx.topic, attempt=attempts)
                     if delay:
                         await asyncio.sleep(delay)
-                    token = stale_token
             assert last_error is not None
-            self.metrics.inc(
-                "hoh_kafka_messages_total",
-                {"worker": self.name, "topic": ctx.topic, "status": "dead_letter"},
-            )
-            return await self._route_to_dlq(
+            committed = await self._route_to_dlq(
                 ctx, last_error, attempts=attempts, log=log
             )
+            if committed:
+                record_kafka_consumed(topic=ctx.topic, status="dlq")
+            return committed
         finally:
-            release_correlation_id(token)
+            reset_correlation_id(token)
 
     async def _route_to_dlq(
         self,
@@ -763,9 +750,12 @@ class KafkaWorker(abc.ABC):
             if isinstance(ctx.raw_value, bytes)
             else str(ctx.raw_value or "")
         )
+        correlation_id = ensure_uuid(
+            ctx.correlation_id or get_correlation_id() or new_id()
+        )
         fields: dict[str, Any] = {
-            "event_id": _deps.new_id(),
-            "correlation_id": ensure_uuid(ctx.correlation_id or _deps.new_id()),
+            "event_id": new_id(),
+            "correlation_id": correlation_id,
             "failed_at": utcnow(),
             "source_topic": ctx.topic,
             "partition": ctx.partition,
@@ -775,16 +765,10 @@ class KafkaWorker(abc.ABC):
             "error_message": (str(exc) or type(exc).__name__)[:4000],
             "raw_payload": (raw_text or "<empty>")[:65536],
         }
-        try:
-            envelope: Any = getattr(
-                _deps.get_events_module(), "DLQEnvelope", None
-            )
-            payload = envelope(**fields) if envelope is not None else fields
-        except Exception:
-            payload = fields
+        payload = DLQEnvelope(**fields)
         try:
             await self._producer.send(
-                self.settings.dlq_topic,
+                self.settings.kafka_topic_dlq,
                 value=serialize_value(payload),
                 key=(
                     customer_key.encode("utf-8")
@@ -792,9 +776,9 @@ class KafkaWorker(abc.ABC):
                     else customer_key
                 ),
                 headers=build_headers(
-                    ensure_uuid(ctx.correlation_id),
-                    "predelinquency.dlq",
-                    self.settings.schema_version,
+                    correlation_id,
+                    EVENT_TYPE_DLQ,
+                    SCHEMA_VERSION,
                     extra={"source_topic": ctx.topic},
                 ),
             )
@@ -805,16 +789,10 @@ class KafkaWorker(abc.ABC):
                 offset=ctx.offset,
                 error=str(dlq_exc),
             )
-            self.metrics.inc(
-                "hoh_kafka_dlq_publish_failures_total",
-                {"worker": self.name, "topic": ctx.topic},
-            )
+            record_kafka_dlq_publish_failure(worker=self.name, topic=ctx.topic)
             return False
         self._messages_dlq += 1
-        self.metrics.inc(
-            "hoh_kafka_dlq_total",
-            {"worker": self.name, "topic": ctx.topic},
-        )
+        record_dlq_event(source_topic=ctx.topic, error_type=type(exc).__name__)
         log.error(
             "message_dead_lettered",
             retry_count=attempts,
@@ -835,9 +813,9 @@ class KafkaWorker(abc.ABC):
         """Produce an event with standard headers via the injected producer."""
         payload = serialize_value(event)
         headers = build_headers(
-            ensure_uuid(correlation_id or current_correlation_id()),
+            ensure_uuid(correlation_id or get_correlation_id()),
             event_type,
-            self.settings.schema_version,
+            SCHEMA_VERSION,
         )
         key_bytes = key.encode("utf-8") if isinstance(key, str) else key
         return await self._producer.send(

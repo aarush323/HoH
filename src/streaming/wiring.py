@@ -20,15 +20,18 @@ import os
 from contextlib import asynccontextmanager
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from . import _deps
-from ._deps import (
+from src.core.config import Settings
+from src.core.logging import get_logger
+from src.core.utils import (
+    await_maybe,
     call_maybe_async,
     call_with_supported_kwargs,
-    get_logger,
     json_dumps,
+    jsonable,
     normalize_token,
     pick,
     to_mapping,
+    uuid_or_none,
 )
 from .ports import (
     CaseWorkflow,
@@ -395,7 +398,7 @@ class PostgresScorePersistence:
                 latest_risk_tier=score.risk_tier,
                 shock_type=record.get("shock_type"),
                 latest_shock_type=record.get("shock_type"),
-                correlation_id=_deps.uuid_or_none(correlation_id),
+                correlation_id=uuid_or_none(correlation_id),
                 record=dict(record),
                 commit=False,
             )
@@ -410,11 +413,11 @@ class PostgresScorePersistence:
                 risk_tier=score.risk_tier,
                 lgb_prob=score.lgb_prob,
                 gru_prob=score.gru_prob,
-                top_factors=_deps.jsonable(score.top_factors),
-                fired_rules=_deps.jsonable(score.fired_rules),
-                attention_weights=_deps.jsonable(score.attention_weights),
+                top_factors=jsonable(score.top_factors),
+                fired_rules=jsonable(score.fired_rules),
+                attention_weights=jsonable(score.attention_weights),
                 meta_raw_prob=None,
-                correlation_id=_deps.uuid_or_none(correlation_id),
+                correlation_id=uuid_or_none(correlation_id),
                 commit=False,
             )
             await session.commit()
@@ -509,7 +512,7 @@ class PolicyEngineAdapter:
                     flags.get("existing_restructuring", False)
                 ),
                 "kyc_lapsed": bool(flags.get("kyc_lapsed", False)),
-                "fired_rules": _deps.jsonable(list(fired_rules)),
+                "fired_rules": jsonable(list(fired_rules)),
             }
             return await call_maybe_async(
                 evaluate_flags,
@@ -610,7 +613,7 @@ class AgenticCaseWorkflowAdapter:
             "product_type": product_type,
             "account_vintage_months": account_vintage_months,
             "missed_emi_count_rolling": missed_emi_count_rolling,
-            "fired_rules": _deps.jsonable(list(fired_rules)),
+            "fired_rules": jsonable(list(fired_rules)),
             "correlation_id": correlation_id,
             "compliance_flags": dict(compliance_flags),
             "graph_thread_id": f"case:{customer_id}:{week}",
@@ -841,7 +844,7 @@ class PostgresInterventionWriter:
                 status="HARD_STOPPED",
                 risk_score=risk_score,
                 risk_tier=risk_tier,
-                correlation_id=_deps.uuid_or_none(correlation_id),
+                correlation_id=uuid_or_none(correlation_id),
                 idempotency_key=idempotency_key,
                 actor_role="SYSTEM",
                 commit=False,
@@ -891,7 +894,7 @@ class PostgresInterventionWriter:
                 outreach_message=None,
                 message_tone=None,
                 idempotency_key=idempotency_key,
-                correlation_id=_deps.uuid_or_none(correlation_id),
+                correlation_id=uuid_or_none(correlation_id),
                 commit=False,
             )
             await session.commit()
@@ -1016,7 +1019,7 @@ class PostgresInterventionWriter:
 # Redis SSE publisher
 # ---------------------------------------------------------------------------
 class RedisEventPublisher:
-    def __init__(self, settings: _deps.StreamingSettings) -> None:
+    def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._client: Any | None = None
 
@@ -1038,7 +1041,7 @@ class RedisEventPublisher:
                     continue
                 if callable(candidate) and not hasattr(candidate, "publish"):
                     candidate = candidate()
-                client = await _deps.await_maybe(candidate)
+                client = await await_maybe(candidate)
                 if client is not None:
                     break
         if client is None:
@@ -1057,7 +1060,7 @@ class RedisEventPublisher:
     async def close(self) -> None:
         if self._client is not None:
             with contextlib.suppress(Exception):
-                await _deps.await_maybe(self._client.close())
+                await await_maybe(self._client.close())
             self._client = None
 
 

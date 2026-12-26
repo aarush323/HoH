@@ -32,8 +32,8 @@ Known violations at baseline:
      maps, logging/correlation, JSON helpers, and reflection probing.
    - `src/api/deps.py` and `src/api/adapters.py` use large alias/reflection probing
      to discover collaborators and support sync/async session styles.
-   - `src/streaming/_deps.py` duplicates event topics/models, logging, metrics,
-     utility coercers, and env settings.
+   - `src/streaming/_deps.py` duplicated event topics/models, logging, metrics,
+     utility coercers, and env settings. **Fixed in Batch 003; deleted.**
    - `src/streaming/wiring.py` contains adapter alias probing and build composition.
    - `src/streaming/ports.py` performs tolerant normalization across many aliases.
 
@@ -42,10 +42,11 @@ Known violations at baseline:
 | State | Authoritative owner | Other copies / notes |
 | --- | --- | --- |
 | Business vocabulary | `src.domain.enums` | Voice local VoiceStage/outcome duplicates removed in Batch 001. API `_compat` still has role/status maps. |
-| Event schemas/topics | `src.domain.events` | `src.streaming._deps` has fallback copies and duplicate topic constants. |
-| Configuration | `src.core.config.Settings` | `ApiSettings` in `src.api._compat`; `StreamingSettings` in `src.streaming._deps`; env conventions differ. |
-| Logging/correlation | `src.core.logging` | `src.api._compat` and `src.streaming._deps` have local contextvars/adapters. |
-| Metrics | `src.core.metrics` | `src.streaming._deps` wraps/duplicates metrics facade. |
+| Event schemas/topics | `src.domain.events` | Streaming `_deps` fallback copies removed in Batch 003; workers/tests emit canonical event types and schema version. |
+| Configuration | `src.core.config.Settings` | Streaming `StreamingSettings` removed in Batch 003; `ApiSettings` remains in `src.api._compat`. |
+| Logging/correlation | `src.core.logging` | Streaming `_deps` wrappers removed in Batch 003; `src.api._compat` still has local contextvars/adapters. |
+| Metrics | `src.core.metrics` | Streaming `_deps` facade removed in Batch 003; all worker metrics use `early_signal_` helpers. |
+| Pure shared utilities | `src.core.utils` | Created in Batch 003; streaming, wiring, replay, and tests consume it instead of `_deps`. |
 | ML scoring | `src.ml.service.ScorerService` | API/streaming wiring adapters wrap with alias probing. |
 | Deterministic policy | `src.domain.policy.PolicyEngine` | Streaming `PolicyEngineAdapter` adapts interface; route probes methods. |
 | Interventions RBAC/state | Postgres repo `src.storage.postgres.repos.interventions` + `src.domain.enums` | API fakes/routes use alias kwargs and probing. |
@@ -55,8 +56,9 @@ Known violations at baseline:
 ## Duplicate implementations
 
 - Voice `VoiceStage`, outcome literals, turn default/bounds -> domain enums (**Batch 001**).
-- Streaming event/topic constants vs `src.domain.events`.
-- Streaming logging/metrics wrappers vs `src.core.logging` / `src.core.metrics`.
+- Streaming event/topic constants vs `src.domain.events` (**Batch 003**, `_deps` deleted).
+- Streaming logging/metrics wrappers vs `src.core.logging` / `src.core.metrics` (**Batch 003**).
+- Streaming utility coercers/env settings vs `src.core.utils` / `src.core.config.Settings` (**Batch 003**).
 - API config/role/status/logging/JSON helpers vs `core`/`domain`.
 - Multiple scoring/persistence discovery aliases across API and streaming adapters.
 - Sync+async repository execution paths in `src.api.adapters`.

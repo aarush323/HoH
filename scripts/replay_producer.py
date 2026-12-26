@@ -40,11 +40,25 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.streaming import _deps  # noqa: E402
+from src.core.config import get_settings  # noqa: E402
+from src.core.utils import (  # noqa: E402
+    jsonable,
+    new_id,
+    parse_date,
+    utcnow,
+)
+from src.domain.events import (  # noqa: E402
+    TOPIC_TELEMETRY_RAW,
+    TelemetryEvent,
+    kafka_headers,
+)
 from src.streaming.kafka_base import IdempotentProducer, serialize_value  # noqa: E402
 
-DEFAULT_CSV = REPO_ROOT / "pipeline" / "pre_delinquency_dataset.csv"
-DEFAULT_TOPIC = _deps.TOPIC_TELEMETRY
+SETTINGS = get_settings()
+DEFAULT_CSV = Path(SETTINGS.replay_csv_path)
+if not DEFAULT_CSV.is_absolute():
+    DEFAULT_CSV = REPO_ROOT / DEFAULT_CSV
+DEFAULT_TOPIC = TOPIC_TELEMETRY_RAW
 DEFAULT_DEDUP_KEY = "replay:producer:sent"
 LABEL_COLUMN = "will_default_next_2_4_weeks"
 
@@ -78,8 +92,8 @@ INT_COLUMNS = {
 
 
 def _log(level: str, event: str, **fields: Any) -> None:
-    payload = {"level": level, "event": event, "ts": _deps.utcnow().isoformat()}
-    payload.update(_deps.jsonable(fields))
+    payload = {"level": level, "event": event, "ts": utcnow().isoformat()}
+    payload.update(jsonable(fields))
     print(json.dumps(payload, ensure_ascii=False), file=sys.stderr, flush=True)
 
 
@@ -129,14 +143,13 @@ def build_record(row: Mapping[str, str]) -> dict[str, Any]:
     }
 
 
-def build_telemetry_event(record: Mapping[str, Any], correlation_id: str) -> Any:
-    fields = {
-        "event_id": _deps.new_id(),
-        "correlation_id": correlation_id,
-        "ingested_at": _deps.utcnow(),
-        "record": dict(record),
-    }
-    return _deps.build_event("TelemetryEvent", fields)
+def build_telemetry_event(record: Mapping[str, Any], correlation_id: str) -> TelemetryEvent:
+    return TelemetryEvent(
+        event_id=new_id(),
+        correlation_id=correlation_id,
+        ingested_at=utcnow(),
+        record=dict(record),
+    )
 
 
 def _select_held_out(csv_path: Path, count: int) -> set[str]:
@@ -257,8 +270,8 @@ async def replay(args: argparse.Namespace) -> int:
         _log("error", "csv_not_found", path=str(csv_path))
         return 2
     customers = _resolve_customers(args, csv_path)
-    start_week = _deps.parse_date(args.start_week)
-    end_week = _deps.parse_date(args.end_week)
+    start_week = parse_date(args.start_week)
+    end_week = parse_date(args.end_week)
     dedup = RedisDedup(
         args.redis_url, args.dedup_key, args.dedup_ttl, enabled=not args.no_dedup
     )
@@ -279,7 +292,7 @@ async def replay(args: argparse.Namespace) -> int:
     started_at = time.monotonic()
     next_at = time.monotonic()
     interval = 1.0 / args.rate if args.rate > 0 else 0.0
-    batch: list[tuple[Mapping[str, Any], str, str]] = []
+    batch: list[tuple[Mapping[str, Any], str, str, str, list[tuple[str, bytes]]]] = []
 
     async def flush_batch() -> None:
         nonlocal next_at
@@ -295,17 +308,13 @@ async def replay(args: argparse.Namespace) -> int:
                     args.topic,
                     value=serialize_value(payload),
                     key=customer_id.encode("utf-8"),
-                    headers=[
-                        ("correlation_id", correlation_id.encode("utf-8")),
-                        ("event_type", b"telemetry.weekly"),
-                        ("schema_version", _deps.SCHEMA_VERSION.encode("utf-8")),
-                    ],
+                    headers=headers,
                 )
-                for payload, customer_id, correlation_id, _member in batch
+                for payload, customer_id, _correlation_id, _member, headers in batch
             ],
             return_exceptions=True,
         )
-        for (payload, customer_id, correlation_id, member), result in zip(batch, results):
+        for (payload, customer_id, correlation_id, member, _headers), result in zip(batch, results):
             if isinstance(result, BaseException):
                 stats["failed"] += 1
                 dedup.release(customer_id, member)
@@ -342,7 +351,7 @@ async def replay(args: argparse.Namespace) -> int:
                 if customers is not None and customer_id not in customers:
                     stats["filtered"] += 1
                     continue
-                week = _deps.parse_date(week_text)
+                week = parse_date(week_text)
                 if not _within_week_range(week, start_week, end_week):
                     stats["filtered"] += 1
                     continue
@@ -355,12 +364,12 @@ async def replay(args: argparse.Namespace) -> int:
                     if args.correlation_id
                     else str(uuid.uuid4())
                 )
-                payload = build_telemetry_event(record, correlation_id)
-                if hasattr(payload, "model_dump"):
-                    payload = payload.model_dump()
-                elif not isinstance(payload, Mapping):
-                    payload = _deps.to_mapping(payload)
-                batch.append((payload, customer_id, correlation_id, week_text))
+                event = build_telemetry_event(record, correlation_id)
+                payload = event.model_dump()
+                headers = kafka_headers(event)
+                batch.append(
+                    (payload, customer_id, correlation_id, week_text, headers)
+                )
                 stats["weeks"] += 1
                 if len(batch) >= max(1, args.batch_size):
                     await flush_batch()
@@ -404,29 +413,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--csv",
-        default=os.getenv("REPLAY_CSV", str(DEFAULT_CSV)),
-        help="CSV dataset path (env REPLAY_CSV).",
+        default=str(DEFAULT_CSV),
+        help="CSV dataset path (env REPLAY_CSV_PATH).",
     )
     parser.add_argument(
         "--bootstrap-servers",
-        default=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9093"),
+        default=SETTINGS.kafka_bootstrap_servers,
         help="Kafka bootstrap servers (env KAFKA_BOOTSTRAP_SERVERS).",
     )
     parser.add_argument(
         "--topic",
-        default=os.getenv("KAFKA_TELEMETRY_TOPIC", DEFAULT_TOPIC),
-        help="Target topic (env KAFKA_TELEMETRY_TOPIC).",
+        default=SETTINGS.kafka_topic_telemetry,
+        help="Target topic (env KAFKA_TOPIC_TELEMETRY).",
     )
     parser.add_argument(
         "--rate",
         type=float,
-        default=_env_float("REPLAY_RATE", 20.0),
-        help="Events per second; 0 disables throttling (env REPLAY_RATE).",
+        default=SETTINGS.replay_rate_per_second,
+        help="Events per second; 0 disables throttling (env REPLAY_RATE_PER_SECOND).",
     )
     parser.add_argument(
         "--batch-size",
         type=int,
-        default=_env_int("REPLAY_BATCH_SIZE", 25),
+        default=SETTINGS.replay_batch_size,
         help="Events produced per awaiting batch (env REPLAY_BATCH_SIZE).",
     )
     parser.add_argument(
@@ -454,7 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--redis-url",
-        default=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
+        default=SETTINGS.redis_url,
         help="Redis URL for atomic SADD dedup (env REDIS_URL).",
     )
     parser.add_argument(
@@ -481,7 +490,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional deterministic correlation-id prefix.",
     )
     parser.add_argument(
-        "--linger-ms", type=int, default=_env_int("KAFKA_PRODUCER_LINGER_MS", 10)
+        "--linger-ms", type=int, default=SETTINGS.kafka_producer_linger_ms
     )
     parser.add_argument(
         "--log-every", type=int, default=_env_int("REPLAY_LOG_EVERY", 500)

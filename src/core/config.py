@@ -128,6 +128,14 @@ class Settings(BaseSettings):
     kafka_replication_factor: int = Field(default=1, ge=1, le=5)
     kafka_max_retry_attempts: int = Field(default=3, ge=1, le=20)
     kafka_retry_backoff_ms: int = Field(default=250, ge=10)
+    kafka_retry_max_delay_ms: int = Field(default=5000, ge=10)
+    kafka_producer_linger_ms: int = Field(default=10, ge=0, le=1000)
+    kafka_scoring_group_id: str = Field(default="scoring-worker", max_length=128)
+    kafka_agent_group_id: str = Field(default="agent-worker", max_length=128)
+    kafka_dispatch_group_id: str = Field(default="dispatch-worker", max_length=128)
+    scoring_worker_health_port: int = Field(default=9101, ge=1, le=65535)
+    agent_worker_health_port: int = Field(default=9102, ge=1, le=65535)
+    dispatch_worker_health_port: int = Field(default=9103, ge=1, le=65535)
 
     # --------------------------------------------------------------- redis
     redis_url: str = "redis://redis:6379/0"
@@ -235,6 +243,10 @@ class Settings(BaseSettings):
         if not 0.0 <= self.ews_medium_threshold <= self.ews_high_threshold <= 1.0:
             raise ValueError(
                 "EWS_MEDIUM_THRESHOLD must be <= EWS_HIGH_THRESHOLD (both in [0, 1])"
+            )
+        if self.kafka_retry_max_delay_ms < self.kafka_retry_backoff_ms:
+            raise ValueError(
+                "KAFKA_RETRY_MAX_DELAY_MS must be >= KAFKA_RETRY_BACKOFF_MS"
             )
         return self
 

@@ -39,6 +39,13 @@ __all__ = [
     "VOICE_TURN_TTS_SECONDS",
     "KAFKA_MESSAGES_CONSUMED_TOTAL",
     "KAFKA_MESSAGES_PRODUCED_TOTAL",
+    "KAFKA_PROCESSING_DURATION_SECONDS",
+    "KAFKA_HANDLER_FAILURES_TOTAL",
+    "KAFKA_COMMIT_FAILURES_TOTAL",
+    "KAFKA_DLQ_PUBLISH_FAILURES_TOTAL",
+    "SSE_PUBLISH_FAILURES_TOTAL",
+    "AGENT_CASES_TOTAL",
+    "DISPATCH_OUTCOMES_TOTAL",
     "POLICY_DECISIONS_TOTAL",
     "INTERVENTIONS_TOTAL",
     # helpers
@@ -53,6 +60,13 @@ __all__ = [
     "observe_voice_turn",
     "record_kafka_consumed",
     "record_kafka_produced",
+    "observe_kafka_processing",
+    "record_kafka_handler_failure",
+    "record_kafka_commit_failure",
+    "record_kafka_dlq_publish_failure",
+    "record_sse_publish_failure",
+    "record_agent_case",
+    "record_dispatch_outcome",
     "record_policy_decision",
     "record_intervention_transition",
     "scoring_timer",
@@ -249,15 +263,97 @@ KAFKA_MESSAGES_PRODUCED_TOTAL = Counter(
     labelnames=("topic",),
 )
 
+KAFKA_PROCESSING_DURATION_SECONDS = Histogram(
+    f"{PREFIX}_kafka_processing_seconds",
+    "Kafka worker message processing duration.",
+    labelnames=("worker", "topic"),
+    buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 15.0),
+)
+
+KAFKA_HANDLER_FAILURES_TOTAL = Counter(
+    f"{PREFIX}_kafka_handler_failures_total",
+    "Kafka worker handler failures by error type.",
+    labelnames=("worker", "topic", "error_type"),
+)
+
+KAFKA_COMMIT_FAILURES_TOTAL = Counter(
+    f"{PREFIX}_kafka_commit_failures_total",
+    "Kafka worker offset commit failures.",
+    labelnames=("worker",),
+)
+
+KAFKA_DLQ_PUBLISH_FAILURES_TOTAL = Counter(
+    f"{PREFIX}_kafka_dlq_publish_failures_total",
+    "Kafka worker dead-letter publish failures.",
+    labelnames=("worker", "topic"),
+)
+
+SSE_PUBLISH_FAILURES_TOTAL = Counter(
+    f"{PREFIX}_sse_publish_failures_total",
+    "Best-effort SSE publication failures.",
+    labelnames=("worker",),
+)
+
+AGENT_CASES_TOTAL = Counter(
+    f"{PREFIX}_agent_cases_total",
+    "Agentic case outcomes by disposition and risk tier.",
+    labelnames=("outcome", "tier"),
+)
+
+DISPATCH_OUTCOMES_TOTAL = Counter(
+    f"{PREFIX}_dispatch_outcomes_total",
+    "Dispatch worker outcomes by disposition and channel.",
+    labelnames=("outcome", "channel"),
+)
+
 
 def record_kafka_consumed(*, topic: str, status: str = "ok") -> None:
-    """Count one consumed message (status: ok | retry | dlq | skipped)."""
+    """Count one consumed message (status: ok | retry | dlq | poison | skipped)."""
     KAFKA_MESSAGES_CONSUMED_TOTAL.labels(topic=topic, status=status).inc()
 
 
 def record_kafka_produced(*, topic: str) -> None:
     """Count one produced message."""
     KAFKA_MESSAGES_PRODUCED_TOTAL.labels(topic=topic).inc()
+
+
+def observe_kafka_processing(seconds: float, *, worker: str, topic: str) -> None:
+    """Record one message's handler duration in seconds."""
+    KAFKA_PROCESSING_DURATION_SECONDS.labels(worker=worker, topic=topic).observe(
+        max(seconds, 0.0)
+    )
+
+
+def record_kafka_handler_failure(*, worker: str, topic: str, error_type: str) -> None:
+    """Count one handler failure."""
+    KAFKA_HANDLER_FAILURES_TOTAL.labels(
+        worker=worker, topic=topic, error_type=error_type[:120]
+    ).inc()
+
+
+def record_kafka_commit_failure(*, worker: str) -> None:
+    """Count one offset commit failure."""
+    KAFKA_COMMIT_FAILURES_TOTAL.labels(worker=worker).inc()
+
+
+def record_kafka_dlq_publish_failure(*, worker: str, topic: str) -> None:
+    """Count one DLQ publication failure."""
+    KAFKA_DLQ_PUBLISH_FAILURES_TOTAL.labels(worker=worker, topic=topic).inc()
+
+
+def record_sse_publish_failure(*, worker: str) -> None:
+    """Count one best-effort SSE publish failure."""
+    SSE_PUBLISH_FAILURES_TOTAL.labels(worker=worker).inc()
+
+
+def record_agent_case(*, outcome: str, tier: str) -> None:
+    """Count one agentic case outcome."""
+    AGENT_CASES_TOTAL.labels(outcome=outcome, tier=tier).inc()
+
+
+def record_dispatch_outcome(*, outcome: str, channel: str) -> None:
+    """Count one dispatch worker outcome."""
+    DISPATCH_OUTCOMES_TOTAL.labels(outcome=outcome, channel=channel).inc()
 
 
 # ---------------------------------------------------------------------------

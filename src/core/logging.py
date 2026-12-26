@@ -27,6 +27,8 @@ __all__ = [
     "new_correlation_id",
     "ensure_correlation_id",
     "bind_correlation_id",
+    "bind_correlation_id_token",
+    "reset_correlation_id",
     "get_correlation_id",
     "clear_correlation_id",
     "correlation_context",
@@ -74,6 +76,26 @@ def bind_correlation_id(correlation_id: str | uuid.UUID | None = None) -> str:
     _correlation_id.set(cid)
     structlog.contextvars.bind_contextvars(correlation_id=cid)
     return cid
+
+
+def bind_correlation_id_token(
+    correlation_id: str | uuid.UUID | None = None,
+) -> tuple[str, Token[str | None]]:
+    """Bind the correlation id and return its reset token for scoped tasks."""
+    cid = ensure_correlation_id(correlation_id)
+    token = _correlation_id.set(cid)
+    structlog.contextvars.bind_contextvars(correlation_id=cid)
+    return cid, token
+
+
+def reset_correlation_id(token: Token[str | None]) -> None:
+    """Restore the previous correlation id after :func:`bind_correlation_id_token`."""
+    _correlation_id.reset(token)
+    previous = _correlation_id.get()
+    if previous is None:
+        structlog.contextvars.unbind_contextvars("correlation_id")
+    else:
+        structlog.contextvars.bind_contextvars(correlation_id=previous)
 
 
 def get_correlation_id() -> str | None:

@@ -26,18 +26,28 @@ import time
 from datetime import date
 from typing import Any, Mapping
 
-from . import _deps
-from ._deps import (
-    build_event,
+from src.core.config import Settings, get_settings
+from src.core.logging import get_logger
+from src.core.metrics import (
+    observe_scoring_duration,
+    record_scoring_job,
+    record_sse_publish_failure,
+)
+from src.core.utils import (
     call_maybe_async,
     coerce_int,
     ensure_uuid,
-    get_logger,
+    jsonable,
+    new_id,
     parse_date,
     pick,
     to_mapping,
     utcnow,
-    validate_event,
+)
+from src.domain.events import (
+    EVENT_TYPE_RISK_SCORED,
+    RiskScoredEvent,
+    TelemetryEvent,
 )
 from .kafka_base import KafkaWorker, MessageContext, NonRetryableError
 from .ports import (
@@ -159,8 +169,8 @@ class ScoringWorker(KafkaWorker):
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
-        self.topics = (self.settings.telemetry_topic,)
-        self.group_id = self.settings.scoring_group_id
+        self.topics = (self.settings.kafka_topic_telemetry,)
+        self.group_id = self.settings.kafka_scoring_group_id
         self._store = feature_store
         self._scorer = scorer
         self._predictions = predictions
@@ -170,12 +180,9 @@ class ScoringWorker(KafkaWorker):
     # -- handler -----------------------------------------------------------
     async def handle(self, ctx: MessageContext, value: Any) -> None:
         started = time.perf_counter()
-        event = validate_event("TelemetryEvent", value)
-        event_fields = to_mapping(event if event is not None else value)
+        event = TelemetryEvent.model_validate(value)
+        event_fields = to_mapping(event)
         record = to_mapping(event_fields.get("record"))
-        if not record:
-            # Tolerate a bare TelemetryRecord46 payload (e.g. legacy replay).
-            record = to_mapping(value)
         customer_id = _require_customer_id(record, event_fields)
         week = parse_date(
             record.get("observation_week") or event_fields.get("observation_week")
@@ -185,7 +192,7 @@ class ScoringWorker(KafkaWorker):
         correlation_id = ensure_uuid(
             ctx.correlation_id
             or event_fields.get("correlation_id")
-            or _deps.new_id()
+            or new_id()
         )
 
         # Cassandra's snapshot carries the per-customer sequence index; the
@@ -245,7 +252,7 @@ class ScoringWorker(KafkaWorker):
             elapsed_ms=elapsed_ms,
         )
         await self.send_event(
-            self.settings.risk_scored_topic,
+            self.settings.kafka_topic_risk_scored,
             self._build_risk_event(
                 customer_id=customer_id,
                 week=week,
@@ -256,7 +263,7 @@ class ScoringWorker(KafkaWorker):
             ),
             key=customer_id,
             correlation_id=correlation_id,
-            event_type="risk.scored",
+            event_type=EVENT_TYPE_RISK_SCORED,
         )
         await self._publish_sse(
             {
@@ -274,15 +281,10 @@ class ScoringWorker(KafkaWorker):
                 "fired_rules": score_view.fired_rules,
             }
         )
-        self.metrics.observe(
-            "hoh_scoring_duration_seconds",
-            time.perf_counter() - started,
-            {"worker": self.name},
+        observe_scoring_duration(
+            time.perf_counter() - started, stage="total"
         )
-        self.metrics.inc(
-            "hoh_scoring_events_total",
-            {"outcome": "scored", "risk_tier": score_view.risk_tier},
-        )
+        record_scoring_job(status="scored", risk_tier=score_view.risk_tier)
         self.log.info(
             "weekly_week_scored",
             customer_id=customer_id,
@@ -304,23 +306,22 @@ class ScoringWorker(KafkaWorker):
         prediction_id: int | str | None,
         correlation_id: str,
     ) -> Any:
-        fields = {
-            "event_id": _deps.new_id(),
-            "correlation_id": correlation_id,
-            "scored_at": utcnow(),
-            "prediction_id": prediction_id,
-            "customer_id": customer_id,
-            "observation_week": week.isoformat(),
-            "week_idx": week_idx,
-            "risk_score": float(score.risk_score),
-            "risk_tier": score.risk_tier,
-            "lgb_prob": score.lgb_prob,
-            "gru_prob": score.gru_prob,
-            "model_version": score.model_version,
-            "top_factors": _deps.jsonable(score.top_factors),
-            "fired_rules": _deps.jsonable(score.fired_rules),
-        }
-        return build_event("RiskScoredEvent", fields)
+        return RiskScoredEvent(
+            event_id=new_id(),
+            correlation_id=correlation_id,
+            scored_at=utcnow(),
+            prediction_id=prediction_id,
+            customer_id=customer_id,
+            observation_week=week,
+            week_idx=week_idx,
+            risk_score=float(score.risk_score),
+            risk_tier=score.risk_tier,
+            lgb_prob=score.lgb_prob,
+            gru_prob=score.gru_prob,
+            model_version=score.model_version,
+            top_factors=jsonable(score.top_factors),
+            fired_rules=jsonable(score.fired_rules),
+        )
 
     async def _write_score_trace(
         self,
@@ -347,15 +348,15 @@ class ScoringWorker(KafkaWorker):
             return
         try:
             await call_maybe_async(
-                self._publisher.publish, self.settings.sse_channel, payload
+                self._publisher.publish, self.settings.redis_sse_channel, payload
             )
         except Exception as exc:  # noqa: BLE001 - SSE is best-effort
             self.log.warning("sse_publish_failed", error=str(exc))
-            self.metrics.inc("hoh_sse_publish_failures_total", {"worker": self.name})
+            record_sse_publish_failure(worker=self.name)
 
 
 def build_scoring_worker(
-    settings: _deps.StreamingSettings | None = None, **overrides: Any
+    settings: Settings | None = None, **overrides: Any
 ) -> ScoringWorker:
     """Compose the production worker from canonical adapters."""
     from .wiring import (
@@ -366,7 +367,7 @@ def build_scoring_worker(
         resolve_scorer,
     )
 
-    settings = settings or _deps.StreamingSettings.from_env()
+    settings = settings or get_settings()
     feature_store = overrides.pop("feature_store", None) or CassandraFeatureStoreAdapter(
         resolve_cassandra_store()
     )
@@ -381,19 +382,19 @@ def build_scoring_worker(
         scorer=scorer,
         predictions=predictions,
         publisher=publisher,
-        health_port=overrides.pop("health_port", settings.scoring_health_port),
+        health_port=overrides.pop("health_port", settings.scoring_worker_health_port),
         **overrides,
     )
 
 
 def main(argv: Any = None) -> int:
-    settings = _deps.StreamingSettings.from_env()
+    settings = get_settings()
     logger = get_logger("early_signal.streaming.scoring_worker")
     logger.info(
         "starting_worker",
         worker="scoring-worker",
         bootstrap_servers=settings.kafka_bootstrap_servers,
-        topic=settings.telemetry_topic,
+        topic=settings.kafka_topic_telemetry,
     )
     worker = build_scoring_worker(settings=settings)
     try:
