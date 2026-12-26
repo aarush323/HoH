@@ -31,7 +31,6 @@ from uuid import uuid4
 
 import pytest
 
-from src.core.config import Settings
 from src.core.logging import get_correlation_id
 from src.core.utils import utcnow
 from src.domain import events
@@ -61,10 +60,11 @@ from src.streaming.ports import (
     normalize_score,
 )
 from src.streaming.scoring_worker import ScoringWorker
+from tests.support import make_worker_settings
 
 pytestmark = pytest.mark.asyncio
 
-SETTINGS = Settings(_env_file=None, kafka_bootstrap_servers="test-broker:9092")
+SETTINGS = make_worker_settings()
 
 # Correlation tokens are opaque end-to-end; workers also accept canonical UUIDs.
 CORR = "11111111-1111-4111-8111-111111111111"

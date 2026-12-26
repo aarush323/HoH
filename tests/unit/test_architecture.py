@@ -798,3 +798,98 @@ def test_deployment_exposes_only_frontend_and_trusts_edge_proxy() -> None:
     assert "libgomp1" in runtime_stage
     frontend_dockerfile = (ROOT / "Dockerfile.frontend").read_text(encoding="utf-8")
     assert "nginx/security-headers.inc /etc/nginx/security-headers.inc" in frontend_dockerfile
+
+
+# ---------------------------------------------------------------------------
+# Batch 017: canonical test settings/app/worker fixtures
+# ---------------------------------------------------------------------------
+def test_tests_use_canonical_settings_and_app_fixtures() -> None:
+    tests_root = ROOT / "tests"
+    support_path = tests_root / "support.py"
+    trees = {
+        path: ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for path in sorted(tests_root.rglob("*.py"))
+    }
+
+    def support_imports(tree: ast.Module) -> set[tuple[str, str]]:
+        return {
+            (alias.name, alias.asname or alias.name)
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom) and node.module == "tests.support"
+            for alias in node.names
+        }
+
+    def top_level_defs(tree: ast.Module) -> set[str]:
+        return {
+            node.name
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+
+    expected_support = {
+        "make_test_settings",
+        "make_rate_limit_settings",
+        "make_worker_settings",
+        "make_test_app",
+    }
+    assert expected_support <= top_level_defs(trees[support_path])
+
+    contracts_tree = trees[tests_root / "integration" / "test_api_contracts.py"]
+    assert {
+        ("make_test_app", "make_test_app"),
+        ("make_test_settings", "make_settings"),
+    } <= support_imports(contracts_tree)
+
+    hardening_tree = trees[tests_root / "unit" / "test_hardening.py"]
+    assert ("make_rate_limit_settings", "make_rate_limit_settings") in support_imports(
+        hardening_tree
+    )
+
+    workers_tree = trees[tests_root / "integration" / "test_kafka_workers.py"]
+    assert ("make_worker_settings", "make_worker_settings") in support_imports(
+        workers_tree
+    )
+    worker_nodes = list(ast.walk(workers_tree))
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "make_worker_settings"
+        for node in worker_nodes
+    )
+    assert not any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "Settings"
+        for node in worker_nodes
+    ), "worker tests must use make_worker_settings() instead of direct Settings()"
+
+    violations: list[str] = []
+    for path, tree in trees.items():
+        if path == support_path:
+            continue
+        rel = path.relative_to(ROOT)
+        for name in top_level_defs(tree) & {"make_settings", "_settings"}:
+            violations.append(f"{rel} defines local settings factory {name}")
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            is_create_app = (
+                isinstance(func, ast.Name) and func.id == "create_app"
+            ) or (isinstance(func, ast.Attribute) and func.attr == "create_app")
+            if not is_create_app:
+                continue
+            initializes = next(
+                (kw for kw in node.keywords if kw.arg == "initialize_services"),
+                None,
+            )
+            if not (
+                initializes is not None
+                and isinstance(initializes.value, ast.Constant)
+                and initializes.value.value is True
+            ):
+                violations.append(
+                    f"{rel} bypasses make_test_app; only explicit "
+                    "create_app(..., initialize_services=True) is allowed outside support"
+                )
+    assert not violations, "\n".join(violations)

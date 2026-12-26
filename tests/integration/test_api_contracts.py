@@ -54,33 +54,17 @@ from src.core.metrics import (  # noqa: E402
     API_ERRORS_TOTAL,
     API_REQUESTS_TOTAL,
 )
+from tests.support import (  # noqa: E402
+    make_test_app,
+    make_test_settings as make_settings,
+)
 
 UTC_WEEK = "2026-01-05"
 
 
 # ---------------------------------------------------------------------------
-# settings + tokens
+# tokens
 # ---------------------------------------------------------------------------
-
-
-def make_settings(**overrides: Any) -> Settings:
-    base: dict[str, Any] = dict(
-        environment="test",
-        demo_mode=True,
-        seed_demo_users=True,
-        jwt_secret="unit-test-secret-value-please-ignore",
-        jwt_expire_minutes=30,
-        jwt_refresh_expire_days=1,
-        ws_token_expire_seconds=300,
-        cors_origins="http://console.earlysignal.test,http://localhost:5173",
-        startup_timeout_seconds=0.05,
-        readiness_timeout_seconds=0.25,
-        sse_keepalive_seconds=0.02,
-        sse_max_clients=16,
-        ews_report_path=str(ROOT / "reports" / "metrics.json"),
-    )
-    base.update(overrides)
-    return Settings(_env_file=None, **base)
 
 
 def token_for(role: str, settings: Settings, *, user_id: str | None = None) -> str:
@@ -728,7 +712,7 @@ class Harness:
             "voice_session_factory": lambda **kwargs: FakeVoiceSession(**kwargs),
             "redis_client": None,
         }
-        self.app = create_app(self.settings, initialize_services=False, state=self.state)
+        self.app = make_test_app(settings=self.settings, state=self.state)
         self.client = TestClient(self.app, raise_server_exceptions=False)
 
     # -- helpers -----------------------------------------------------------
@@ -780,7 +764,7 @@ def test_health_is_ok_and_metrics_expose_prometheus(harness: Harness) -> None:
 
 
 def test_correlation_id_is_echoed_and_generated() -> None:
-    app = create_app(make_settings(), initialize_services=False, state=Harness().state)
+    app = make_test_app(settings=make_settings(), state=Harness().state)
     with TestClient(app) as client:
         echoed = client.get("/api/health", headers={"X-Correlation-ID": "corr-123"})
         assert echoed.headers["X-Correlation-ID"] == "corr-123"
@@ -857,7 +841,7 @@ def test_ready_is_200_when_all_probes_pass() -> None:
         "kafka": lambda: True,
         "ews_bundle": lambda: True,
     }
-    app = create_app(make_settings(), initialize_services=False, state=state)
+    app = make_test_app(settings=make_settings(), state=state)
     with TestClient(app) as client:
         response = client.get("/api/ready")
         assert response.status_code == 200
@@ -925,7 +909,7 @@ def test_login_works_when_users_repo_is_mocked(monkeypatch) -> None:
 
     state = Harness().state
     state["users_repo"] = BrokenRepo()
-    app = create_app(make_settings(), initialize_services=False, state=state)
+    app = make_test_app(settings=make_settings(), state=state)
     with TestClient(app) as client:
         response = client.post(
             "/api/auth/login",
@@ -957,7 +941,7 @@ def test_users_repo_credentials_are_used_when_available() -> None:
 
     state = Harness().state
     state["users_repo"] = Repo()
-    app = create_app(make_settings(), initialize_services=False, state=state)
+    app = make_test_app(settings=make_settings(), state=state)
     with TestClient(app) as client:
         ok = client.post(
             "/api/auth/login",
@@ -1890,9 +1874,8 @@ def test_production_auth_fails_closed_when_user_directory_unavailable() -> None:
         "prod-user", "prod@bank.test", "ANALYST", settings=production
     )
 
-    app = create_app(
-        production,
-        initialize_services=False,
+    app = make_test_app(
+        settings=production,
         state={"users_repo_factory": lambda: None},
     )
     with TestClient(app, raise_server_exceptions=False) as client:
@@ -1920,9 +1903,8 @@ def test_production_auth_fails_closed_when_user_directory_unavailable() -> None:
         async def get_by_id(self, *_: Any) -> Any:
             raise RuntimeError("postgres is down")
 
-    app = create_app(
-        production,
-        initialize_services=False,
+    app = make_test_app(
+        settings=production,
         state={"users_repo": BrokenUsersRepo()},
     )
     with TestClient(app, raise_server_exceptions=False) as client:
@@ -1950,9 +1932,8 @@ def test_production_auth_fails_closed_when_user_directory_unavailable() -> None:
         async def get_by_id(self, *_: Any) -> Any:
             return None
 
-    app = create_app(
-        production,
-        initialize_services=False,
+    app = make_test_app(
+        settings=production,
         state={"users_repo": MissingUsersRepo()},
     )
     with TestClient(app, raise_server_exceptions=False) as client:

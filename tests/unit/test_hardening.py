@@ -22,20 +22,7 @@ from src.ml.service import ScorerService
 from src.storage.redis.client import RedisClient
 import src.ml.txn_intelligence as txn_intelligence
 import src.streaming.kafka_base as kafka_base
-
-
-def _settings(**overrides: Any) -> Settings:
-    base: dict[str, Any] = {
-        "environment": "test",
-        "demo_mode": False,
-        "seed_demo_users": False,
-        "rate_limit_enabled": True,
-        "rate_limit_default_per_minute": 2,
-        "rate_limit_auth_per_minute": 1,
-        "rate_limit_whatif_per_minute": 5,
-    }
-    base.update(overrides)
-    return Settings(_env_file=None, **base)
+from tests.support import make_rate_limit_settings
 
 
 class _Request:
@@ -55,7 +42,7 @@ class _Request:
 
 def test_rate_limiter_local_scopes_identity_and_windows() -> None:
     clock_now = [125.0]
-    settings = _settings()
+    settings = make_rate_limit_settings()
     limiter = RateLimiter(settings, clock=lambda: clock_now[0])
     request = _Request("/api/customers")
 
@@ -111,7 +98,7 @@ def test_rate_limiter_local_scopes_identity_and_windows() -> None:
         assert asyncio.run(limiter.check(_Request(path))) is None
     assert asyncio.run(limiter.check(_Request("/api/customers", method="OPTIONS"))) is None
 
-    disabled = RateLimiter(_settings(rate_limit_enabled=False))
+    disabled = RateLimiter(make_rate_limit_settings(rate_limit_enabled=False))
     assert asyncio.run(disabled.check(request)) is None
 
 
@@ -121,7 +108,7 @@ def test_rate_limiter_local_fallback_is_strictly_bounded(
     import src.api.rate_limit as rate_limit_module
 
     monkeypatch.setattr(rate_limit_module, "_MAX_LOCAL_KEYS", 3)
-    limiter = RateLimiter(_settings(), clock=lambda: 125.0)
+    limiter = RateLimiter(make_rate_limit_settings(), clock=lambda: 125.0)
     for index in range(10):
         asyncio.run(
             limiter.check(
@@ -145,7 +132,7 @@ def test_rate_limiter_prefers_redis_and_falls_back_locally() -> None:
                 return 3, 17
 
         redis = Redis()
-        limiter = RateLimiter(_settings(), clock=lambda: 1000.0)
+        limiter = RateLimiter(make_rate_limit_settings(), clock=lambda: 1000.0)
         decision = await limiter.check(_Request("/api/customers"), redis)
         assert decision is not None
         assert decision.backend == "redis"

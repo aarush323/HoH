@@ -175,3 +175,16 @@ Known violations at baseline:
   and only falls back to a separate count query for empty pages.
 - Live Postgres parity confirmed equivalence with the seven standalone helpers;
   local benchmark measured ~2.2x lower snapshot latency (`1.22 ms` vs `2.68 ms`).
+
+
+## Batch 017 test fixture outcome (`TEST-001`)
+
+- `tests/support.py` is the canonical owner of test settings baselines
+  (`make_test_settings`, `make_rate_limit_settings`, `make_worker_settings`) and
+  lazy app composition (`make_test_app`).
+- API contract, hardening, and Kafka worker tests consume those helpers and no
+  longer define local duplicated settings factories or repeated
+  `create_app(..., initialize_services=False)` calls; configuration validation
+  tests retain intentional direct `Settings(...)` constructions.
+- AST architecture guard forbids local settings factories in tests and direct
+  service-disabled `create_app` calls outside `tests/support.py`.

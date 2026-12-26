@@ -369,7 +369,22 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
 - Verification: targeted tests `23 passed`; architecture `26 passed`; full
   backend suite `348 passed`; `git diff --check` clean.
 
+### Batch 017 — Canonical test settings, app, and worker fixtures (`TEST-001`)
+- Added `tests/support.py` owning the canonical test baselines:
+  `make_test_settings`, `make_rate_limit_settings`, `make_worker_settings`, and
+  lazy-importing `make_test_app`.
+- Migrated `test_api_contracts.py` off its local `make_settings` and repeated
+  `create_app(..., initialize_services=False)` calls, `test_hardening.py` off
+  its local rate-limit `_settings` helper, and `test_kafka_workers.py` off raw
+  `Settings` construction; intentional config-validation tests keep direct
+  `Settings(...)` usage.
+- Added an AST architecture guard forbidding local settings factories in tests
+  and requiring `create_app` calls outside `tests/support.py` to explicitly
+  initialize services (`ADR-0018`).
+- Verification: targeted fixture suites passed; architecture suite `27 passed`;
+  full backend suite `349 passed`; `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
-1. Canonical test fixtures (`TEST-001`) and LLD alignment (`DOC-001`).
+1. LLD alignment (`DOC-001`).
 2. Remaining deferred items: pending legacy env alias retirement (`PEND-001`).
