@@ -19,8 +19,9 @@ are:
 | API | FastAPI (`uvicorn src.api.main:app`), JWT RBAC HS256/RS256, async PostgreSQL/Cassandra/Redis, SSE fan-out, WebSocket voice, Prometheus `/metrics`, `/api/health` liveness, deep `/api/ready` readiness (PostgreSQL, Cassandra, Redis, Kafka, EWS bundle) |
 | Streaming | Kafka KRaft topics `telemetry.weekly.raw`, `risk.scored`, `interventions.events`, `predelinquency.dlq`; manual commits; retry/DLQ; poll-failure backoff and consumer reconnect; graceful drain |
 | Storage | PostgreSQL 16 (system of record, migrations via Alembic), Cassandra 4.1 (DESC weekly feature store), Redis 7.2 (AOF `everysec`, `noeviction`, SSE/cache/locks) |
-| ML | Ported `delinquency-ews` bundle: Attention-GRU + LightGBM + calibrated stacker, TreeSHAP/IG explanations, What-If scoring |
-| Agentic | Deterministic `PolicyEngine` hard-stops first; LangGraph `interrupt()` HITL workflow; Groq → Cerebras → template LLM fallback |
+| ML | Ported `delinquency-ews` bundle: Attention-GRU + LightGBM + calibrated stacker, TreeSHAP/IG explanations, What-If scoring, bounded concurrency + stage/request metrics |
+| Agentic | Deterministic `PolicyEngine` hard-stops first; LangGraph `interrupt()` HITL workflow with run deadlines/node metrics; Groq → Cerebras → template LLM fallback with per-provider circuit breakers |
+| External resilience | Shared `src/core/resilience.py` circuit breakers + bounded retries/timeouts/idempotency for LLM, WhatsApp/Email, and ASR boundaries; single-host Compose edge boundary (no in-repo service-mesh sidecars) |
 | Voice | Browser AudioWorklet PCM16 over WebSocket, in-memory VAD/ASR/TTS, barge-in, Twilio adapter |
 
 ## Operational commands

@@ -222,6 +222,18 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     llm_max_tokens: int = Field(default=1024, ge=64, le=8192)
 
+    # -------------------------------------------------------- resilience
+    circuit_breaker_failure_threshold: int = Field(default=5, ge=1, le=100)
+    circuit_breaker_recovery_timeout_seconds: float = Field(default=30.0, gt=0, le=600)
+    circuit_breaker_half_open_max_calls: int = Field(default=1, ge=1, le=20)
+    connector_timeout_seconds: float = Field(default=15.0, gt=0, le=120)
+    connector_max_retries: int = Field(default=2, ge=0, le=10)
+    connector_backoff_base_seconds: float = Field(default=0.25, gt=0, le=30)
+    connector_backoff_max_seconds: float = Field(default=2.0, gt=0, le=120)
+    agent_workflow_timeout_seconds: float = Field(default=45.0, gt=0, le=600)
+    ews_inference_max_concurrency: int = Field(default=8, ge=1, le=128)
+    ews_inference_acquire_timeout_seconds: float = Field(default=5.0, gt=0, le=120)
+
     # -------------------------------------------------------------- twilio
     twilio_enabled: bool = False
     twilio_account_sid: str | None = Field(default=None, repr=False)
@@ -388,6 +400,14 @@ class Settings(BaseSettings):
         if self.kafka_poll_error_max_backoff_ms < self.kafka_poll_error_backoff_ms:
             raise ValueError(
                 "KAFKA_POLL_ERROR_MAX_BACKOFF_MS must be >= KAFKA_POLL_ERROR_BACKOFF_MS"
+            )
+        if self.connector_backoff_max_seconds < self.connector_backoff_base_seconds:
+            raise ValueError(
+                "CONNECTOR_BACKOFF_MAX_SECONDS must be >= CONNECTOR_BACKOFF_BASE_SECONDS"
+            )
+        if self.circuit_breaker_half_open_max_calls > self.circuit_breaker_failure_threshold:
+            raise ValueError(
+                "CIRCUIT_BREAKER_HALF_OPEN_MAX_CALLS must be <= CIRCUIT_BREAKER_FAILURE_THRESHOLD"
             )
         if self.kafka_security_protocol.startswith("SASL"):
             if not self.kafka_sasl_username or not self.kafka_sasl_password:

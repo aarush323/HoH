@@ -29,8 +29,9 @@ HoH/
 ├── src/
 │   ├── core/
 │   │   ├── config.py                  # Sole Pydantic Settings/env reader (PG, Cassandra, Kafka, Redis, JWT, LLM, CORS, DEMO_MODE, hardening knobs)
+│   │   ├── resilience.py              # Shared thread-safe circuit breaker, bounded backoff, retryable-status helper
 │   │   ├── logging.py                 # structlog JSON + correlation_id contextvar
-│   │   ├── metrics.py                 # Prometheus counters/histograms
+│   │   ├── metrics.py                 # Prometheus counters/histograms (circuit breakers, workflow nodes, inference serving)
 │   │   ├── passwords.py               # Canonical PBKDF2-SHA256 hashing + legacy bcrypt/passlib/argon2 verification
 │   │   └── utils.py                   # Pure shared coercers/json/time helpers used by adapters and tests
 │   ├── domain/
@@ -68,25 +69,25 @@ HoH/
 │   │   │   ├── explain.py
 │   │   │   ├── metrics.py
 │   │   │   └── inference.py
-│   │   ├── service.py                 # ScorerService: CassandraHistoryAdapter + What-If + startup assertions
+│   │   ├── service.py                 # ScorerService: CassandraHistoryAdapter + What-If + startup assertions + bounded/metrics-instrumented inference
 │   │   └── txn_intelligence/
 │   │       ├── classifier.py          # Fixed keywords (longest-match), LRU/Redis cache, batched async LLM
 │   │       ├── aggregator.py          # Fixed weekly-average velocity math -> canonical EWS behavioral feature keys
 │   │       ├── profiles.py            # Loads sample_profiles.json fixtures
 │   │       └── sample_profiles.json   # Extracted fixture data (no 524-line Python literal)
 │   ├── agentic/
-│   │   ├── llm_gateway.py             # Structured output (Pydantic), retries, timeouts, Groq -> Cerebras -> Template fallback
+│   │   ├── llm_gateway.py             # Structured output (Pydantic), retries, timeouts, per-provider circuit breaker, Groq -> Cerebras -> Template fallback
 │   │   ├── tools.py                   # Stateless read-only tools: get_customer_history, get_score_explanation, simulate_relief_what_if
 │   │   ├── state.py                   # Typed CaseState (consistent snake_case)
-│   │   ├── graph.py                   # LangGraph + AsyncPostgresSaver checkpointer + native interrupt() HITL resume
+│   │   ├── graph.py                   # LangGraph + AsyncPostgresSaver checkpointer + native interrupt() HITL resume + run deadline/node metrics
 │   │   └── executors/
 │   │       ├── base.py                # ChannelExecutor protocol + idempotency key
-│   │       ├── whatsapp.py            # Twilio WhatsApp adapter (optional import guard, delivery SID persistence)
-│   │       └── email.py               # SMTP/Resend adapter or explicit SIMULATED status
+│   │       ├── whatsapp.py            # Twilio WhatsApp adapter (timeout, bounded retries, circuit breaker, delivery SID persistence)
+│   │       └── email.py               # SMTP/Resend adapter (timeout, bounded retries, Idempotency-Key, circuit breaker) or explicit SIMULATED status
 │   ├── voice/
 │   │   ├── protocol.py                # Pydantic WebSocket client/server frame schemas
 │   │   ├── vad.py                     # Silero/WebRTC VAD with adaptive noise floor + max-silence timeout
-│   │   ├── asr.py                     # In-memory BytesIO Groq whisper-large-v3-turbo + fixed quality_check
+│   │   ├── asr.py                     # In-memory BytesIO Groq whisper-large-v3-turbo + fixed quality_check + shared breaker
 │   │   ├── tts.py                     # Sentence-chunked streaming TTS (Edge-TTS / Cartesia / Deepgram)
 │   │   ├── state_machine.py           # Unified dialogue stages, full (agent+user) history, fixed escalate/turn count
 │   │   ├── guardrails.py              # Injection isolation, allowlisted facts, single-regen on violation
@@ -367,6 +368,10 @@ Port `src/ews/{config,data,features,tabular,sequence,stacking,prefilter,explain,
     - `restructuring` (e.g., 30% EMI cut): `emi_amount_inr *= 0.70`, `emi_to_income_ratio *= 0.70`, `net_cashflow_ratio += 0.30 * emi_to_income_ratio`.
     - `financial_counseling`: `discretionary_spend_inr *= 0.75`, `upi_to_lending_apps_count = 0`, `gambling_lottery_spend_inr = 0`.
   - Calls `score_customer_week(..., overrides=delta, explain_seq=False)` in `<30ms` and returns `(risk_before, risk_after, risk_delta_pct, new_tier)`.
+- **Bounded, observable serving (`ScorerService.score_raw` / `simulate_relief`):**
+  - A process-local `threading.BoundedSemaphore` (`EWS_INFERENCE_MAX_CONCURRENCY`, default `8`) guards the CPU-bound scoring pipeline; waiting callers time out after `EWS_INFERENCE_ACQUIRE_TIMEOUT_SECONDS` (default `5`) and raise `InferenceOverloadedError`, which API routes map to `503`.
+  - Each score records `early_signal_inference_requests_total{operation,outcome}`, `early_signal_inference_duration_seconds{operation}`, the in-flight gauge, and per-stage durations for all 11 pipeline stages via `early_signal_inference_stage_duration_seconds{stage}`. `simulate_relief` records its own operation outcome while reusing instrumented scoring.
+  - Warmup, cached booster/AttnGRU, single-pass TreeSHAP, and `explain_seq=False` fast paths remain unchanged; stage/request instrumentation is additive.
 
 ### 5.2 Refactored Transaction Intelligence (`src/ml/txn_intelligence/`)
 - Move the 524-line `SAMPLE_PROFILES` out of code into `sample_profiles.json`.
@@ -401,6 +406,7 @@ Pure Python, 100% unit-tested, **zero LLM calls**:
 - Singleton async clients (`langchain-groq`, `langchain-cerebras`), `timeout=12s`, `max_retries=2` with jittered backoff.
 - Enforces `.with_structured_output(SchemaModel)` (Pydantic v2) — **zero `clean_json` string-splitting anywhere in the repo**.
 - Automatic failover chain: `Groq (llama-3.3-70b-versatile)` → `Cerebras (llama3.1-70b)` → deterministic Jinja/Python template generator (tagging `llm_provider="template_fallback"`).
+- **Per-provider circuit breaker:** each provider owns a `CircuitBreaker(f"llm:{provider}")` configured from `CIRCUIT_BREAKER_FAILURE_THRESHOLD`, `CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS`, and `CIRCUIT_BREAKER_HALF_OPEN_MAX_CALLS`. Breakers are checked before every attempt; once a provider trips open, `_invoke_provider` raises `CircuitOpenError` immediately (no remaining retry sleep) and `structured()` records `llm_fallbacks_total{provider,reason="circuit_open"}` before moving to the next provider or template fallback. A half-open probe closes the breaker on success and reopens it on failure.
 
 ### 6.3 LangGraph Workflow (`src/agentic/graph.py`)
 Uses **`AsyncPostgresSaver`** checkpointer and native **`langgraph.types.interrupt()`**:
@@ -420,6 +426,8 @@ flowchart LR
   1. `strategist_agent_node` invokes `simulate_relief_what_if(customer_id, method)` across all eligible relief options and compares **actual calibrated risk reduction** from the EWS ensemble (e.g., *"Payment holiday drops 4-week default probability from 81.4% → 29.2% (-52.2pp); financial counseling only drops to 68.1%"*).
   2. `hitl_approval_node` persists the `PENDING_APPROVAL` row with `graph_thread_id` and pauses via `interrupt()`. When an `APPROVER` hits `POST /api/approvals/{id}/approve`, the API atomically transitions Postgres state and calls `graph.ainvoke(Command(resume={"decision": "APPROVED", "edited_message": ...}), config={"configurable": {"thread_id": graph_thread_id}})`.
   3. Max **2 LLM calls** (down from 3 redundant blocking calls), fully async, crash-recoverable across container restarts.
+- **Deadline & AIOps instrumentation:** `AgenticCaseWorkflow` bounds every `graph.ainvoke` (run or resume) with `asyncio.wait_for(..., timeout=AGENT_WORKFLOW_TIMEOUT_SECONDS)` (default 45s) and raises `WorkflowTimeoutError(operation, timeout_seconds)`. `_invoke_bounded` records `early_signal_agent_workflow_runs_total{workflow,operation,outcome}` and run-duration histograms (`ok`/`timeout`/`error`). `_instrument_node` wraps all eight graph nodes, observing `early_signal_agent_workflow_node_duration_seconds{workflow,node,outcome}` (`ok`/`error`/`interrupted`), counting failures by error type, and logging; LangGraph interrupt/bubble exceptions are classified as `interrupted` and re-raised so HITL resume semantics are unchanged.
+- **Connector resilience (`executors/`):** WhatsApp, Resend, and SMTP apply `CONNECTOR_TIMEOUT_SECONDS`, `CONNECTOR_MAX_RETRIES`, and jittered `CONNECTOR_BACKOFF_*` retries only for timeouts/transport errors/HTTP `408/425/429/5xx`; other 4xx responses fail without retry as provider-reachable. Each executor has its own `connector:*` breaker (injected in tests) and returns `FAILED` with an explicit circuit-open error when fast-failed. Resend includes `Idempotency-Key` from the deterministic dispatch key. `GroqWhisperASR` uses a shared process breaker `asr:{api_base}` and returns structured `ASRError("circuit_open")` failures; injected/demo/no-key paths bypass external breaker calls.
 
 ---
 
@@ -507,7 +515,12 @@ All endpoints return strict Pydantic schemas, proper HTTP status codes (`200/201
 | API Kafka readiness | Readiness always registers a Kafka check via `app.state.kafka_producer` or the canonical lazy singleton; a boot-time start failure surfaces as not-ready without removing the check, and later route use can retry startup. |
 | Redis durability | Compose runs Redis with `--appendonly yes --appendfsync everysec --maxmemory 256mb --maxmemory-policy noeviction`; safety-critical keys (idempotency, rate limit, dedup, SSE fan-out) are never opportunistically evicted. |
 | Container hardening | All 10 services declare JSON log rotation (`max-size: 10m`, `max-file: 3`) and CPU/memory limits. Frontend runs `nginxinc/nginx-unprivileged:1.27-alpine` as `USER 101:101`, listens on `8080` (`FRONTEND_HOST_PORT:-3000:8080`), drops all capabilities, and sets `no-new-privileges`. |
-| Guards | `tests/unit/test_architecture.py` enforces Compose limits/logging, Redis policy, frontend image/port/security, worker resilience tokens, atomic producer/Cassandra sources, API readiness wiring, and Settings defaults; `test_hardening.py` and `test_kafka_workers.py` exercise failure/retry/reconnect/readiness behavior. |
+| External circuit breaking | `src/core/resilience.py` owns thread-safe `CLOSED/OPEN/HALF_OPEN` breakers with bounded half-open probes, `CircuitOpenError`, `compute_backoff`, and `is_retryable_http_status`. LLM providers, Twilio, Resend/SMTP, and ASR integrate breakers; LLM failover records `reason="circuit_open"` and avoids retry storms. Metrics: `early_signal_circuit_breaker_state`, `early_signal_circuit_breaker_transitions_total`, `early_signal_circuit_breaker_rejections_total`. |
+| Connector retries & idempotency | Executors enforce timeout + bounded retries on transient failures/retryable HTTP statuses only, fail immediately on non-retryable 4xx, return explicit `FAILED` when breaker-open, and keep deterministic idempotency keys (Resend sends `Idempotency-Key`). |
+| Workflow deadline & node metrics | `AgenticCaseWorkflow` enforces `AGENT_WORKFLOW_TIMEOUT_SECONDS` around `graph.ainvoke` and raises `WorkflowTimeoutError`; all nodes are instrumented for duration/outcome/failure while preserving policy hard-stops and HITL `interrupt()`. |
+| Bounded inference | `ScorerService` semaphore limits concurrent CPU inference (`EWS_INFERENCE_MAX_CONCURRENCY`) and acquisition (`EWS_INFERENCE_ACQUIRE_TIMEOUT_SECONDS`); overload maps to API `503`; request/stage/in-flight metrics expose serving behavior. |
+| Service-mesh boundary | Compose is a single-host private bridge network; Nginx is the sole public listener, internal ports bind loopback, and health/readiness are separated. No Istio/Envoy sidecars are shipped; multi-host Kubernetes deployments should map these contracts to a service mesh/L7 load balancer. |
+| Guards | `tests/unit/test_architecture.py` enforces Compose limits/logging, Redis policy, frontend image/port/security, worker resilience tokens, atomic producer/Cassandra sources, API readiness wiring, resilience/circuit-breaker integration, workflow/inference bounds, docs/ADR alignment, and Settings defaults; `test_resilience.py`, `test_hardening.py`, and `test_kafka_workers.py` exercise failure/retry/reconnect/readiness/breaker behavior. |
 
 ---
 

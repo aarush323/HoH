@@ -517,6 +517,36 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
 - Verification: `docker compose config -q` valid; architecture suite `31 passed`;
   full backend suite `363 passed`; `git diff --check` clean.
 
+### Batch 023 — External circuit breaking, connector bounds, AIOps/MLOps limits, mesh boundary (`RES-002`, `CONN-001`, `AIOPS-001`, `MLO-001`, `OPS-005`)
+- Added shared thread-safe `src/core/resilience.py` circuit breaker
+  (`CLOSED → OPEN → HALF_OPEN` with bounded probes), jittered backoff/retryable
+  HTTP helper, process breaker registry, and Prometheus state/transition/
+  rejection metrics; registered ten Settings/.env/Compose keys with validators.
+- Integrated breakers at external boundaries: per-provider LLM breakers fail
+  over immediately with `reason="circuit_open"` (no retry storm); Twilio
+  WhatsApp, Resend, and SMTP add timeouts, bounded transient-only retries,
+  immediate 4xx failure, deterministic idempotency (Resend `Idempotency-Key`),
+  and explicit breaker-open `FAILED` results; Groq Whisper ASR shares a
+  process-wide breaker per `api_base` with structured `circuit_open` errors.
+- Bounded LangGraph runs with `AGENT_WORKFLOW_TIMEOUT_SECONDS` and structured
+  `WorkflowTimeoutError`, added run and node duration/failure metrics across all
+  eight nodes (interrupt/bubble classified as `interrupted`), and preserved
+  deterministic policy/hard-stop and HITL `interrupt()` semantics.
+- Bounded EWS serving concurrency via `BoundedSemaphore` with fail-fast
+  `InferenceOverloadedError` (API `503`), request/outcome and 11-stage latency
+  metrics plus in-flight gauge; preserved warmup, model caching, fast paths, and
+  parity.
+- Documented the service-mesh boundary (single-host Compose private bridge +
+  hardened Nginx edge, loopback internal ports, no Istio/Envoy sidecars in-repo)
+  and production Kafka/PostgreSQL/Redis posture; added `ADR-0024` and updated
+  README, HLD, LLD, LOADLINE, TECHNICAL, task pool, and architecture baseline.
+- Added `tests/unit/test_resilience.py` (breaker transitions/metrics, LLM
+  failover, connector retries/4xx/timeouts/idempotency, SMTP retry, shared ASR
+  breaker, workflow timeout/node metrics, inference overload/metrics) and an
+  architecture guard for Batch 023 settings/integration/docs alignment.
+- Verification: `docker compose config -q` valid; architecture suite `32 passed`;
+  full backend suite `380 passed`; `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
 1. Remaining deferred item: pending legacy env alias retirement (`PEND-001`).
