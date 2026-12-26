@@ -233,6 +233,10 @@ class IdempotentProducer:
     def raw(self) -> Any:
         return self._producer
 
+    @property
+    def started(self) -> bool:
+        return self._started
+
     async def start(self) -> "IdempotentProducer":
         if self._started:
             return self

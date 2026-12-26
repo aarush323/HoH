@@ -1,13 +1,13 @@
 """Dependency injection for the API tier.
 
-Everything the routes touch (repos, Cassandra store, EWS scorer, Kafka producer,
-LangGraph graph, Redis, replay controller, txn intelligence, voice sessions) is
-resolved here from, in order:
+Every collaborator the routes touch (repos, Cassandra store, EWS scorer, Kafka
+producer, LangGraph workflow, Redis, replay controller, txn intelligence, voice
+sessions) is resolved here from, in order:
 
 1. ``app.state.<name>``           — explicit instance (tests / custom wiring)
 2. ``app.state.<name>_factory``   — zero-arg factory, result cached on state
 3. an API-side adapter over the storage tier (see :mod:`.adapters`)
-4. the sibling worker module      — lazy import, cached on state
+4. the canonical sibling provider — explicit lazy import, cached on state
 5. ``503 Service Unavailable``    — never a fake success
 
 Because every collaborator is a DI seam, integration tests can replace one
@@ -17,7 +17,6 @@ instead of failing to boot.
 
 from __future__ import annotations
 
-import importlib
 from typing import Any, Callable
 
 from fastapi import Request
@@ -27,7 +26,7 @@ from .adapters import build_default
 from .errors import ServiceUnavailable
 
 __all__ = [
-    "MODULE_PROVIDERS",
+    "build_collaborator",
     "get_app_settings",
     "get_audit_repo",
     "get_cassandra",
@@ -48,33 +47,6 @@ __all__ = [
     "get_voice_session_factory",
     "resolve",
 ]
-
-# name -> (module path, attribute candidates) for collaborators that are not
-# Postgres-backed adapters.
-MODULE_PROVIDERS: dict[str, tuple[str, tuple[str, ...]]] = {
-    "cassandra": (
-        "src.storage.cassandra.store",
-        ("get_cassandra_store", "get_store", "get_session", "cassandra_store", "CassandraStore"),
-    ),
-    "scorer": (
-        "src.ml.service",
-        ("get_scorer", "get_service", "scorer_service", "scorer", "ScorerService"),
-    ),
-    "redis_client": (
-        "src.storage.redis.client",
-        ("get_redis", "get_instance", "RedisClient"),
-    ),
-}
-
-_FACTORY_ATTRS = {
-    "get_cassandra_store",
-    "get_store",
-    "get_session",
-    "get_scorer",
-    "get_service",
-    "get_client",
-    "get_redis",
-}
 
 _HINTS: dict[str, str] = {
     "users_repo": "users repository",
@@ -104,63 +76,72 @@ def _hint(name: str) -> str:
     return _HINTS.get(name, name)
 
 
-def _import_module(module_path: str) -> Any | None:
+def _build_cassandra() -> Any:
     try:
-        return importlib.import_module(module_path)
-    except ImportError:
-        return None
-
-
-def _build_from_module(name: str) -> Any:
-    module_path, attrs = MODULE_PROVIDERS[name]
-    module = _import_module(module_path)
-    if module is None:
+        from ..storage.cassandra.store import get_cassandra_store
+    except ImportError as exc:
         raise ServiceUnavailable(
-            f"{_hint(name)} is not available",
-            detail={"provider": name, "expected_module": module_path},
-        )
-    for attr in attrs:
-        candidate = getattr(module, attr, None)
-        if candidate is None:
-            continue
-        try:
-            if attr in _FACTORY_ATTRS or isinstance(candidate, type):
-                value = candidate()
-            else:
-                value = candidate
-        except Exception as exc:  # construction failed (missing infra/config)
-            raise ServiceUnavailable(
-                f"{_hint(name)} is not initialised",
-                detail={"provider": name, "expected_module": module_path, "error": repr(exc)},
-            ) from exc
-        if value is not None:
-            return value
-    raise ServiceUnavailable(
-        f"{_hint(name)} is not available",
-        detail={"provider": name, "expected_module": module_path},
-    )
+            "Cassandra feature store is not available",
+            detail={"provider": "cassandra", "error": repr(exc)},
+        ) from exc
+    try:
+        return get_cassandra_store()
+    except Exception as exc:  # noqa: BLE001 - construction failed (missing config)
+        raise ServiceUnavailable(
+            "Cassandra feature store is not initialised",
+            detail={"provider": "cassandra", "error": repr(exc)},
+        ) from exc
+
+
+def _build_scorer() -> Any:
+    try:
+        from ..ml.service import ScorerService
+    except ImportError as exc:
+        raise ServiceUnavailable(
+            "EWS scorer bundle is not available",
+            detail={"provider": "scorer", "error": repr(exc)},
+        ) from exc
+    try:
+        return ScorerService()
+    except Exception as exc:  # noqa: BLE001 - missing/corrupt bundle
+        raise ServiceUnavailable(
+            "EWS scorer bundle is not initialised",
+            detail={"provider": "scorer", "error": repr(exc)},
+        ) from exc
+
+
+def _build_redis() -> Any:
+    try:
+        from ..storage.redis.client import get_redis
+    except ImportError as exc:
+        raise ServiceUnavailable(
+            "Redis client is not available",
+            detail={"provider": "redis_client", "error": repr(exc)},
+        ) from exc
+    try:
+        return get_redis()
+    except Exception as exc:  # noqa: BLE001 - client construction failed
+        raise ServiceUnavailable(
+            "Redis client is not initialised",
+            detail={"provider": "redis_client", "error": repr(exc)},
+        ) from exc
 
 
 def _build_kafka_producer() -> Any:
-    module = _import_module("src.streaming.kafka_base")
-    if module is None:
+    try:
+        from ..streaming.kafka_base import get_producer
+    except ImportError as exc:
         raise ServiceUnavailable(
             "Kafka producer is not available",
-            detail={"expected_module": "src.streaming.kafka_base"},
-        )
-    for attr in ("get_producer", "producer_singleton", "get_kafka_producer"):
-        candidate = getattr(module, attr, None)
-        if callable(candidate):
-            return candidate()
-    producer_cls = getattr(module, "IdempotentProducer", None)
-    if producer_cls is not None:
-        try:
-            return producer_cls()
-        except Exception as exc:  # noqa: BLE001
-            raise ServiceUnavailable(
-                "Kafka producer is not initialised", detail={"error": repr(exc)}
-            ) from exc
-    raise ServiceUnavailable("Kafka producer is not available")
+            detail={"provider": "kafka_producer", "error": repr(exc)},
+        ) from exc
+    try:
+        return get_producer()
+    except Exception as exc:  # noqa: BLE001 - producer construction failed
+        raise ServiceUnavailable(
+            "Kafka producer is not initialised",
+            detail={"provider": "kafka_producer", "error": repr(exc)},
+        ) from exc
 
 
 def build_collaborator(name: str) -> Any:
@@ -179,8 +160,12 @@ def build_collaborator(name: str) -> Any:
         from .adapters import GraphAdapter
 
         return GraphAdapter()
-    if name in MODULE_PROVIDERS:
-        return _build_from_module(name)
+    if name == "cassandra":
+        return _build_cassandra()
+    if name == "scorer":
+        return _build_scorer()
+    if name == "redis_client":
+        return _build_redis()
     raise ServiceUnavailable(f"{_hint(name)} is not available", detail={"provider": name})
 
 
@@ -273,18 +258,9 @@ def get_redis_client(request: Request) -> Any:
         return getattr(state, "redis_client")
     if getattr(state, "redis_client_unavailable", False):
         return None
-    module = _import_module("src.storage.redis.client")
-    client = None
-    if module is not None:
-        for attr in ("get_redis", "get_client", "get_instance", "RedisClient"):
-            candidate = getattr(module, attr, None)
-            if callable(candidate):
-                try:
-                    client = candidate()
-                    break
-                except Exception:  # noqa: BLE001
-                    client = None
-    if client is None:
+    try:
+        client = _build_redis()
+    except ServiceUnavailable:
         state.redis_client_unavailable = True
         state.redis_client = None
         return None
@@ -328,7 +304,8 @@ def get_voice_session_factory(request: Any) -> Callable[..., Any] | None:
     factory = getattr(request.app.state, "voice_session_factory", None)
     if factory is not None:
         return factory
-    module = _import_module("src.voice.session")
-    if module is None:
+    try:
+        from ..voice.session import VoiceSession
+    except ImportError:
         return None
-    return getattr(module, "VoiceSession", None)
+    return VoiceSession

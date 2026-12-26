@@ -23,7 +23,7 @@ from typing import Any, AsyncIterator, Mapping
 
 from ..core.config import DEFAULT_REDIS_SSE_CHANNEL
 from ..core.logging import get_logger
-from ..core.utils import await_maybe, jsonable
+from ..core.utils import jsonable
 
 __all__ = ["SSE_CHANNEL", "SSEClient", "SSEHub", "SSEHubFull", "format_sse"]
 
@@ -150,56 +150,23 @@ class SSEHub:
         backoff = 0.5
         while not self._stopping:
             try:
-                subscribe = getattr(self._redis, "subscribe", None)
-                if callable(subscribe):
-                    # src.storage.redis.client.RedisClient exposes an async
-                    # context manager yielding a pubsub with listen().
-                    async with subscribe(self.channel) as pubsub:
-                        await self._consume(pubsub)
-                    if self._stopping:
-                        return
-                    await asyncio.sleep(backoff)
-                    continue
-
-                pubsub = await await_maybe(self._redis.pubsub())
-                await await_maybe(pubsub.subscribe(self.channel))
-                await self._consume(pubsub)
+                async with self._redis.subscribe(self.channel) as pubsub:
+                    async for message in pubsub.listen():
+                        if self._stopping:
+                            return
+                        payload = _extract_payload(message)
+                        if payload is not None:
+                            self.broadcast(payload)
                 if self._stopping:
                     return
                 await asyncio.sleep(backoff)
+                backoff = 0.5
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - Redis is optional infrastructure
                 _log.warning("sse_redis_subscriber_error", error=repr(exc))
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 10.0)
-
-    async def _consume(self, pubsub: Any) -> None:
-        """Drain pubsub messages into the hub until stopped/disconnected."""
-
-        get_message = getattr(pubsub, "get_message", None)
-        if get_message is None:
-            listen = getattr(pubsub, "listen", None)
-            if listen is None:
-                raise RuntimeError("pubsub object has neither get_message() nor listen()")
-            async for message in listen():
-                if self._stopping:
-                    return
-                payload = _extract_payload(message)
-                if payload is not None:
-                    self.broadcast(payload)
-            return
-
-        while not self._stopping:
-            message = await await_maybe(
-                get_message(ignore_subscribe_messages=True, timeout=1.0)
-            )
-            if message is None:
-                await asyncio.sleep(0)
-                continue
-            payload = _extract_payload(message)
-            if payload is not None:
-                self.broadcast(payload)
 
     # -- client registry ---------------------------------------------------
     def register(self, meta: Mapping[str, Any] | None = None) -> SSEClient:
@@ -255,10 +222,9 @@ class SSEHub:
         if self._redis is None:
             return False
         try:
-            publish = getattr(self._redis, "publish", None)
-            if publish is None:
-                return False
-            await await_maybe(publish(self.channel, json.dumps(jsonable(payload), default=str)))
+            await self._redis.publish(
+                self.channel, json.dumps(jsonable(payload), default=str)
+            )
             return True
         except Exception as exc:  # noqa: BLE001
             _log.warning("sse_redis_publish_error", error=repr(exc))

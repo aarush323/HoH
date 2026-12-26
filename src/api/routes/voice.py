@@ -18,16 +18,16 @@ from __future__ import annotations
 
 import asyncio
 import calendar
-import importlib
-import json
 from datetime import date
 from typing import Any, Mapping
 
 from fastapi import APIRouter, Depends, Query, Request, WebSocket, WebSocketDisconnect
 
 from ...core.logging import get_logger
-from ...core.utils import await_maybe, jsonable, to_mapping
+from ...core.utils import jsonable, to_mapping
 from ...domain.enums import DEFAULT_MAX_VOICE_TURNS, status_value
+from ...voice.protocol import ServerEvent
+from ...voice.state_machine import CallContext, default_offer_detail
 from ..auth import Principal, create_ws_token, decode_token, principal_from_claims, require_role
 from ..deps import (
     get_app_settings,
@@ -266,12 +266,7 @@ async def end_voice_session(
 
 
 class _VoiceSessionBridge:
-    """Normalises the real ``VoiceSession`` (and test doubles) for the socket."""
-
-    _TEXT_HANDLERS = ("handle_text_turn", "handle_text", "text_turn", "process_text", "respond")
-    _AUDIO_HANDLERS = ("handle_binary_frame", "handle_audio", "audio_chunk", "process_audio")
-    _BARGE_HANDLERS = ("handle_barge_in", "barge_in", "interrupt")
-    _HANGUP_HANDLERS = ("handle_hangup", "hangup", "close", "stop")
+    """Socket-facing wrapper that contains per-turn failures to one call."""
 
     def __init__(self, session: Any) -> None:
         self.session = session
@@ -280,78 +275,33 @@ class _VoiceSessionBridge:
     def ended(self) -> bool:
         return bool(getattr(self.session, "ended", False))
 
-    async def _invoke(self, names: tuple[str, ...], *args: Any) -> bool:
-        for name in names:
-            method = getattr(self.session, name, None)
-            if not callable(method):
-                continue
-            try:
-                result = method(*args) if args else method()
-                await await_maybe(result)
-            except Exception as exc:  # noqa: BLE001 - one bad turn must not kill the call
-                _log.warning("voice_bridge_call_failed", method=name, error=repr(exc))
-            return True
-        return False
-
     async def start(self) -> None:
-        await self._invoke(("start", "open", "greeting", "begin"))
+        try:
+            await self.session.start()
+        except Exception as exc:  # noqa: BLE001 - one bad frame must not kill the call
+            _log.warning("voice_bridge_start_failed", error=repr(exc))
 
     async def feed(self, raw: Any) -> None:
-        """Feed one raw WebSocket message (bytes PCM or JSON text)."""
-
-        dispatcher = getattr(self.session, "handle_message", None)
-        if callable(dispatcher):
-            await await_maybe(dispatcher(raw))
-            return
-
-        if isinstance(raw, (bytes, bytearray)):
-            await self._invoke(self._AUDIO_HANDLERS, bytes(raw))
-            return
-
-        frame: dict[str, Any] = {}
-        if isinstance(raw, str):
-            try:
-                parsed = json.loads(raw)
-                frame = parsed if isinstance(parsed, dict) else {}
-            except json.JSONDecodeError:
-                frame = {"type": "text_turn", "text": raw}
-
-        kind = str(frame.get("type") or "")
-        if kind in {"text_turn", "text", "user_text"}:
-            await self._invoke(self._TEXT_HANDLERS, str(frame.get("text") or ""))
-        elif kind == "barge_in":
-            await self._invoke(self._BARGE_HANDLERS)
-        elif kind == "hangup":
-            await self.hangup()
-
-    async def hangup(self) -> None:
-        await self._invoke(self._HANGUP_HANDLERS)
+        try:
+            await self.session.handle_message(raw)
+        except Exception as exc:  # noqa: BLE001 - one bad frame must not kill the call
+            _log.warning("voice_bridge_message_failed", error=repr(exc))
 
     async def finish(self, *, reason: str = "client") -> dict[str, Any]:
-        end = getattr(self.session, "end", None)
-        if callable(end):
-            try:
-                try:
-                    result = end(reason=reason)
-                except TypeError:
-                    result = end()
-                result = await await_maybe(result)
-                if isinstance(result, Mapping):
-                    return dict(result)
-            except Exception as exc:  # noqa: BLE001
-                _log.warning("voice_bridge_end_failed", error=repr(exc))
+        try:
+            result = await self.session.end(reason=reason)
+            if isinstance(result, Mapping):
+                return dict(result)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("voice_bridge_end_failed", error=repr(exc))
         return self.summary()
 
     def summary(self) -> dict[str, Any]:
-        summariser = getattr(self.session, "summary", None)
-        if callable(summariser):
-            try:
-                value = summariser()
-                if isinstance(value, Mapping):
-                    return dict(value)
-            except Exception:  # noqa: BLE001
-                pass
-        return {}
+        try:
+            value = self.session.summary()
+        except Exception:  # noqa: BLE001
+            return {}
+        return dict(value) if isinstance(value, Mapping) else {}
 
 
 def _spoken_date(value: Any) -> str | None:
@@ -375,31 +325,20 @@ def _build_context(
 ) -> Any:
     """Build the ``CallContext`` the voice engine needs (LLD §7.3)."""
 
-    try:
-        module = importlib.import_module("src.voice.state_machine")
-    except ImportError as exc:
-        raise ServiceUnavailable("src.voice.state_machine is not available") from exc
-    context_cls = getattr(module, "CallContext", None)
-    if context_cls is None:
-        raise ServiceUnavailable("src.voice.state_machine is not available")
-
     method = str(
         intervention.get("recommended_method")
         or session_row.get("recommended_method")
         or "payment_holiday"
     )
-    describe = getattr(module, "default_offer_detail", None)
-    detail = (
-        str(describe(method))
-        if callable(describe)
-        else "a plan to help you manage your upcoming payment"
+    detail = str(
+        default_offer_detail(method) or "a plan to help you manage your upcoming payment"
     )
     if len(detail) > 400:
         detail = detail[:400].rsplit(" ", 1)[0] + "..."
 
     intervention_id = intervention.get("id") or session_row.get("intervention_id")
 
-    return context_cls(
+    return CallContext(
         customer_name=str(customer.get("full_name") or "there"),
         offer_method=method,
         offer_detail=detail,
@@ -411,11 +350,8 @@ def _build_context(
 
 
 def _send_json_event(payload: Any) -> dict[str, Any]:
-    if hasattr(payload, "model_dump"):
-        try:
-            return dict(payload.model_dump(mode="json"))
-        except TypeError:  # pragma: no cover - pydantic v1 style
-            return dict(payload.model_dump())
+    if isinstance(payload, ServerEvent):
+        return payload.model_dump(mode="json")
     if isinstance(payload, Mapping):
         return dict(payload)
     return {"type": "agent_text", "text": str(payload)}
@@ -525,19 +461,8 @@ async def voice_websocket(
         except Exception:  # noqa: BLE001 - client vanished mid-stream
             closed = True
 
-    from ..scoring import call_supported
-
     try:
-        session = call_supported(
-            factory,
-            session_id=session_id,
-            context=context,
-            send=_send,
-            max_turns=max_turns,
-            intervention=intervention or None,
-            customer=customer or None,
-            customer_id=customer_id,
-        )
+        session = factory(session_id=session_id, context=context, send=_send)
     except Exception as exc:  # noqa: BLE001
         _log.error("voice_session_construct_failed", session_id=session_id, error=repr(exc))
         await websocket.close(code=1011)

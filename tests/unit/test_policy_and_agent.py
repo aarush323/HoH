@@ -185,7 +185,7 @@ async def test_workflow_without_explicit_dsn_uses_memory_checkpointer(
     )
     workflow = AgenticCaseWorkflow(deps=deps)
 
-    graph = await workflow._ensure_graph()
+    graph = await workflow.ensure_graph()
 
     assert graph is not None
     assert workflow._checkpointer_cm is None

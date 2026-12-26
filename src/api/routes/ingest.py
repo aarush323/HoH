@@ -113,18 +113,15 @@ async def replay(
     """Start or stop the controlled telemetry replay (Wave 2A producer)."""
 
     if body.action == "stop":
-        state = controller.stop()
+        state = await controller.stop()
     else:
         producer = get_kafka_producer(request)
-        state = controller.start(
+        state = await controller.start(
             producer=producer,
             rate=body.rate,
             limit=body.limit,
             customer_ids=body.customer_ids,
         )
-
-    if hasattr(state, "__await__"):
-        state = await state
 
     payload = dict(state or {})
     return ReplayResponse(
@@ -172,7 +169,7 @@ async def stream(
     except SSEHubFull as exc:
         raise ServiceUnavailable(
             "SSE subscriber limit reached",
-            detail={"max_clients": getattr(hub, "max_clients", None)},
+            detail={"max_clients": hub.max_clients},
         ) from exc
 
     async def _frames() -> AsyncIterator[str]:

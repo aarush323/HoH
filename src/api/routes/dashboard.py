@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable
 
 from fastapi import APIRouter, Depends, Request
 
@@ -24,14 +24,14 @@ def _payload(data: Any) -> dict[str, Any]:
     return payload
 
 
-async def _query(repo: Any, method: str) -> Any:
+async def _query(awaitable: Awaitable[Any], *, label: str) -> Any:
     try:
-        return await getattr(repo, method)()
+        return await awaitable
     except ServiceUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001
         raise ServiceUnavailable(
-            "Dashboard query failed", detail={"query": method, "error": repr(exc)}
+            "Dashboard query failed", detail={"query": label, "error": repr(exc)}
         ) from exc
 
 
@@ -42,7 +42,7 @@ async def dashboard_stats(
 ) -> dict[str, Any]:
     """Portfolio KPIs computed entirely from Postgres (zero hardcoded constants)."""
 
-    return _payload(await _query(repo, "stats"))
+    return _payload(await _query(repo.stats(), label="stats"))
 
 
 @router.get("/dashboard/shocks")
@@ -52,7 +52,7 @@ async def dashboard_shocks(
 ) -> dict[str, Any]:
     """Shock breakdown (``external_shock_flag`` / ``shock_type``) by zone."""
 
-    payload = _payload(await _query(repo, "shocks"))
+    payload = _payload(await _query(repo.shocks(), label="shocks"))
     if "shocks" not in payload and "items" in payload:
         payload = {**payload, "shocks": payload["items"]}
     payload.setdefault("shocks", [])
@@ -67,7 +67,7 @@ async def dashboard_trends(
 ) -> dict[str, Any]:
     """Week-over-week risk/tier trend series for the Live Ops charts."""
 
-    return _payload(await _query(repo, "trends"))
+    return _payload(await _query(repo.trends(), label="trends"))
 
 
 def _metrics_path(settings: Settings) -> Path:

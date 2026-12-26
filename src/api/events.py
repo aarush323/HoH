@@ -10,7 +10,6 @@ Envelope shapes, topics and headers come from the canonical
 
 from __future__ import annotations
 
-import json
 import uuid
 from typing import Any, Iterable, Mapping
 
@@ -91,38 +90,15 @@ async def publish_json(
     key_bytes = key.encode("utf-8") if isinstance(key, str) else key
     header_list = list(headers or [])
 
-    for method_name in ("send_and_wait", "send"):
-        method = getattr(producer, method_name, None)
-        if not callable(method):
-            continue
-        try:
-            result = method(topic, value=body, key=key_bytes, headers=header_list)
-        except TypeError:
-            try:
-                result = method(topic, body)
-            except TypeError:
-                continue
-        except Exception as exc:
-            _log.warning("kafka_publish_failed", topic=topic, error=repr(exc))
-            raise ServiceUnavailable(
-                "Kafka publish failed",
-                detail={"topic": topic, "error": repr(exc)},
-            ) from exc
-        if hasattr(result, "__await__"):
-            try:
-                await result
-            except Exception as exc:
-                _log.warning("kafka_publish_failed", topic=topic, error=repr(exc))
-                raise ServiceUnavailable(
-                    "Kafka publish failed",
-                    detail={"topic": topic, "error": repr(exc)},
-                ) from exc
-        return True
-
-    raise ServiceUnavailable(
-        "Kafka producer does not expose send()/send_and_wait()",
-        detail={"topic": topic, "producer": type(producer).__name__},
-    )
+    try:
+        await producer.send(topic, value=body, key=key_bytes, headers=header_list)
+    except Exception as exc:
+        _log.warning("kafka_publish_failed", topic=topic, error=repr(exc))
+        raise ServiceUnavailable(
+            "Kafka publish failed",
+            detail={"topic": topic, "error": repr(exc)},
+        ) from exc
+    return True
 
 
 async def publish_best_effort(

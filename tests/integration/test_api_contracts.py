@@ -224,7 +224,7 @@ class FakePredictionsRepo:
             "gru_prob": 0.75,
             "model_version": "ews-test",
             "predicted_at": f"{UTC_WEEK}T00:00:00+00:00",
-            "top_factors": [{"feature": "emi_to_income_ratio", "log_odds": 0.91}],
+            "top_factors": [{"feature": "emi_to_income_ratio", "log_odds_contribution": 0.91}],
             "attention_weights": [{"week": 12, "weight": 0.44}],
             "fired_rules": [{"rule": "gambling_spike"}],
         }
@@ -261,6 +261,9 @@ class FakeCassandra:
             )
         return rows
 
+    def fetch_score_traces(self, customer_id: str, limit: int = 24):
+        return []
+
     def __getattr__(self, name: str) -> Any:
         if name in self.WRITE_METHODS:
             def _write(*_args: Any, **_kwargs: Any) -> Any:
@@ -276,6 +279,10 @@ class FakeScorer:
 
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
+
+    @property
+    def model_version(self) -> str:
+        return "ews-test"
 
     async def score_from_history(
         self,
@@ -306,8 +313,8 @@ class FakeScorer:
             model_version="ews-test",
             total_ms=3.2,
             top_factors=[
-                {"feature": "emi_to_income_ratio", "log_odds": 0.91},
-                {"feature": "discretionary_vs_4w_avg_pct", "log_odds": 0.42},
+                {"feature": "emi_to_income_ratio", "log_odds_contribution": 0.91},
+                {"feature": "discretionary_vs_4w_avg_pct", "log_odds_contribution": 0.42},
             ],
             attention_weights=[{"week": 12, "weight": 0.44}],
             fired_rules=[],
@@ -319,14 +326,14 @@ class FakeGraph:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
 
-    async def ainvoke(self, payload: Any, config: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        decision = getattr(payload, "resume", None)
-        if decision is None and isinstance(payload, Mapping):
-            decision = payload.get("resume")
-        self.calls.append({"decision": decision, "config": dict(config or {})})
-        return {"status": "resumed", "decision": decision}
+    async def resume_case(self, thread_id: str, decision: Mapping[str, Any]) -> dict[str, Any]:
+        self.calls.append({"thread_id": str(thread_id), "decision": dict(decision)})
+        return {"status": "resumed", "decision": dict(decision)}
 
-    async def close(self) -> None:
+    async def ready(self) -> dict[str, Any]:
+        return {"ok": True, "detail": "test graph ready"}
+
+    async def aclose(self) -> None:
         return None
 
 
@@ -441,7 +448,7 @@ class FakeVoiceSession:
                 }
             )
 
-    async def end(self, reason: str = "client") -> dict[str, Any]:
+    async def end(self, outcome: str | None = None, *, reason: str = "client") -> dict[str, Any]:
         self.ended = True
         return self.summary()
 
@@ -474,8 +481,8 @@ class FakeDashboardRepo:
     async def shocks(self) -> dict[str, Any]:
         return {
             "shocks": [
-                {"geography_zone": "North", "shock_type": "income_shock", "customers": 6},
-                {"geography_zone": "West", "shock_type": "overspending", "customers": 4},
+                {"geography_zone": "North", "shock_type": "income_shock", "count": 6},
+                {"geography_zone": "West", "shock_type": "overspending", "count": 4},
             ],
             "by_geography": [{"geography_zone": "North", "customers": 6}],
             "total_shocked_customers": 10,
@@ -531,7 +538,7 @@ class FakeReplayController:
         self.running = False
         self.started: list[dict[str, Any]] = []
 
-    def start(self, *, producer: Any, rate: float, limit: int, customer_ids: Any = None) -> dict[str, Any]:
+    async def start(self, *, producer: Any, rate: float, limit: int, customer_ids: Any = None) -> dict[str, Any]:
         self.running = True
         self.started.append({"rate": rate, "limit": limit, "producer": producer})
         return {
@@ -544,7 +551,7 @@ class FakeReplayController:
             "detail": "started",
         }
 
-    def stop(self) -> dict[str, Any]:
+    async def stop(self) -> dict[str, Any]:
         self.running = False
         return {"running": False, "status": "idle", "processed": 3, "detail": "stopped"}
 
@@ -987,7 +994,7 @@ def test_approve_resumes_graph_and_emits_dispatch_event(harness: Harness) -> Non
 
     assert harness.graph.calls, "LangGraph must be resumed"
     call = harness.graph.calls[0]
-    assert call["config"]["configurable"]["thread_id"] == "case:CUST0001:2026-01-05"
+    assert call["thread_id"] == "case:CUST0001:2026-01-05"
     assert call["decision"]["decision"] == "APPROVED"
     assert call["decision"]["edited_message"] == "Updated outreach copy"
 
@@ -1461,7 +1468,9 @@ def test_what_if_rejects_non_finite_overrides(harness: Harness) -> None:
 
 def test_what_if_reports_503_when_scorer_missing(harness: Harness) -> None:
     class BrokenScorer:
-        async def score_from_history(self, **_kwargs: Any) -> Any:
+        async def score_from_history(
+            self, hist_df: Any = None, overrides: Any = None, **_: Any
+        ) -> Any:
             raise RuntimeError("bundle.joblib missing")
 
     harness.app.state.scorer = BrokenScorer()

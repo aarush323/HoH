@@ -19,11 +19,16 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query, Request
 
 from ...core.logging import get_correlation_id
-from ...core.utils import await_maybe, jsonable, to_mapping, to_records
+from ...core.utils import jsonable, to_mapping, to_records
 from ...domain.enums import intervention_statuses, status_value
 from ...domain.events import TOPIC_INTERVENTIONS, kafka_headers
 from ..auth import Principal, require_role
-from ..deps import get_audit_repo, get_interventions_repo
+from ..deps import (
+    get_audit_repo,
+    get_graph,
+    get_interventions_repo,
+    get_kafka_producer,
+)
 from ..errors import Conflict, NotFound, ServiceUnavailable, UnprocessableEntity
 from ..events import intervention_event, publish_best_effort
 from ..schemas import (
@@ -114,8 +119,6 @@ async def _resume_graph(
     if not thread_id:
         return False, "no_checkpoint_thread"
 
-    from ..deps import get_graph
-
     try:
         graph = get_graph(request)
     except ServiceUnavailable:
@@ -123,31 +126,11 @@ async def _resume_graph(
     if graph is None:
         return False, "graph_unavailable"
 
-    payload: Any = {"resume": decision}
     try:
-        from langgraph.types import Command
-    except ImportError:
-        Command = None  # type: ignore[assignment,misc]
-    if Command is not None:
-        try:
-            payload = Command(resume=decision)
-        except Exception:  # noqa: BLE001 - older langgraph signature
-            payload = {"resume": decision}
-
-    config = {"configurable": {"thread_id": str(thread_id)}}
-    for name in ("ainvoke", "resume", "aresume", "invoke"):
-        method = getattr(graph, name, None)
-        if not callable(method):
-            continue
-        try:
-            result = method(payload, config=config) if name in {"ainvoke", "invoke"} else method(
-                str(thread_id), decision
-            )
-            await await_maybe(result)
-            return True, None
-        except Exception as exc:  # noqa: BLE001 - checkpoint errors are reported
-            return False, f"{exc.__class__.__name__}: {exc}"
-    return False, "graph_has_no_invoke"
+        await graph.resume_case(str(thread_id), dict(decision))
+    except Exception as exc:  # noqa: BLE001 - checkpoint errors are reported
+        return False, f"{exc.__class__.__name__}: {exc}"
+    return True, None
 
 
 async def _emit_intervention(
@@ -162,8 +145,6 @@ async def _emit_intervention(
     channel = status_value(row.get("channel")).lower()
     if channel in {"voice", "none", ""}:
         return False, None
-
-    from ..deps import get_kafka_producer
 
     try:
         producer = get_kafka_producer(request)
@@ -236,7 +217,7 @@ async def list_approvals(
     except Exception as exc:  # noqa: BLE001
         raise ServiceUnavailable("Approvals query failed", detail={"error": repr(exc)}) from exc
 
-    items, total = _page(result, limit=limit, offset=offset)
+    items, total = _page(result, offset=offset)
 
     summary: dict[str, int] = {}
     try:
@@ -263,18 +244,11 @@ def _is_int(value: Any) -> bool:
     return True
 
 
-def _page(result: Any, *, limit: int, offset: int) -> tuple[list[dict[str, Any]], int]:
-    if isinstance(result, tuple) and len(result) == 2:
-        return to_records(result[0]), int(result[1] or 0)
-    if isinstance(result, dict):
-        rows = result.get("items") or result.get("rows") or result.get("data") or []
-        total = result.get("total")
-        if total is None:
-            total = result.get("count")
-        records = to_records(rows)
-        return records, int(total if total is not None else offset + len(records))
-    records = to_records(result)
-    return records, offset + len(records)
+def _page(result: Any, *, offset: int) -> tuple[list[dict[str, Any]], int]:
+    payload = to_mapping(result)
+    records = to_records(payload.get("items") or [])
+    total = payload.get("total")
+    return records, int(total) if total is not None else offset + len(records)
 
 
 # ---------------------------------------------------------------------------
@@ -457,7 +431,7 @@ async def audit_log(
     except Exception as exc:  # noqa: BLE001
         raise ServiceUnavailable("Audit query failed", detail={"error": repr(exc)}) from exc
 
-    items, total = _page(result, limit=limit, offset=offset)
+    items, total = _page(result, offset=offset)
 
     outcomes: dict[str, Any] = {}
     try:

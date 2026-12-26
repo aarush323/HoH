@@ -1,35 +1,36 @@
-"""Adapters between the HTTP layer and the EWS / Cassandra collaborators.
+"""Canonical adapters between the HTTP layer and the EWS / Cassandra collaborators.
 
-The ML and storage tiers are developed in parallel with this package, so the
-adapters here:
+Each collaborator has one authoritative contract:
 
-* accept the documented method names (``score_from_history``,
-  ``score_customer_week``, ``fetch_latest_window``) *and* reasonable variants;
-* normalise whatever comes back (``ScoreResult`` model, dict, dataclass) into
-  one stable JSON shape;
-* translate hard failures into ``503`` instead of pretending a score exists
-  (HLD tenet #4 — zero fake data).
+* Cassandra: ``fetch_latest_window(customer_id, up_to_week=..., limit=...)``
+  and ``fetch_score_traces(customer_id, limit=...)`` (synchronous driver calls,
+  offloaded off the event loop);
+* EWS: ``ScorerService.score_from_history(hist_df, overrides=...,
+  explain_seq=..., customer_id=..., observation_week=...)`` (synchronous model
+  work, offloaded off the event loop).
+
+Hard failures map to ``503`` instead of pretending a score exists (HLD tenet #4
+— zero fake data).
 """
 
 from __future__ import annotations
 
-import inspect
 import time
-from typing import Any, Iterable, Mapping
+from typing import Any, Mapping
 
 from ..core.logging import get_logger
 from ..core.utils import (
-    await_maybe,
+    as_str,
+    call_maybe_async,
+    coerce_float,
     jsonable,
-    pick,
+    parse_date,
     to_mapping,
     to_records,
 )
 from .errors import ServiceUnavailable
 
 __all__ = [
-    "call_method",
-    "call_supported",
     "fetch_history",
     "fetch_score_traces",
     "normalise_score",
@@ -38,41 +39,6 @@ __all__ = [
 ]
 
 _log = get_logger("src.api.scoring")
-
-_HISTORY_METHODS = ("fetch_latest_window", "get_latest_window", "fetch_window", "history_window")
-_TRACE_METHODS = ("fetch_score_traces", "get_score_traces", "fetch_traces", "score_traces")
-_TXN_METHODS = ("fetch_raw_transactions", "get_raw_transactions", "fetch_transactions")
-
-_SCORE_METHODS = ("score_from_history", "score_customer_week", "score_with_overrides", "score")
-
-
-def call_supported(method: Any, **available: Any) -> Any:
-    """Call ``method`` with only the keyword arguments its signature accepts."""
-
-    try:
-        signature = inspect.signature(method)
-    except (TypeError, ValueError):  # builtins / C callables
-        return method(**available)
-    params = signature.parameters
-    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
-        return method(**available)
-    kwargs = {name: value for name, value in available.items() if name in params}
-    return method(**kwargs)
-
-
-async def call_method(target: Any, names: Iterable[str], /, **available: Any) -> tuple[Any, str]:
-    """Call the first existing method on ``target`` with signature-filtered kwargs."""
-
-    for name in names:
-        method = getattr(target, name, None)
-        if not callable(method):
-            continue
-        result = call_supported(method, **available)
-        return await await_maybe(result), name
-    raise ServiceUnavailable(
-        "Required collaborator method is missing",
-        detail={"expected_one_of": list(names), "target": type(target).__name__},
-    )
 
 
 async def fetch_history(
@@ -85,17 +51,12 @@ async def fetch_history(
     """Read the causal 12-week window (``<= up_to_week``) as JSON records."""
 
     try:
-        result, _ = await call_method(
-            cassandra,
-            _HISTORY_METHODS,
-            customer_id=customer_id,
+        result = await call_maybe_async(
+            cassandra.fetch_latest_window,
+            customer_id,
             up_to_week=up_to_week,
             limit=limit,
         )
-    except ServiceUnavailable as exc:
-        if exc.detail.get("expected_one_of"):
-            raise
-        raise
     except Exception as exc:  # noqa: BLE001 - Cassandra down / schema drift
         raise ServiceUnavailable(
             "Cassandra history read failed",
@@ -110,16 +71,14 @@ async def fetch_score_traces(
     *,
     limit: int = 24,
 ) -> list[dict[str, Any]]:
-    """Read persisted 11-stage timing traces (read-only)."""
+    """Read persisted 11-stage timing traces (read-only, best effort)."""
 
     try:
-        result, _ = await call_method(
-            cassandra, _TRACE_METHODS, customer_id=customer_id, limit=limit
+        result = await call_maybe_async(
+            cassandra.fetch_score_traces,
+            customer_id,
+            limit=limit,
         )
-    except ServiceUnavailable as exc:
-        if exc.detail.get("expected_one_of"):
-            return []
-        raise
     except Exception as exc:  # noqa: BLE001 - traces are best-effort
         _log.warning("score_trace_read_failed", customer_id=customer_id, error=repr(exc))
         return []
@@ -127,81 +86,27 @@ async def fetch_score_traces(
 
 
 def normalise_score(result: Any) -> dict[str, Any]:
-    """Stable JSON view of a ``ScoreResult`` (model / dict / dataclass)."""
+    """Stable JSON view of a canonical ``ScoreResult``."""
 
     data = to_mapping(result)
-    attribution = data.get("attribution")
-    attribution_dict = to_mapping(attribution) if attribution is not None else {}
-
-    risk_score = pick(
-        data,
-        "risk_score",
-        "calibrated_probability",
-        "calibrated_prob",
-        "probability",
-        "risk",
-    )
-    tier = pick(data, "risk_tier", "tier", "new_tier")
-
-    factors = pick(
-        data,
-        "top_factors",
-        "top_drivers",
-        "drivers",
-        "shap",
-        "factors",
-        default=attribution_dict.get("factors") if attribution_dict else None,
-    )
-    attention = pick(
-        data,
-        "attention_weights",
-        "attention",
-        "attention_by_week",
-        default=attribution_dict.get("attention_weights") if attribution_dict else None,
-    )
-
     normalized = {
-        "risk_score": _as_float(risk_score),
-        "risk_tier": _as_str(tier),
-        "lgb_prob": _as_float(pick(data, "lgb_prob", "lgb_probability")),
-        "gru_prob": _as_float(pick(data, "gru_prob", "gru_probability")),
-        "model_version": _as_str(pick(data, "model_version", "version")),
-        "top_factors": jsonable(list(factors or [])),
-        "attention_weights": jsonable(list(attention or [])),
-        "fired_rules": jsonable(list(pick(data, "fired_rules", "rules", default=[]) or [])),
-        "stages": jsonable(pick(data, "stages", "trace", "stage_trace", default=[]) or []),
-        "latency_ms": _as_float(
-            pick(data, "total_ms", "latency_ms", "scoring_latency_ms", "elapsed_ms")
-        ),
-        "observation_week": _as_str(pick(data, "observation_week", "week")),
-        "customer_id": _as_str(pick(data, "customer_id")),
+        "risk_score": coerce_float(data.get("risk_score")),
+        "risk_tier": as_str(data.get("risk_tier")),
+        "lgb_prob": coerce_float(data.get("lgb_prob")),
+        "gru_prob": coerce_float(data.get("gru_prob")),
+        "model_version": as_str(data.get("model_version")),
+        "top_factors": jsonable(list(data.get("top_factors") or [])),
+        "attention_weights": jsonable(list(data.get("attention_weights") or [])),
+        "fired_rules": jsonable(list(data.get("fired_rules") or [])),
+        "stages": jsonable(data.get("stages") or []),
+        "latency_ms": coerce_float(data.get("total_ms")),
+        "observation_week": as_str(data.get("observation_week")),
+        "customer_id": as_str(data.get("customer_id")),
     }
-    # Keep any extra attribution keys (counterfactual deltas etc.) reachable.
-    if attribution_dict:
-        normalized["attribution"] = jsonable(attribution_dict)
     for key, value in data.items():
-        if key not in normalized and key not in {"attribution"}:
+        if key not in normalized:
             normalized.setdefault(key, jsonable(value))
     return normalized
-
-
-def _as_float(value: Any) -> float | None:
-    if value is None:
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    if number != number:  # NaN
-        return None
-    return number
-
-
-def _as_str(value: Any) -> str | None:
-    if value is None:
-        return None
-    text = getattr(value, "value", value)
-    return str(text)
 
 
 def _as_frame(history: Any) -> Any:
@@ -214,23 +119,20 @@ def _as_frame(history: Any) -> Any:
     if isinstance(history, (list, tuple)):
         try:
             import pandas as pd
-
-            return pd.DataFrame(list(history))
-        except Exception:  # noqa: BLE001 - no pandas: let the scorer decide
+        except ImportError:
             return list(history)
+        return pd.DataFrame(list(history))
     return history
 
 
 def _as_date(value: Any) -> Any:
-    """Coerce an ISO week string to ``datetime.date`` (the scorer's contract)."""
+    """Coerce an ISO week value to ``datetime.date`` (the scorer's contract)."""
 
-    if value is None or not isinstance(value, str):
-        return value
+    if value is None:
+        return None
     try:
-        import datetime as _dt
-
-        return _dt.date.fromisoformat(value[:10])
-    except ValueError:
+        return parse_date(value)
+    except (TypeError, ValueError):
         return value
 
 
@@ -250,47 +152,21 @@ async def score_with_overrides(
 
     frame = _as_frame(history)
     week = _as_date(observation_week)
-    available = {
-        "customer_id": customer_id,
-        "observation_week": week,
-        "up_to_week": week,
-        "hist_df": frame,
-        "history": frame,
-        "overrides": dict(overrides or {}),
-        "explain_seq": explain_seq,
-        "overrides_are_delta": True,
-    }
-    # Prefer history-based scoring when a window is available: it needs no
-    # injected loader and is the exact LLD §5.1 entry point.
-    order = list(_SCORE_METHODS)
-    if frame is not None and "score_from_history" in order:
-        order.remove("score_from_history")
-        order.insert(0, "score_from_history")
-    last_error: Exception | None = None
-    for name in order:
-        method = getattr(scorer, name, None)
-        if not callable(method):
-            continue
-        try:
-            result = call_supported(method, **available)
-            result = await await_maybe(result)
-            return normalise_score(result)
-        except TypeError as exc:  # signature mismatch, try the next spelling
-            last_error = exc
-            continue
-        except Exception as exc:  # noqa: BLE001 - model/bundle failure
-            raise ServiceUnavailable(
-                "EWS scoring failed",
-                detail={"customer_id": customer_id, "error": repr(exc)},
-            ) from exc
-
-    raise ServiceUnavailable(
-        "EWS scorer does not expose a supported scoring method",
-        detail={
-            "expected_one_of": list(_SCORE_METHODS),
-            "error": repr(last_error) if last_error else None,
-        },
-    )
+    try:
+        result = await call_maybe_async(
+            scorer.score_from_history,
+            frame,
+            overrides=dict(overrides or {}),
+            explain_seq=explain_seq,
+            customer_id=customer_id,
+            observation_week=week,
+        )
+    except Exception as exc:  # noqa: BLE001 - model/bundle failure
+        raise ServiceUnavailable(
+            "EWS scoring failed",
+            detail={"customer_id": customer_id, "error": repr(exc)},
+        ) from exc
+    return normalise_score(result)
 
 
 class timed:

@@ -625,7 +625,7 @@ class AgenticCaseWorkflow:
     def graph(self) -> Any:
         return self._graph
 
-    async def _ensure_graph(self) -> Any:
+    async def ensure_graph(self) -> Any:
         if self._graph is not None:
             return self._graph
         checkpointer = self._provided_checkpointer
@@ -661,7 +661,7 @@ class AgenticCaseWorkflow:
         draft -> HITL interrupt. Returns the final persisted state."""
         thread_id = self.thread_id_for(payload)
         state = initial_state(payload, thread_id)
-        graph = await self._ensure_graph()
+        graph = await self.ensure_graph()
         final = await graph.ainvoke(state, config=self._config(thread_id))
         final.pop("__interrupt__", None)
         return dict(final)
@@ -670,7 +670,7 @@ class AgenticCaseWorkflow:
         self, graph_thread_id: str, decision_payload: dict[str, Any]
     ) -> dict[str, Any]:
         """Resume a paused case: Command(resume={"decision": "APPROVED"|"REJECTED", ...})."""
-        graph = await self._ensure_graph()
+        graph = await self.ensure_graph()
         final = await graph.ainvoke(
             Command(resume=decision_payload), config=self._config(graph_thread_id)
         )

@@ -16,7 +16,6 @@ the contract tests run) with no database.
 from __future__ import annotations
 
 import importlib
-import inspect
 import uuid
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
@@ -566,8 +565,8 @@ class DashboardAdapter(_PostgresAdapter):
 
         by_zone: dict[str, int] = {}
         for row in rows:
-            zone = str(row.get("geography_zone") or row.get("zone") or "Unknown")
-            count = row.get("customers") or row.get("count") or row.get("total") or 0
+            zone = str(row.get("geography_zone") or "Unknown")
+            count = row.get("count", 0)
             try:
                 by_zone[zone] = by_zone.get(zone, 0) + int(count)
             except (TypeError, ValueError):
@@ -632,27 +631,25 @@ class GraphAdapter:
     def _workflow(self) -> Any:
         if self._obj is not None:
             return self._obj
-        module = _import("src.agentic.graph")
         if self._factory is not None:
             try:
-                self._obj = self._factory()
+                workflow = self._factory()
             except Exception as exc:  # noqa: BLE001
                 raise ServiceUnavailable(
                     "LangGraph workflow is not wired", detail={"error": repr(exc)}
                 ) from exc
-            return self._obj
-
-        cls = getattr(module, "AgenticCaseWorkflow", None)
-        if cls is None:
-            raise ServiceUnavailable("src.agentic.graph.AgenticCaseWorkflow is missing")
+            if workflow is None:
+                raise ServiceUnavailable("LangGraph workflow factory returned None")
+            self._obj = workflow
+            return workflow
         try:
-            deps_cls = getattr(module, "WorkflowDeps", None)
-            toolkit_cls = getattr(_import("src.agentic.tools"), "AgenticToolkit", None)
-            kwargs: dict[str, Any] = {}
-            if deps_cls is not None and toolkit_cls is not None:
-                kwargs["deps"] = deps_cls(toolkit=toolkit_cls())
-            kwargs["dsn"] = get_settings().postgres_dsn
-            self._obj = cls(**kwargs)
+            from ..agentic.graph import AgenticCaseWorkflow, WorkflowDeps
+            from ..agentic.tools import AgenticToolkit
+
+            self._obj = AgenticCaseWorkflow(
+                deps=WorkflowDeps(toolkit=AgenticToolkit()),
+                dsn=get_settings().postgres_dsn,
+            )
         except Exception as exc:  # noqa: BLE001 - deps not wired in this process
             raise ServiceUnavailable(
                 "LangGraph workflow is not wired in the API process",
@@ -660,37 +657,29 @@ class GraphAdapter:
             ) from exc
         return self._obj
 
-    async def ainvoke(self, payload: Any, config: Mapping[str, Any] | None = None) -> Any:
-        thread_id = str(((config or {}).get("configurable") or {}).get("thread_id") or "")
-        decision = getattr(payload, "resume", None)
-        if decision is None and isinstance(payload, Mapping):
-            decision = payload.get("resume")
+    async def resume_case(self, thread_id: str, decision: Mapping[str, Any]) -> Any:
         workflow = self._workflow()
-        resume = getattr(workflow, "resume_case", None)
-        if callable(resume):
-            return await resume(thread_id, dict(decision or {}))
-        graph = getattr(workflow, "graph", workflow)
-        return await graph.ainvoke(payload, config=config)
+        return await workflow.resume_case(str(thread_id), dict(decision))
 
-    async def resume(self, thread_id: str, decision: Mapping[str, Any]) -> Any:
-        resume = getattr(self._workflow(), "resume_case", None)
-        if not callable(resume):
-            raise ServiceUnavailable("Graph has no resume_case()")
-        return await resume(thread_id, dict(decision))
+    async def ready(self) -> dict[str, Any]:
+        try:
+            workflow = self._workflow()
+        except ServiceUnavailable as exc:
+            return {"ok": False, "detail": exc.message}
+        try:
+            await workflow.ensure_graph()
+        except Exception as exc:  # noqa: BLE001 - readiness reports the failure
+            return {"ok": False, "detail": f"{exc.__class__.__name__}: {exc}"}
+        return {"ok": True, "detail": "workflow compiled"}
 
-    async def close(self) -> None:
-        graph = getattr(self._obj, "graph", None)
-        for candidate in (graph, self._obj):
-            for name in ("aclose", "close"):
-                closer = getattr(candidate, name, None)
-                if callable(closer):
-                    try:
-                        result = closer()
-                        if inspect.isawaitable(result):
-                            await result
-                    except Exception:  # noqa: BLE001
-                        pass
-                    return
+    async def aclose(self) -> None:
+        workflow, self._obj = self._obj, None
+        if workflow is None:
+            return
+        try:
+            await workflow.aclose()
+        except Exception as exc:  # noqa: BLE001 - shutdown is best effort
+            _log.warning("graph_workflow_close_failed", error=repr(exc))
 
 
 # ---------------------------------------------------------------------------

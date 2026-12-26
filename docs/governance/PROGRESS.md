@@ -121,9 +121,26 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
   fallback and route alias dispatch from returning.
 - Verification: full suite `280 passed`; `git diff --check` clean.
 
+### Batch 007 — Canonical API collaborator contracts (`API-003`)
+- Removed speculative method/argument probing from `src/api/scoring.py` and
+  `deps.py`; collaborators are constructed through explicit builders, and sync
+  Cassandra/scorer calls run off the event loop via `call_maybe_async`.
+- Added public collaborator contracts (`AgenticCaseWorkflow.ensure_graph`,
+  `ScorerService.model_version`, `IdempotentProducer.started`) and simplified
+  `GraphAdapter` to `resume_case`/`ready`/`aclose`.
+- Migrated approvals, events, replay, ingest, SSE, dashboard, voice, and
+  customers routes onto canonical collaborator signatures, score factor keys
+  (`log_odds_contribution`), and `{"items", "total"}` page shapes; made startup
+  initialisers async and shutdown closers direct.
+- Updated integration fakes to canonical contracts, added focused collaborator
+  tests (`tests/unit/test_api_collaborators.py`), and added an architecture
+  guard forbidding API runtime probing (`ADR-0008`).
+- Verification: full suite `289 passed`; `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
-1. Remove remaining speculative API reflection/probing in scoring, deps, graph,
-   approvals resume, and voice bridge (`API-003`).
-2. Continue across performance/latency hardening, reliability, observability,
-   storage, frontend design tokens, and tests.
+1. Continue performance/latency hardening across API hot paths, storage, ML
+   scoring, SSE/Redis backpressure, Kafka producer/worker settings, and
+   frontend loading/rendering.
+2. Continue reliability, observability, storage, frontend design tokens, and
+   canonical test fixture work.

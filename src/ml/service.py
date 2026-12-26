@@ -118,6 +118,10 @@ class ScorerService:
         if not self.demo_mode:
             self._warm_up()
 
+    @property
+    def model_version(self) -> str:
+        return MODEL_VERSION
+
     # ------------------------------------------------------------- loading
     def _load_artifacts(self) -> None:
         torch.set_num_threads(1)

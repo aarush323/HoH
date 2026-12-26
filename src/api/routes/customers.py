@@ -15,12 +15,13 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 
-from ...core.utils import jsonable, pick, to_mapping, to_records
+from ...core.utils import jsonable, to_mapping, to_records
 from ...domain.enums import HARD_STOP_RULES
 from ..auth import Principal, require_role
 from ..deps import (
     get_cassandra,
     get_customers_repo,
+    get_interventions_repo,
     get_predictions_repo,
     get_scorer,
     get_txn_intelligence,
@@ -204,16 +205,8 @@ def _driver_changes(before: dict[str, Any], after: dict[str, Any]) -> list[dict[
         for factor in score.get("top_factors") or []:
             if not isinstance(factor, dict):
                 continue
-            name = factor.get("feature") or factor.get("name")
-            value = pick(
-                factor,
-                "contribution",
-                "log_odds",
-                "shap_value",
-                "value",
-                "weight",
-                default=None,
-            )
+            name = factor.get("feature")
+            value = factor.get("log_odds_contribution")
             if name is None or value is None:
                 continue
             try:
@@ -252,8 +245,6 @@ def _optional_cassandra(request: Request) -> Any | None:
 
 
 def _optional_interventions(request: Request) -> Any | None:
-    from ..deps import get_interventions_repo
-
     try:
         return get_interventions_repo(request)
     except ServiceUnavailable:
@@ -306,22 +297,14 @@ async def list_customers(
             "Watchlist query failed", detail={"error": repr(exc)}
         ) from exc
 
-    items, total = _normalise_page(result, limit=limit, offset=offset)
+    items, total = _normalise_page(result)
     return CustomerListResponse(items=items, total=total, limit=limit, offset=offset)
 
 
-def _normalise_page(result: Any, *, limit: int, offset: int) -> tuple[list[dict[str, Any]], int]:
-    if isinstance(result, tuple) and len(result) == 2:
-        rows, total = result
-        return to_records(rows), int(total or 0)
-    if isinstance(result, dict):
-        rows = result.get("items") or result.get("rows") or result.get("data") or []
-        total = result.get("total")
-        if total is None:
-            total = result.get("count")
-        return to_records(rows), int(total if total is not None else offset + len(rows))
-    rows = to_records(result)
-    return rows, offset + len(rows)
+def _normalise_page(result: Any) -> tuple[list[dict[str, Any]], int]:
+    data = to_mapping(result)
+    rows = to_records(data.get("items") or [])
+    return rows, int(data.get("total") or 0)
 
 
 @router.get("/{customer_id}", response_model=CustomerDetailResponse)
@@ -409,7 +392,7 @@ async def customer_journey(
         except Exception:  # noqa: BLE001 - read-only context, never fatal
             interventions = []
         else:
-            rows, _total = _normalise_page(result, limit=100, offset=0)
+            rows, _total = _normalise_page(result)
             interventions = rows
 
     return JourneyResponse(

@@ -13,8 +13,6 @@ integration tests inject fakes with no Postgres/Cassandra/Kafka, and
 from __future__ import annotations
 
 import asyncio
-import importlib
-import inspect
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -31,7 +29,7 @@ from ..core.logging import (
     get_logger,
     reset_correlation_id,
 )
-from ..core.utils import await_maybe
+from ..core.utils import call_maybe_async
 from .deps import build_collaborator
 from .errors import ServiceUnavailable, install_exception_handlers
 from .routes import API_ROUTERS, WS_ROUTERS
@@ -77,24 +75,34 @@ _PUBLIC_NAMES: dict[str, str] = {
 }
 
 
-def _postgres_engine() -> Any | None:
+async def _init_postgres(_settings: Settings) -> Any:
     try:
-        return importlib.import_module("src.storage.postgres.engine")
-    except ImportError:
-        return None
+        from ..storage.postgres.engine import get_async_engine
+    except ImportError as exc:
+        raise ServiceUnavailable(
+            "Postgres engine module is not available", detail={"error": repr(exc)}
+        ) from exc
+    try:
+        return get_async_engine()
+    except Exception as exc:  # noqa: BLE001 - bootstrap failure degrades startup
+        raise ServiceUnavailable(
+            "Postgres engine bootstrap failed", detail={"error": repr(exc)}
+        ) from exc
 
 
-def _init_postgres(_settings: Settings) -> Any:
-    module = _postgres_engine()
-    if module is None:
-        raise ServiceUnavailable("src.storage.postgres.engine is not available")
-    getter = getattr(module, "get_async_engine", None)
-    if not callable(getter):
-        raise ServiceUnavailable("Postgres engine bootstrap is missing")
-    return getter()
+async def _init_cassandra(_settings: Settings) -> Any:
+    return build_collaborator("cassandra")
 
 
-def _init_ews(settings: Settings) -> dict[str, Any]:
+async def _init_redis(_settings: Settings) -> Any:
+    return build_collaborator("redis_client")
+
+
+async def _init_graph(_settings: Settings) -> Any:
+    return build_collaborator("graph")
+
+
+async def _init_ews(settings: Settings) -> dict[str, Any]:
     """Verify the EWS bundle exists (the tensors load lazily on first score).
 
     Loading LightGBM/Torch inside the boot window would add seconds to every
@@ -126,19 +134,17 @@ def _init_ews(settings: Settings) -> dict[str, Any]:
 
 async def _init_kafka(_settings: Settings) -> Any:
     producer = build_collaborator("kafka_producer")
-    starter = getattr(producer, "start", None)
-    if callable(starter):
-        await await_maybe(starter())
+    await producer.start()
     return producer
 
 
-_INITIALISERS: dict[str, Callable[[Settings], Any]] = {
+_INITIALISERS: dict[str, Callable[[Settings], Awaitable[Any]]] = {
     "postgres": _init_postgres,
-    "cassandra": lambda _settings: build_collaborator("cassandra"),
-    "redis_client": lambda _settings: build_collaborator("redis_client"),
+    "cassandra": _init_cassandra,
+    "redis_client": _init_redis,
     "kafka_producer": _init_kafka,
     "ews_bundle": _init_ews,
-    "langgraph": lambda _settings: build_collaborator("graph"),
+    "langgraph": _init_graph,
 }
 
 
@@ -148,9 +154,11 @@ def _register_checks(app: FastAPI) -> None:
     checks: dict[str, Callable[[], Any]] = getattr(app.state, "readiness_checks", {}) or {}
     app.state.readiness_checks = checks
 
-    engine_module = _postgres_engine()
-    ping_sync = getattr(engine_module, "ping_sync", None)
-    if callable(ping_sync):
+    try:
+        from ..storage.postgres.engine import ping_sync
+    except ImportError:
+        ping_sync = None
+    if ping_sync is not None:
         async def _pg() -> Any:
             ok = await asyncio.to_thread(ping_sync)
             return {"ok": bool(ok), "detail": "SELECT 1 ok" if ok else "SELECT 1 failed"}
@@ -166,13 +174,13 @@ def _register_checks(app: FastAPI) -> None:
         checks["cassandra"] = _cas
 
     redis_client = getattr(app.state, "redis_client", None)
-    if redis_client is not None and hasattr(redis_client, "ping"):
+    if redis_client is not None:
         checks["redis"] = redis_client.ping
 
     producer = getattr(app.state, "kafka_producer", None)
     if producer is not None:
         def _kafka() -> Any:
-            started = bool(getattr(producer, "_started", False))
+            started = bool(producer.started)
             return {"ok": started, "detail": "producer started" if started else "producer not started"}
 
         checks["kafka"] = _kafka
@@ -180,7 +188,7 @@ def _register_checks(app: FastAPI) -> None:
     scorer = getattr(app.state, "scorer", None)
     if scorer is not None:
         def _ews() -> Any:
-            version = getattr(scorer, "model_version", None) or getattr(scorer, "version", None)
+            version = scorer.model_version
             entry: dict[str, Any] = {"ok": True, "detail": "bundle loaded"}
             if version:
                 entry["version"] = str(version)
@@ -190,17 +198,7 @@ def _register_checks(app: FastAPI) -> None:
 
     graph = getattr(app.state, "graph", None)
     if graph is not None:
-        def _graph() -> Any:
-            build = getattr(graph, "_workflow", None)
-            if not callable(build):
-                return {"ok": True, "detail": "graph injected"}
-            try:
-                build()
-            except Exception as exc:  # noqa: BLE001 - not wired in this process
-                return {"ok": False, "detail": str(exc)}
-            return {"ok": True, "detail": "workflow compiled"}
-
-        checks["langgraph"] = _graph
+        checks["langgraph"] = graph.ready
 
 
 async def _startup(app: FastAPI) -> None:
@@ -213,12 +211,7 @@ async def _startup(app: FastAPI) -> None:
         initialiser = _INITIALISERS[name]
         public = _PUBLIC_NAMES[name]
         try:
-            if inspect.iscoroutinefunction(initialiser):
-                value = await asyncio.wait_for(initialiser(settings), timeout=timeout)
-            else:
-                value = await asyncio.wait_for(
-                    asyncio.to_thread(initialiser, settings), timeout=timeout
-                )
+            value = await asyncio.wait_for(initialiser(settings), timeout=timeout)
         except ServiceUnavailable as exc:
             status[public] = {"ok": False, "detail": exc.message}
             return
@@ -282,42 +275,30 @@ async def _shutdown(app: FastAPI) -> None:
 
     producer = getattr(app.state, "kafka_producer", None)
     if producer is not None:
-        stop = getattr(producer, "stop", None) or getattr(producer, "close", None)
-        if callable(stop):
-            closers.append(("kafka_producer", stop))
+        closers.append(("kafka_producer", producer.stop))
 
     redis_client = getattr(app.state, "redis_client", None)
     if redis_client is not None:
-        for method_name in ("close", "aclose"):
-            method = getattr(redis_client, method_name, None)
-            if callable(method):
-                closers.append(("redis_client", method))
-                break
+        closers.append(("redis_client", redis_client.close))
 
     graph = getattr(app.state, "graph", None)
     if graph is not None:
-        for method_name in ("aclose", "close"):
-            method = getattr(graph, method_name, None)
-            if callable(method):
-                closers.append(("langgraph", method))
-                break
+        closers.append(("langgraph", graph.aclose))
 
     cassandra = getattr(app.state, "cassandra", None)
     if cassandra is not None:
-        for method_name in ("close", "shutdown"):
-            method = getattr(cassandra, method_name, None)
-            if callable(method):
-                closers.append(("cassandra", method))
-                break
+        closers.append(("cassandra", cassandra.close))
 
-    engine_module = _postgres_engine()
-    dispose = getattr(engine_module, "dispose_all", None)
-    if callable(dispose):
-        closers.append(("postgres", dispose))
+    try:
+        from ..storage.postgres.engine import dispose_all
+    except ImportError:
+        dispose_all = None
+    if dispose_all is not None:
+        closers.append(("postgres", dispose_all))
 
     for name, closer in closers:
         try:
-            await asyncio.wait_for(await_maybe(closer()), timeout=5.0)
+            await asyncio.wait_for(call_maybe_async(closer), timeout=5.0)
         except Exception as exc:  # noqa: BLE001 - shutdown is best effort
             _log.warning("api_shutdown_error", service=name, error=repr(exc))
 

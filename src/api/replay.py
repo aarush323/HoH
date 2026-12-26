@@ -15,13 +15,11 @@ from __future__ import annotations
 import asyncio
 import csv
 import datetime as dt
-import importlib
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from ..core.config import Settings, get_settings
 from ..core.logging import get_logger
-from ..core.utils import await_maybe
 from ..domain.events import TOPIC_TELEMETRY_RAW, TelemetryEvent, kafka_headers
 from .errors import ServiceUnavailable
 from .events import telemetry_event
@@ -143,39 +141,19 @@ class ReplayController:
         """
 
         try:
-            module = importlib.import_module("scripts.replay_producer")
+            from scripts.replay_producer import build_parser, replay
         except ImportError:
             return False
 
-        build_parser = getattr(module, "build_parser", None)
-        replay_fn = getattr(module, "replay", None)
-        if callable(build_parser) and callable(replay_fn):
-            args = build_parser().parse_args([])
-            args.rate = float(rate)
-            args.limit = int(limit)
-            if customer_ids:
-                args.customers = ",".join(str(cid) for cid in customer_ids)
-            result = await await_maybe(replay_fn(args))
-            self._processed = int(limit)
-            self._detail = f"external replay exit={result}"
-            return True
-
-        for name in ("run_replay", "run", "produce_replay"):
-            candidate = getattr(module, name, None)
-            if not callable(candidate):
-                continue
-            try:
-                result = candidate(rate=rate, limit=limit, customer_ids=list(customer_ids or []))
-            except TypeError:
-                try:
-                    result = candidate()
-                except TypeError:
-                    continue
-            result = await await_maybe(result)
-            self._processed = int(limit)
-            self._detail = f"external replay exit={result}"
-            return True
-        return False
+        args = build_parser().parse_args([])
+        args.rate = float(rate)
+        args.limit = int(limit)
+        if customer_ids:
+            args.customers = ",".join(str(cid) for cid in customer_ids)
+        result = await replay(args)
+        self._processed = int(limit)
+        self._detail = f"external replay exit={result}"
+        return True
 
     def _dataset_path(self) -> Path:
         settings = self.settings or get_settings()

@@ -378,3 +378,61 @@ def test_api_data_access_has_no_sync_detection_or_route_alias_dispatch() -> None
             if token in route_text:
                 violations.append(f"{path.relative_to(ROOT)} contains {token}")
     assert not violations, "\n".join(violations)
+
+
+def test_api_collaborators_use_canonical_contracts_without_runtime_probing() -> None:
+    forbidden_by_file = {
+        "src/api/scoring.py": (
+            "call_supported",
+            "call_method",
+            "_HISTORY_METHODS",
+            "_TRACE_METHODS",
+            "_SCORE_METHODS",
+            "_TXN_METHODS",
+            "inspect",
+            "await_maybe",
+            "pick",
+        ),
+        "src/api/deps.py": (
+            "MODULE_PROVIDERS",
+            "_FACTORY_ATTRS",
+            "_build_from_module",
+            "importlib",
+        ),
+        "src/api/adapters.py": (
+            "graph_has_no_invoke",
+            "ainvoke",
+            "call_supported",
+            "await_maybe",
+        ),
+        "src/api/events.py": ("send_and_wait", "await_maybe"),
+        "src/api/replay.py": ("run_replay", "importlib", "await_maybe"),
+        "src/api/sse.py": ("get_message", "await_maybe"),
+        "src/api/main.py": ("_postgres_engine", "await_maybe", "importlib", "inspect"),
+        "src/api/routes/approvals.py": (
+            "expected_one_of",
+            "ainvoke",
+            "aresume",
+            "Graph has no",
+            "from langgraph.types import Command",
+            "await_maybe",
+        ),
+        "src/api/routes/voice.py": (
+            "_TEXT_HANDLERS",
+            "_AUDIO_HANDLERS",
+            "_BARGE_HANDLERS",
+            "_HANGUP_HANDLERS",
+            "importlib",
+            "call_supported",
+            "await_maybe",
+        ),
+        "src/api/routes/customers.py": ('"log_odds"', "shap_value", "pick(", "await_maybe"),
+        "src/api/routes/dashboard.py": ("getattr(repo", "await_maybe"),
+    }
+    violations: list[str] = []
+    for relative, tokens in forbidden_by_file.items():
+        text = (ROOT / relative).read_text(encoding="utf-8")
+        for token in tokens:
+            if token in text:
+                violations.append(f"{relative} contains {token}")
+    assert not violations, "\n".join(violations)
