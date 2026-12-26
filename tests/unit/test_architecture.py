@@ -494,3 +494,82 @@ def test_streaming_wiring_uses_canonical_contracts_without_runtime_probing() -> 
             if token in text:
                 violations.append(f"{path.relative_to(ROOT)} contains {token}")
     assert not violations, "\n".join(violations)
+
+
+def _function_args(path: Path) -> dict[str, set[str]]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    result: dict[str, set[str]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)):
+            args = {
+                arg.arg
+                for arg in (*node.args.args, *node.args.kwonlyargs)
+            }
+            result[node.name] = args
+    return result
+
+
+def test_repository_reads_have_no_dead_commit_parameters() -> None:
+    expectations = {
+        SRC / "storage" / "postgres" / "repos" / "interventions.py": {
+            "get_by_id",
+            "get_by_customer_week",
+            "get_by_graph_thread_id",
+            "get_by_idempotency_key",
+            "list_interventions",
+            "status_counts",
+            "audit_list",
+            "audit_count",
+        },
+        SRC / "storage" / "postgres" / "repos" / "voice.py": {
+            "get",
+            "get_active_by_intervention",
+        },
+    }
+    violations: list[str] = []
+    for path, names in expectations.items():
+        args_by_function = _function_args(path)
+        for name in names:
+            assert name in args_by_function, f"{path} missing {name}"
+            if "commit" in args_by_function[name]:
+                violations.append(f"{path.relative_to(ROOT)}:{name} has dead commit arg")
+    assert not violations, "\n".join(violations)
+
+
+def test_postgres_adapters_use_one_canonical_async_session_scope() -> None:
+    adapters = (SRC / "api" / "adapters.py").read_text(encoding="utf-8")
+    assert "async_session_scope" in adapters
+    assert "get_session" not in adapters
+    assert "get_sync_session_factory" not in adapters
+    wiring = (SRC / "streaming" / "wiring.py").read_text(encoding="utf-8")
+    assert "async_session_scope" in wiring
+    assert "suppress" not in wiring
+    assert "get_session" not in wiring
+
+
+def test_voice_lifecycle_is_single_transaction_without_compensation() -> None:
+    route = (SRC / "api" / "routes" / "voice.py").read_text(encoding="utf-8")
+    for token in ("_transition", "_release_claim", "get_interventions_repo"):
+        assert token not in route
+    adapter = (SRC / "api" / "adapters.py").read_text(encoding="utf-8")
+    assert "def start_session(" in adapter
+    assert "def finish_session(" in adapter
+
+
+def test_one_canonical_streaming_intervention_writer() -> None:
+    wiring_path = SRC / "streaming" / "wiring.py"
+    tree = ast.parse(wiring_path.read_text(encoding="utf-8"))
+    classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+    writers = []
+    for cls in classes:
+        methods = {
+            node.name
+            for node in cls.body
+            if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
+        }
+        if {"record_hard_stop", "record_pending", "begin_dispatch"} & methods:
+            writers.append(cls.name)
+    assert writers == ["PostgresInterventionWriter"]
+    assert "_AgenticInterventionsRepo" not in wiring_path.read_text(encoding="utf-8")
+    workflow = (SRC / "agentic" / "graph.py").read_text(encoding="utf-8")
+    assert "correlation_id" in workflow

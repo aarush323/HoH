@@ -112,6 +112,7 @@ class _PostgresAdapter:
 
             return get_async_session_factory()
         except Exception as exc:  # noqa: BLE001 - engine/config failure maps to 503
+            _log.warning("async_engine_unavailable", repo=self.label, error=repr(exc))
             raise ServiceUnavailable(
                 "Postgres async engine is not available", detail={"error": repr(exc)}
             ) from exc
@@ -133,14 +134,19 @@ class _PostgresAdapter:
 
     # -- execution ---------------------------------------------------------
     async def _run(
-        self, operation: Callable[[Any], Awaitable[Any]], *, write: bool = False
+        self,
+        operation: Callable[[Any], Awaitable[Any]],
+        *,
+        write: bool = False,
+        commit_if: Callable[[Any], bool] | None = None,
     ) -> Any:
         """Execute ``operation(session)`` inside one async transaction scope."""
+        from src.storage.postgres.engine import async_session_scope
 
         factory = self._async_factory()
-        async with factory() as session:
+        async with async_session_scope(factory) as session:
             result = await operation(session)
-            if write:
+            if write and (commit_if is None or commit_if(result)):
                 await session.commit()
             return result
 
@@ -348,8 +354,14 @@ class InterventionsAdapter(_PostgresAdapter):
         }
 
     async def status_counts(self) -> dict[str, int]:
-        result = await self.list_interventions(limit=1, offset=0)
-        return dict(result.get("summary") or {})
+        repo = self._repo()
+        try:
+            result = await self._run(lambda s: repo.status_counts(s))
+        except ServiceUnavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise self._fail(exc) from exc
+        return {str(key): int(value) for key, value in (to_mapping(result) or {}).items()}
 
     async def transition(
         self,
@@ -429,47 +441,30 @@ class AuditAdapter(_PostgresAdapter):
         offset: int = 0,
     ) -> dict[str, Any]:
         repo = self._repo()
-        try:
-            rows = await self._run(
-                lambda s: repo.audit_list(
-                    s,
-                    entity_type=entity_type,
-                    entity_id=entity_id,
-                    limit=limit,
-                    offset=offset,
-                )
+
+        async def _page(session: Any) -> tuple[list[Any], int]:
+            rows = await repo.audit_list(
+                session,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                limit=limit,
+                offset=offset,
             )
-            total = await self._count(entity_type, entity_id)
+            total = await repo.audit_count(
+                session,
+                entity_type=entity_type,
+                entity_id=entity_id,
+            )
+            return list(rows or []), int(total)
+
+        try:
+            rows, total = await self._run(_page)
         except ServiceUnavailable:
             raise
         except Exception as exc:  # noqa: BLE001
             raise self._fail(exc) from exc
-        items = [dict(row) for row in rows or []]
-        return {
-            "items": items,
-            "total": int(total) if total is not None else offset + len(items),
-        }
-
-    async def _count(
-        self, entity_type: str | None, entity_id: str | None
-    ) -> int | None:
-        async def _query(session: Any) -> int:
-            from sqlalchemy import func, select
-
-            from src.storage.postgres.tables import audit_events
-
-            stmt = select(func.count()).select_from(audit_events)
-            if entity_type:
-                stmt = stmt.where(audit_events.c.entity_type == str(entity_type))
-            if entity_id:
-                stmt = stmt.where(audit_events.c.entity_id == str(entity_id))
-            result = await session.execute(stmt)
-            return int(result.scalar_one())
-
-        try:
-            return int(await self._run(_query))
-        except Exception:  # noqa: BLE001 - total is advisory
-            return None
+        items = [dict(row) for row in rows]
+        return {"items": items, "total": total}
 
 
 # ---------------------------------------------------------------------------
@@ -479,37 +474,81 @@ class AuditAdapter(_PostgresAdapter):
 
 class VoiceAdapter(_PostgresAdapter):
     repo_loader = staticmethod(_load_voice_repo)
+    interventions_loader = staticmethod(_load_interventions_repo)
     label = "voice sessions repository"
 
-    async def create_session(
+    def _interventions_repo(self) -> Any:
+        try:
+            return self.interventions_loader()
+        except ImportError as exc:
+            raise ServiceUnavailable(
+                "interventions repository is not available", detail={"error": repr(exc)}
+            ) from exc
+
+    async def start_session(
         self,
         *,
-        customer_id: str | None = None,
-        intervention_id: int | None = None,
+        intervention_id: int,
         max_turns: int | None = None,
+        actor_id: Any = None,
+        actor_role: str | None = None,
+        correlation_id: Any = None,
         session_id: Any = None,
     ) -> dict[str, Any]:
-        repo = self._repo()
+        """Atomically validate + claim the intervention and insert the session."""
         try:
-            row = await self._run(
-                lambda s: repo.create_session(
-                    s,
-                    str(customer_id or ""),
-                    int(intervention_id) if intervention_id is not None else None,
-                    session_id=as_uuid(session_id),
-                    max_turns=int(max_turns or 6),
-                    commit=False,
-                ),
+            identifier = int(intervention_id)
+        except (TypeError, ValueError) as exc:
+            raise ServiceUnavailable(
+                "Invalid intervention id", detail={"error": repr(exc)}
+            ) from exc
+
+        interventions = self._interventions_repo()
+        voice = self._repo()
+
+        async def _start(session: Any) -> dict[str, Any]:
+            intervention = await interventions.get_by_id(session, identifier)
+            if intervention is None:
+                return {"outcome": "not_found"}
+            current_status = str(intervention.get("status") or "")
+            if current_status != "APPROVED":
+                return {"outcome": "conflict", "current_status": current_status}
+            claimed = await interventions.transition(
+                session,
+                identifier,
+                allowed=("APPROVED",),
+                target_status="IN_PROGRESS",
+                actor_id=as_uuid(actor_id),
+                actor_role=actor_role,
+                correlation_id=as_uuid(correlation_id),
+                commit=False,
+            )
+            if claimed is None:
+                return {"outcome": "race"}
+            customer_id = claimed.get("customer_id") or intervention.get("customer_id")
+            row = await voice.create_session(
+                session,
+                str(customer_id or ""),
+                identifier,
+                session_id=as_uuid(session_id),
+                max_turns=int(max_turns or 6),
+                commit=False,
+            )
+            row_map = _row(row)
+            if not row_map:
+                raise RuntimeError("Voice session insert returned no row")
+            return {"outcome": "started", "session": row_map, "intervention": dict(claimed)}
+
+        try:
+            return await self._run(
+                _start,
                 write=True,
+                commit_if=lambda result: result.get("outcome") == "started",
             )
         except ServiceUnavailable:
             raise
         except Exception as exc:  # noqa: BLE001
             raise self._fail(exc) from exc
-        data = _row(row)
-        if not data:
-            raise ServiceUnavailable("Voice session insert returned no row")
-        return data
 
     async def get(self, session_id: Any) -> dict[str, Any] | None:
         identifier: Any = as_uuid(session_id) or str(session_id)
@@ -521,7 +560,7 @@ class VoiceAdapter(_PostgresAdapter):
         except Exception as exc:  # noqa: BLE001
             raise self._fail(exc) from exc
 
-    async def end_session(
+    async def finish_session(
         self,
         session_id: Any,
         *,
@@ -534,32 +573,61 @@ class VoiceAdapter(_PostgresAdapter):
         avg_llm_ms: float | None = None,
         avg_tts_ms: float | None = None,
         transcript: Any = None,
+        actor_id: Any = None,
+        actor_role: str | None = None,
+        correlation_id: Any = None,
     ) -> dict[str, Any] | None:
+        """Atomically close the voice session and settle its intervention."""
         identifier: Any = as_uuid(session_id) or str(session_id)
-        repo = self._repo()
-        try:
-            row = await self._run(
-                lambda s: repo.end_session(
-                    s,
-                    identifier,
-                    status=status or "COMPLETED",
-                    outcome=outcome,
-                    escalate=escalate,
-                    turns_taken=turns_taken,
-                    duration_sec=duration_sec,
-                    avg_asr_ms=avg_asr_ms,
-                    avg_llm_ms=avg_llm_ms,
-                    avg_tts_ms=avg_tts_ms,
-                    transcript=transcript,
+        voice = self._repo()
+        interventions = self._interventions_repo()
+
+        async def _finish(session: Any) -> dict[str, Any] | None:
+            row = await voice.end_session(
+                session,
+                identifier,
+                status=status or "COMPLETED",
+                outcome=outcome,
+                escalate=escalate,
+                turns_taken=turns_taken,
+                duration_sec=duration_sec,
+                avg_asr_ms=avg_asr_ms,
+                avg_llm_ms=avg_llm_ms,
+                avg_tts_ms=avg_tts_ms,
+                transcript=transcript,
+                commit=False,
+            )
+            row_map = _row(row)
+            if not row_map:
+                return None
+            intervention_id = row_map.get("intervention_id")
+            intervention_status = None
+            if intervention_id is not None:
+                settled = await interventions.transition(
+                    session,
+                    int(intervention_id),
+                    allowed=("IN_PROGRESS",),
+                    target_status="EXECUTED",
+                    actor_id=as_uuid(actor_id),
+                    actor_role=actor_role,
+                    correlation_id=as_uuid(correlation_id),
                     commit=False,
-                ),
+                )
+                if settled is not None:
+                    settled_map = _row(settled) or {}
+                    intervention_status = str(settled_map.get("status") or "EXECUTED")
+            return {"session": row_map, "intervention_status": intervention_status}
+
+        try:
+            return await self._run(
+                _finish,
                 write=True,
+                commit_if=lambda result: result is not None,
             )
         except ServiceUnavailable:
             raise
         except Exception as exc:  # noqa: BLE001
             raise self._fail(exc) from exc
-        return _row(row)
 
 
 # ---------------------------------------------------------------------------

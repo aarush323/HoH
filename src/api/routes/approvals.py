@@ -18,7 +18,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
 
-from ...core.logging import get_correlation_id
+from ...core.logging import get_correlation_id, get_logger
 from ...core.utils import jsonable, to_mapping, to_records
 from ...domain.enums import intervention_statuses, status_value
 from ...domain.events import TOPIC_INTERVENTIONS, kafka_headers
@@ -39,6 +39,7 @@ from ..schemas import (
     RejectRequest,
 )
 router = APIRouter(prefix="/api", tags=["approvals"])
+_log = get_logger("src.api.approvals")
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -218,22 +219,32 @@ async def list_approvals(
         raise ServiceUnavailable("Approvals query failed", detail={"error": repr(exc)}) from exc
 
     items, total = _page(result, offset=offset)
-
-    summary: dict[str, int] = {}
-    try:
-        counts = await repo.status_counts()
-        summary = {
-            status_value(key): int(value)
-            for key, value in to_mapping(counts).items()
-            if _is_int(value)
-        }
-    except Exception:  # noqa: BLE001 - summary is optional context
-        summary = {}
-    summary.setdefault("ALL", sum(summary.values()) if summary else total)
+    payload = to_mapping(result)
+    summary = _summary(payload.get("summary"))
+    if not summary:
+        try:
+            summary = _summary(await repo.status_counts())
+        except ServiceUnavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001 - summary is optional context
+            _log.warning("approvals_summary_failed", error=repr(exc))
+            summary = {}
+    if not summary:
+        summary = {"ALL": total}
+    else:
+        summary.setdefault("ALL", sum(v for k, v in summary.items() if k != "ALL"))
 
     return ApprovalListResponse(
         items=items, total=total, limit=limit, offset=offset, summary=summary
     )
+
+
+def _summary(value: Any) -> dict[str, int]:
+    return {
+        status_value(key): int(count)
+        for key, count in to_mapping(value).items()
+        if _is_int(count)
+    }
 
 
 def _is_int(value: Any) -> bool:
@@ -436,12 +447,11 @@ async def audit_log(
     outcomes: dict[str, Any] = {}
     try:
         counts = await interventions_repo.status_counts()
-        outcomes["status_counts"] = {
-            status_value(key): int(value)
-            for key, value in to_mapping(counts).items()
-            if _is_int(value)
-        }
-    except Exception:  # noqa: BLE001 - outcomes are additive context
+        outcomes["status_counts"] = _summary(counts)
+    except ServiceUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - outcomes are additive context
+        _log.warning("audit_outcomes_failed", error=repr(exc))
         outcomes = {}
 
     return AuditListResponse(

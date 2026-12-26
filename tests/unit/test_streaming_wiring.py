@@ -321,7 +321,10 @@ async def test_agentic_interventions_repo_commits_unwraps_and_returns_id(monkeyp
     _patch_scope(monkeypatch, session)
     calls: list[tuple[str, bool]] = []
 
-    async def fake_hard_stop(session, customer_id, observation_week, reason, *, prediction_id=None, commit=True):
+    async def fake_hard_stop(
+        session, customer_id, observation_week, reason, *,
+        prediction_id=None, correlation_id=None, commit=True,
+    ):
         calls.append(("hard_stop", commit))
         return {"id": 11}
 
@@ -329,11 +332,17 @@ async def test_agentic_interventions_repo_commits_unwraps_and_returns_id(monkeyp
         calls.append(("pending", commit))
         return {"id": 12}, True
 
-    async def fake_approve(session, intervention_id, *, actor_id, actor_role, edited_message=None, commit=True):
+    async def fake_approve(
+        session, intervention_id, *, actor_id, actor_role, edited_message=None,
+        correlation_id=None, commit=True,
+    ):
         calls.append(("approve", commit))
         return {"id": intervention_id}
 
-    async def fake_reject(session, intervention_id, *, actor_id, actor_role, rejection_reason, commit=True):
+    async def fake_reject(
+        session, intervention_id, *, actor_id, actor_role, rejection_reason,
+        correlation_id=None, commit=True,
+    ):
         calls.append(("reject", commit))
         return None
 
@@ -342,7 +351,7 @@ async def test_agentic_interventions_repo_commits_unwraps_and_returns_id(monkeyp
     monkeypatch.setattr(interventions, "approve", fake_approve)
     monkeypatch.setattr(interventions, "reject", fake_reject)
 
-    repo = wiring._AgenticInterventionsRepo()
+    repo = wiring.PostgresInterventionWriter()
     assert await repo.upsert_hard_stop(
         customer_id="C1", observation_week=None, prediction_id=1, hard_stop_reason="KYC"
     ) == 11
@@ -363,7 +372,27 @@ async def test_agentic_interventions_repo_commits_unwraps_and_returns_id(monkeyp
         ("approve", False),
         ("reject", False),
     ]
-    assert session.events.count("commit") == 4
+    # No commit when a guarded transition returns None (nothing was written).
+    assert session.events.count("commit") == 3
+
+
+async def test_intervention_writer_rejects_missing_id_instead_of_fabricating(monkeypatch) -> None:
+    from src.storage.postgres.repos import interventions
+    from src.streaming import wiring
+
+    session = _FakeSession()
+    _patch_scope(monkeypatch, session)
+
+    async def no_row(session, customer_id, observation_week, reason, **kwargs):
+        return None
+
+    monkeypatch.setattr(interventions, "create_hard_stop", no_row)
+    writer = wiring.PostgresInterventionWriter()
+    with pytest.raises(RuntimeError, match="returned no row id"):
+        await writer.upsert_hard_stop(
+            customer_id="C1", observation_week=None, prediction_id=1, hard_stop_reason="KYC"
+        )
+    assert session.events == []
 
 
 def test_cassandra_adapter_adds_customer_id_without_mutating_record() -> None:

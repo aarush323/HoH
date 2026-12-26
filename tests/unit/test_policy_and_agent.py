@@ -119,9 +119,13 @@ class FakeInterventionsRepo:
         self.approved: list[dict] = []
         self.rejected: list[dict] = []
 
-    async def upsert_hard_stop(self, *, customer_id, observation_week, prediction_id, hard_stop_reason):
+    async def upsert_hard_stop(
+        self, *, customer_id, observation_week, prediction_id, hard_stop_reason, correlation_id=None
+    ):
         self._next_id += 1
-        self.hard_stops.append(dict(customer_id=customer_id, reason=hard_stop_reason))
+        self.hard_stops.append(
+            dict(customer_id=customer_id, reason=hard_stop_reason, correlation_id=correlation_id)
+        )
         return self._next_id
 
     async def upsert_pending_approval(self, **kw):
@@ -129,14 +133,18 @@ class FakeInterventionsRepo:
         self.pending.append(kw)
         return self._next_id
 
-    async def mark_approved(self, *, intervention_id, approved_by=None, edited_message=None):
+    async def mark_approved(
+        self, *, intervention_id, approved_by=None, edited_message=None, correlation_id=None
+    ):
         self.approved.append(dict(intervention_id=intervention_id, approved_by=approved_by,
-                                  edited_message=edited_message))
+                                  edited_message=edited_message, correlation_id=correlation_id))
         return True
 
-    async def mark_rejected(self, *, intervention_id, rejected_by=None, rejection_reason=None):
+    async def mark_rejected(
+        self, *, intervention_id, rejected_by=None, rejection_reason=None, correlation_id=None
+    ):
         self.rejected.append(dict(intervention_id=intervention_id, rejected_by=rejected_by,
-                                  rejection_reason=rejection_reason))
+                                  rejection_reason=rejection_reason, correlation_id=correlation_id))
         return True
 
 

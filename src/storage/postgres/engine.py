@@ -9,7 +9,8 @@
 from __future__ import annotations
 
 import threading
-from typing import Any, Iterator
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Callable, Iterator
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
@@ -100,10 +101,25 @@ def get_sync_session_factory() -> sessionmaker[Session]:
     return _sync_session_factory
 
 
+@asynccontextmanager
+async def async_session_scope(
+    session_factory: Callable[[], Any] | None = None,
+) -> AsyncIterator[AsyncSession]:
+    """One async session boundary: rollback on failure, always close."""
+    factory = session_factory or get_async_session_factory()
+    session = factory()
+    try:
+        yield session
+    except BaseException:
+        await session.rollback()
+        raise
+    finally:
+        await session.close()
+
+
 async def get_async_session() -> Iterator[AsyncSession]:
     """FastAPI-style dependency: yields an AsyncSession, always closes."""
-    factory = get_async_session_factory()
-    async with factory() as session:
+    async with async_session_scope() as session:
         yield session
 
 
@@ -137,6 +153,7 @@ __all__ = [
     "get_async_engine",
     "get_sync_engine",
     "get_async_session_factory",
+    "async_session_scope",
     "get_sync_session_factory",
     "get_async_session",
     "ping_sync",

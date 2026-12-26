@@ -18,13 +18,16 @@ Production checkpointer is `AsyncPostgresSaver` (tables created by
 Interventions repo protocol (injectable; the storage worker adapts the real
 Postgres repo to these methods):
 
-    upsert_hard_stop(customer_id, observation_week, prediction_id, hard_stop_reason) -> int
+    upsert_hard_stop(customer_id, observation_week, prediction_id, hard_stop_reason,
+        correlation_id=None) -> int
     upsert_pending_approval(customer_id, observation_week, prediction_id,
         graph_thread_id, stress_narrative, chosen_method, eligible_methods,
         channel, outreach_message, message_tone, counterfactual_before,
-        counterfactual_after, counterfactual_summary) -> int   # idempotent
-    mark_approved(intervention_id, approved_by=None, edited_message=None) -> bool
-    mark_rejected(intervention_id, rejected_by=None, rejection_reason=None) -> bool
+        counterfactual_after, counterfactual_summary, correlation_id=None) -> int   # idempotent
+    mark_approved(intervention_id, approved_by=None, edited_message=None,
+        correlation_id=None) -> bool
+    mark_rejected(intervention_id, rejected_by=None, rejection_reason=None,
+        correlation_id=None) -> bool
 """
 
 from __future__ import annotations
@@ -318,6 +321,7 @@ def _make_persist_hard_stop_node(deps: WorkflowDeps):
                 observation_week=state.get("observation_week"),
                 prediction_id=state.get("prediction_id"),
                 hard_stop_reason=reason,
+                correlation_id=state.get("correlation_id"),
             )
             update["intervention_id"] = intervention_id
         return update
@@ -440,6 +444,7 @@ def _make_persist_pending_node(deps: WorkflowDeps):
                 counterfactual_before=state.get("counterfactual_before"),
                 counterfactual_after=state.get("counterfactual_after"),
                 counterfactual_summary=state.get("counterfactual_summary"),
+                correlation_id=state.get("correlation_id"),
             )
             update["intervention_id"] = intervention_id
             update["case_summary"] = f"[#{intervention_id}] {summary}"
@@ -479,6 +484,7 @@ def _make_dispatch_handoff_node(deps: WorkflowDeps):
                 intervention_id=state.get("intervention_id"),
                 approved_by=state.get("decision_actor"),
                 edited_message=message if state.get("edited_message") else None,
+                correlation_id=state.get("correlation_id"),
             )
         if deps.event_producer is not None:
             event = {
@@ -508,6 +514,7 @@ def _make_record_rejection_node(deps: WorkflowDeps):
                 intervention_id=state.get("intervention_id"),
                 rejected_by=state.get("decision_actor"),
                 rejection_reason=state.get("rejection_reason"),
+                correlation_id=state.get("correlation_id"),
             )
         return update
 

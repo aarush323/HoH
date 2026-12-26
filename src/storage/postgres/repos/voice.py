@@ -47,14 +47,13 @@ async def create_session(
     return row
 
 
-async def get(session: AsyncSession, session_id: uuid.UUID | str, commit: bool = True) -> Any | None:
+async def get(session: AsyncSession, session_id: uuid.UUID | str) -> Any | None:
     return (await session.execute(
         select(voice_sessions).where(voice_sessions.c.session_id == session_id)
     )).mappings().first()
 
 
-async def get_active_by_intervention(session: AsyncSession, intervention_id: int,
-                                     commit: bool = True) -> Any | None:
+async def get_active_by_intervention(session: AsyncSession, intervention_id: int) -> Any | None:
     """The ACTIVE session for an intervention, if any (409 guard for double-start)."""
     return (await session.execute(
         select(voice_sessions)

@@ -8,7 +8,6 @@ contracts - no runtime module/attribute probing or signature adaptation.
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 from contextlib import asynccontextmanager
 from typing import Any, Mapping, Sequence
@@ -40,18 +39,10 @@ from .ports import (
 @asynccontextmanager
 async def _session_scope():
     """Yield an async SQLAlchemy session owned by this adapter boundary."""
-    from src.storage.postgres.engine import get_async_session_factory
+    from src.storage.postgres.engine import async_session_scope
 
-    session = get_async_session_factory()()
-    try:
+    async with async_session_scope() as session:
         yield session
-    except BaseException:
-        with contextlib.suppress(Exception):
-            await session.rollback()
-        raise
-    finally:
-        with contextlib.suppress(Exception):
-            await session.close()
 
 
 # ---------------------------------------------------------------------------
@@ -347,7 +338,7 @@ def build_agentic_workflow() -> Any:
     )
     deps = WorkflowDeps(
         toolkit=toolkit,
-        interventions_repo=_AgenticInterventionsRepo(),
+        interventions_repo=PostgresInterventionWriter(),
         customers_repo=customers_repo,
         gateway=None,
         policy_engine=_policy_engine_instance(),
@@ -396,105 +387,17 @@ class _AgenticCustomersRepo:
         return to_mapping(row)
 
 
-class _AgenticInterventionsRepo:
-    """``WorkflowDeps.interventions_repo`` protocol over the storage repo."""
-
-    async def upsert_hard_stop(self, **kwargs: Any) -> int:
-        from src.storage.postgres.repos import interventions
-
-        async with _session_scope() as session:
-            row = await interventions.create_hard_stop(
-                session,
-                kwargs.get("customer_id"),
-                kwargs.get("observation_week"),
-                kwargs.get("hard_stop_reason")
-                or kwargs.get("reason")
-                or "Compliance hard-stop",
-                prediction_id=kwargs.get("prediction_id"),
-                commit=False,
-            )
-            await session.commit()
-        return _row_id(row)
-
-    async def upsert_pending_approval(self, **kwargs: Any) -> int:
-        from src.storage.postgres.repos import interventions
-
-        async with _session_scope() as session:
-            row, _created = await interventions.upsert_pending(
-                session,
-                kwargs.get("customer_id"),
-                kwargs.get("observation_week"),
-                prediction_id=kwargs.get("prediction_id"),
-                graph_thread_id=kwargs.get("graph_thread_id"),
-                stress_narrative=kwargs.get("stress_narrative"),
-                recommended_method=kwargs.get("chosen_method")
-                or kwargs.get("recommended_method"),
-                eligible_methods=kwargs.get("eligible_methods"),
-                channel=kwargs.get("channel"),
-                outreach_message=kwargs.get("outreach_message"),
-                message_tone=kwargs.get("message_tone"),
-                counterfactual_risk_before=kwargs.get("counterfactual_before"),
-                counterfactual_risk_after=kwargs.get("counterfactual_after"),
-                counterfactual_summary=kwargs.get("counterfactual_summary"),
-                commit=False,
-            )
-            await session.commit()
-        return _row_id(row)
-
-    async def mark_approved(self, intervention_id: int, **kwargs: Any) -> bool:
-        from src.storage.postgres.repos import interventions
-
-        async with _session_scope() as session:
-            row = await interventions.approve(
-                session,
-                intervention_id,
-                actor_id=kwargs.get("approved_by"),
-                actor_role="APPROVER",
-                edited_message=kwargs.get("edited_message"),
-                commit=False,
-            )
-            await session.commit()
-        return row is not None
-
-    async def mark_rejected(self, intervention_id: int, **kwargs: Any) -> bool:
-        from src.storage.postgres.repos import interventions
-
-        async with _session_scope() as session:
-            row = await interventions.reject(
-                session,
-                intervention_id,
-                actor_id=kwargs.get("rejected_by"),
-                actor_role="APPROVER",
-                rejection_reason=kwargs.get("rejection_reason") or "Rejected",
-                commit=False,
-            )
-            await session.commit()
-        return row is not None
-
-
-def _row_id(row: Any) -> int:
-    mapping = to_mapping(row)
-    value = pick(mapping, "id", "intervention_id", default=None)
-    return int(value) if value is not None else 0
-
-
-# ---------------------------------------------------------------------------
-# Intervention state machine
-# ---------------------------------------------------------------------------
 class PostgresInterventionWriter:
-    """Adapts the atomic intervention repository to the streaming ports."""
+    """The one Postgres adapter for both the streaming and agentic writer ports."""
 
-    async def record_hard_stop(
+    async def _write_hard_stop(
         self,
         *,
         customer_id: str,
         observation_week: Any,
         prediction_id: Any,
         reason: str,
-        risk_score: float,
-        risk_tier: str,
-        correlation_id: str | None = None,
-        idempotency_key: str | None = None,
+        correlation_id: str | None,
     ) -> Any:
         from src.storage.postgres.repos import interventions
 
@@ -508,8 +411,72 @@ class PostgresInterventionWriter:
                 correlation_id=uuid_or_none(correlation_id),
                 commit=False,
             )
-            await session.commit()
+            if row is not None:
+                await session.commit()
         return row
+
+    async def _write_pending(
+        self,
+        *,
+        customer_id: str,
+        observation_week: Any,
+        prediction_id: Any,
+        graph_thread_id: str | None,
+        stress_narrative: str | None,
+        recommended_method: str | None,
+        eligible_methods: list | None,
+        channel: str | None,
+        outreach_message: str | None = None,
+        message_tone: str | None = None,
+        counterfactual_before: float | None = None,
+        counterfactual_after: float | None = None,
+        counterfactual_summary: str | None = None,
+        correlation_id: str | None,
+    ) -> Any:
+        from src.storage.postgres.repos import interventions
+
+        async with _session_scope() as session:
+            row, created = await interventions.upsert_pending(
+                session,
+                customer_id,
+                observation_week,
+                prediction_id=prediction_id,
+                graph_thread_id=graph_thread_id,
+                stress_narrative=stress_narrative,
+                recommended_method=recommended_method,
+                eligible_methods=eligible_methods,
+                channel=channel,
+                outreach_message=outreach_message,
+                message_tone=message_tone,
+                counterfactual_risk_before=counterfactual_before,
+                counterfactual_risk_after=counterfactual_after,
+                counterfactual_summary=counterfactual_summary,
+                correlation_id=uuid_or_none(correlation_id),
+                commit=False,
+            )
+            if created and row is not None:
+                await session.commit()
+        return row
+
+    async def record_hard_stop(
+        self,
+        *,
+        customer_id: str,
+        observation_week: Any,
+        prediction_id: Any,
+        reason: str,
+        risk_score: float,
+        risk_tier: str,
+        correlation_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> Any:
+        return await self._write_hard_stop(
+            customer_id=customer_id,
+            observation_week=observation_week,
+            prediction_id=prediction_id,
+            reason=reason,
+            correlation_id=correlation_id,
+        )
 
     async def record_pending(
         self,
@@ -522,23 +489,120 @@ class PostgresInterventionWriter:
         correlation_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> Any:
+        return await self._write_pending(
+            customer_id=customer_id,
+            observation_week=observation_week,
+            prediction_id=prediction_id,
+            graph_thread_id=case.graph_thread_id,
+            stress_narrative=None,
+            recommended_method=policy.recommended_method,
+            eligible_methods=list(policy.eligible_methods),
+            channel=policy.channel,
+            correlation_id=correlation_id,
+        )
+
+    async def upsert_hard_stop(
+        self,
+        *,
+        customer_id: str,
+        observation_week: Any,
+        prediction_id: Any,
+        hard_stop_reason: str,
+        correlation_id: str | None = None,
+    ) -> int:
+        row = await self._write_hard_stop(
+            customer_id=customer_id,
+            observation_week=observation_week,
+            prediction_id=prediction_id,
+            reason=hard_stop_reason,
+            correlation_id=correlation_id,
+        )
+        return _required_row_id(row, operation="hard-stop upsert")
+
+    async def upsert_pending_approval(
+        self,
+        *,
+        customer_id: str,
+        observation_week: Any,
+        prediction_id: Any = None,
+        graph_thread_id: str | None = None,
+        stress_narrative: str | None = None,
+        chosen_method: str | None = None,
+        recommended_method: str | None = None,
+        eligible_methods: list | None = None,
+        channel: str | None = None,
+        outreach_message: str | None = None,
+        message_tone: str | None = None,
+        counterfactual_before: float | None = None,
+        counterfactual_after: float | None = None,
+        counterfactual_summary: str | None = None,
+        correlation_id: str | None = None,
+    ) -> int:
+        row = await self._write_pending(
+            customer_id=customer_id,
+            observation_week=observation_week,
+            prediction_id=prediction_id,
+            graph_thread_id=graph_thread_id,
+            stress_narrative=stress_narrative,
+            recommended_method=chosen_method or recommended_method,
+            eligible_methods=eligible_methods,
+            channel=channel,
+            outreach_message=outreach_message,
+            message_tone=message_tone,
+            counterfactual_before=counterfactual_before,
+            counterfactual_after=counterfactual_after,
+            counterfactual_summary=counterfactual_summary,
+            correlation_id=correlation_id,
+        )
+        return _required_row_id(row, operation="pending-approval upsert")
+
+    async def mark_approved(
+        self,
+        intervention_id: int,
+        *,
+        approved_by: Any = None,
+        edited_message: str | None = None,
+        correlation_id: str | None = None,
+    ) -> bool:
         from src.storage.postgres.repos import interventions
 
         async with _session_scope() as session:
-            row, _created = await interventions.upsert_pending(
+            row = await interventions.approve(
                 session,
-                customer_id,
-                observation_week,
-                prediction_id=prediction_id,
-                graph_thread_id=case.graph_thread_id,
-                recommended_method=policy.recommended_method,
-                eligible_methods=list(policy.eligible_methods),
-                channel=policy.channel,
+                intervention_id,
+                actor_id=approved_by,
+                actor_role="APPROVER",
+                edited_message=edited_message,
                 correlation_id=uuid_or_none(correlation_id),
                 commit=False,
             )
-            await session.commit()
-        return row
+            if row is not None:
+                await session.commit()
+        return row is not None
+
+    async def mark_rejected(
+        self,
+        intervention_id: int,
+        *,
+        rejected_by: Any = None,
+        rejection_reason: str | None = None,
+        correlation_id: str | None = None,
+    ) -> bool:
+        from src.storage.postgres.repos import interventions
+
+        async with _session_scope() as session:
+            row = await interventions.reject(
+                session,
+                intervention_id,
+                actor_id=rejected_by,
+                actor_role="APPROVER",
+                rejection_reason=rejection_reason,
+                correlation_id=uuid_or_none(correlation_id),
+                commit=False,
+            )
+            if row is not None:
+                await session.commit()
+        return row is not None
 
     async def begin_dispatch(
         self, *, intervention_id: Any, idempotency_key: str, channel: str
@@ -550,9 +614,7 @@ class PostgresInterventionWriter:
                 session, intervention_id, commit=False
             )
             if row is None:
-                current = await interventions.get_by_id(
-                    session, intervention_id, commit=False
-                )
+                current = await interventions.get_by_id(session, intervention_id)
                 status = normalize_token(
                     pick(to_mapping(current), "status", default=None)
                 )
@@ -587,7 +649,8 @@ class PostgresInterventionWriter:
                 provider_message_id=provider_message_id,
                 commit=False,
             )
-            await session.commit()
+            if result is not None:
+                await session.commit()
         return result
 
     async def mark_failed(self, *, intervention_id: Any, error: str) -> Any:
@@ -600,8 +663,16 @@ class PostgresInterventionWriter:
                 last_error=error,
                 commit=False,
             )
-            await session.commit()
+            if result is not None:
+                await session.commit()
         return result
+
+
+def _required_row_id(row: Any, *, operation: str) -> int:
+    value = pick(to_mapping(row), "id", "intervention_id", default=None)
+    if value is None:
+        raise RuntimeError(f"intervention {operation} returned no row id")
+    return int(value)
 
 
 # ---------------------------------------------------------------------------
@@ -623,7 +694,7 @@ def _instantiate_executor(candidate: Any, channel: str) -> ExecutionAdapter:
         raise RuntimeError(
             f"streaming wiring: executor for '{channel}' cannot be constructed ({exc})"
         ) from exc
-    if not hasattr(instance, "execute"):
+    if not isinstance(instance, ExecutionAdapter):
         raise RuntimeError(f"streaming wiring: invalid executor for channel '{channel}'")
     return instance
 

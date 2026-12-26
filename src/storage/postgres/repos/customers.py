@@ -9,7 +9,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.storage.postgres.tables import customers
+from src.storage.postgres.tables import customers, model_predictions as model_predictions_tbl
 
 # Columns a TelemetryRecord46 can populate on the profile snapshot.
 PROFILE_COLUMNS = (
@@ -257,7 +257,3 @@ async def list_watchlist(
 async def distinct_geographies(session: AsyncSession) -> list[str]:
     stmt = select(customers.c.geography_zone).distinct().order_by(customers.c.geography_zone)
     return [r[0] for r in (await session.execute(stmt)) if r[0] is not None]
-
-
-# Imported after definition of _SORTABLE to avoid a circular name shadow.
-from src.storage.postgres.tables import model_predictions as model_predictions_tbl  # noqa: E402

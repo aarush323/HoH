@@ -199,6 +199,30 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
 - Verification: targeted suites and API contract tests `153 passed`; full suite
   `305 passed`; `git diff --check` clean.
 
+### Batch 011 — Canonical transaction boundaries and intervention writes (`DB-001`)
+- Added `async_session_scope` in `src.storage.postgres.engine` as the single
+  async session boundary (rollback on exception, always close); API adapters
+  and streaming wiring delegate to it without suppressing rollback/close
+  failures.
+- Removed dead `commit` parameters from Postgres read helpers and fixed the
+  stale `get_by_id(..., commit=False)` call in `begin_dispatch`.
+- Made voice session start/end atomic: the intervention transition and voice
+  session write/end happen in one session and commit once. Deleted route-level
+  compensation helpers (`_transition`, `_release_claim`) and mapped missing,
+  conflict, and race outcomes explicitly.
+- Replaced list-paging status counts with a grouped SQL query; audit list/count
+  now shares one session; approval list reuses its response summary instead of
+  issuing a duplicate count query; fallback errors are logged.
+- Consolidated the two intervention writers into one
+  `PostgresInterventionWriter`; removed `_AgenticInterventionsRepo`. The agentic
+  workflow passes correlation IDs, no longer fabricates reasons/IDs, and commits
+  nothing when guarded transitions return `None`.
+- Added architecture guards for read `commit` params, canonical session scope,
+  single writer ownership, and removal of voice compensation paths; expanded
+  adapter/wiring/contract tests.
+- Verification: targeted suites `113 passed`; full suite `315 passed`;
+  `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
 1. Continue performance/latency hardening across API hot paths, storage, ML

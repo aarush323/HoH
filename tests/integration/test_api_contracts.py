@@ -135,7 +135,9 @@ class FakeInterventionsRepo(_AsyncLockedRepo):
         }
 
     async def status_counts(self) -> dict[str, int]:
-        return (await self.list_interventions(limit=1))["summary"]
+        summary = Counter(row["status"] for row in self.rows.values())
+        summary["ALL"] = len(self.rows)
+        return {key: int(value) for key, value in summary.items()}
 
     async def transition(
         self,
@@ -359,33 +361,63 @@ class FakeTxnIntelligence:
 
 
 class FakeVoiceRepo:
-    def __init__(self) -> None:
+    def __init__(self, interventions: FakeInterventionsRepo | None = None) -> None:
+        self.interventions = interventions
         self.sessions: dict[str, dict[str, Any]] = {}
         self.ended: list[dict[str, Any]] = []
 
-    async def create_session(
+    async def start_session(
         self,
         *,
-        customer_id: str | None = None,
-        intervention_id: int | None = None,
+        intervention_id: int,
         max_turns: int = 6,
+        actor_id: Any = None,
+        actor_role: str | None = None,
+        correlation_id: Any = None,
+        session_id: Any = None,
     ) -> dict[str, Any]:
-        session_id = str(uuid.uuid4())
+        if self.interventions is None:
+            return {"outcome": "not_found"}
+        intervention = await self.interventions.get(intervention_id)
+        if intervention is None:
+            return {"outcome": "not_found"}
+        current_status = str(intervention.get("status") or "")
+        if current_status != "APPROVED":
+            return {"outcome": "conflict", "current_status": current_status}
+        claimed = await self.interventions.transition(
+            intervention_id,
+            allowed=("APPROVED",),
+            target_status="IN_PROGRESS",
+            actor_id=actor_id,
+            actor_role=actor_role,
+        )
+        if claimed is None:
+            return {"outcome": "race"}
+        new_id = str(session_id or uuid.uuid4())
         row = {
-            "session_id": session_id,
+            "session_id": new_id,
             "intervention_id": int(intervention_id),
-            "customer_id": customer_id,
+            "customer_id": claimed.get("customer_id"),
             "status": "ACTIVE",
             "max_turns": int(max_turns),
         }
-        self.sessions[session_id] = row
-        return dict(row)
+        self.sessions[new_id] = row
+        return {"outcome": "started", "session": dict(row), "intervention": dict(claimed)}
 
     async def get(self, session_id: Any) -> dict[str, Any] | None:
         row = self.sessions.get(str(session_id))
         return dict(row) if row else None
 
-    async def end_session(self, session_id: Any, *, status: str = "COMPLETED", **fields: Any) -> dict[str, Any] | None:
+    async def finish_session(
+        self,
+        session_id: Any,
+        *,
+        status: str = "COMPLETED",
+        actor_id: Any = None,
+        actor_role: str | None = None,
+        correlation_id: Any = None,
+        **fields: Any,
+    ) -> dict[str, Any] | None:
         row = self.sessions.get(str(session_id))
         if row is None:
             return None
@@ -394,7 +426,19 @@ class FakeVoiceRepo:
         row.update({key: value for key, value in fields.items() if value is not None})
         self.sessions[str(session_id)] = row
         self.ended.append(dict(row))
-        return dict(row)
+        intervention_status = None
+        intervention_id = row.get("intervention_id")
+        if intervention_id is not None and self.interventions is not None:
+            settled = await self.interventions.transition(
+                int(intervention_id),
+                allowed=("IN_PROGRESS",),
+                target_status="EXECUTED",
+                actor_id=actor_id,
+                actor_role=actor_role,
+            )
+            if settled is not None:
+                intervention_status = settled.get("status")
+        return {"session": dict(row), "intervention_status": intervention_status}
 
 
 class FakeVoiceSession:
@@ -657,7 +701,7 @@ class Harness:
         self.scorer = FakeScorer()
         self.graph = FakeGraph()
         self.txn = FakeTxnIntelligence()
-        self.voice = FakeVoiceRepo()
+        self.voice = FakeVoiceRepo(self.interventions)
         self.dashboard = FakeDashboardRepo()
         self.audit = FakeAuditRepo()
         self.producer = FakeProducer()

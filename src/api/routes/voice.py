@@ -23,7 +23,7 @@ from typing import Any, Mapping
 
 from fastapi import APIRouter, Depends, Query, Request, WebSocket, WebSocketDisconnect
 
-from ...core.logging import get_logger
+from ...core.logging import get_correlation_id, get_logger
 from ...core.utils import jsonable, to_mapping
 from ...domain.enums import DEFAULT_MAX_VOICE_TURNS, status_value
 from ...voice.protocol import ServerEvent
@@ -31,7 +31,6 @@ from ...voice.state_machine import CallContext, default_offer_detail
 from ..auth import Principal, create_ws_token, decode_token, principal_from_claims, require_role
 from ..deps import (
     get_app_settings,
-    get_interventions_repo,
     get_voice_repo,
     get_voice_session_factory,
     resolve,
@@ -80,93 +79,63 @@ async def _load_intervention(repo: Any, intervention_id: int) -> dict[str, Any]:
     return row
 
 
-async def _transition(
-    repo: Any,
-    intervention_id: int,
-    *,
-    from_status: list[str],
-    to_status: str,
-    principal: Principal,
-) -> dict[str, Any] | None:
-    """Atomic conditional transition; ``None`` == lost the race."""
-
-    try:
-        result = await repo.transition(
-            intervention_id,
-            allowed=tuple(from_status),
-            target_status=to_status,
-            actor_id=principal.user_id,
-            actor_role=principal.role,
-        )
-    except ServiceUnavailable:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        raise ServiceUnavailable(
-            "Intervention state transition failed",
-            detail={"intervention_id": intervention_id, "error": repr(exc)},
-        ) from exc
-    if result is None or result is False:
-        return None
-    return to_mapping(result) or None
-
-
 @router.post("/sessions", status_code=201, response_model=VoiceSessionResponse)
 async def create_voice_session(
     body: VoiceSessionCreate,
     request: Request,
-    interventions_repo: Any = Depends(get_interventions_repo),
     voice_repo: Any = Depends(get_voice_repo),
     principal: Principal = Depends(require_role("APPROVER")),
 ) -> VoiceSessionResponse:
     """Atomically claim an APPROVED case and mint a scoped voice token."""
 
     settings = get_app_settings(request)
-    intervention = await _load_intervention(interventions_repo, body.intervention_id)
-    current_status = status_value(intervention.get("status"))
+    try:
+        started = await voice_repo.start_session(
+            intervention_id=body.intervention_id,
+            max_turns=body.max_turns,
+            actor_id=principal.user_id,
+            actor_role=principal.role,
+            correlation_id=get_correlation_id(),
+        )
+    except ServiceUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ServiceUnavailable(
+            "Voice session could not be started",
+            detail={"intervention_id": body.intervention_id, "error": repr(exc)},
+        ) from exc
 
-    if current_status != "APPROVED":
+    outcome = str(started.get("outcome") or "") if isinstance(started, Mapping) else ""
+    if outcome == "not_found":
+        raise NotFound("Intervention not found", detail={"intervention_id": body.intervention_id})
+    if outcome == "conflict":
         raise Conflict(
             "Only APPROVED interventions can start a voice session",
             detail={
                 "intervention_id": body.intervention_id,
-                "current_status": current_status,
+                "current_status": status_value(started.get("current_status")),
             },
         )
-
-    claimed = await _transition(
-        interventions_repo,
-        body.intervention_id,
-        from_status=["APPROVED"],
-        to_status="IN_PROGRESS",
-        principal=principal,
-    )
-    if claimed is None:
+    if outcome == "race":
         raise Conflict(
             "Intervention was already claimed by another operator",
             detail={"intervention_id": body.intervention_id},
         )
-
-    customer_id = str(
-        claimed.get("customer_id") or intervention.get("customer_id") or ""
-    ) or None
-
-    try:
-        created = await voice_repo.create_session(
-            customer_id=customer_id,
-            intervention_id=body.intervention_id,
-            max_turns=body.max_turns,
-        )
-    except Exception as exc:  # noqa: BLE001 - roll the claim back, then 503
-        await _release_claim(interventions_repo, body.intervention_id, principal)
+    if outcome != "started":
         raise ServiceUnavailable(
-            "Voice session could not be persisted", detail={"error": repr(exc)}
-        ) from exc
+            "Voice session could not be started",
+            detail={"intervention_id": body.intervention_id, "outcome": outcome},
+        )
 
-    row = to_mapping(created)
+    row = to_mapping(started.get("session"))
     session_id = str(row.get("session_id") or row.get("id") or "")
     if not session_id:
-        await _release_claim(interventions_repo, body.intervention_id, principal)
         raise ServiceUnavailable("Voice repository returned no session_id")
+    customer_id = str(
+        row.get("customer_id")
+        or to_mapping(started.get("intervention")).get("customer_id")
+        or ""
+    ) or None
 
     ttl = int(settings.ws_token_expire_seconds)
     ws_token = create_ws_token(
@@ -192,35 +161,25 @@ async def create_voice_session(
         expires_in=ttl,
         ws_path=f"/ws/voice/{session_id}",
         max_turns=int(row.get("max_turns") or body.max_turns or DEFAULT_MAX_VOICE_TURNS),
-        started_at=row.get("started_at"),
     )
-
-
-async def _release_claim(repo: Any, intervention_id: int, principal: Principal) -> None:
-    try:
-        await _transition(
-            repo,
-            intervention_id,
-            from_status=["IN_PROGRESS"],
-            to_status="APPROVED",
-            principal=principal,
-        )
-    except Exception:  # noqa: BLE001 - best-effort compensation
-        _log.warning("voice_claim_rollback_failed", intervention_id=intervention_id)
 
 
 @router.post("/sessions/{session_id}/end", response_model=VoiceEndResponse)
 async def end_voice_session(
     session_id: str,
-    request: Request,
     voice_repo: Any = Depends(get_voice_repo),
-    interventions_repo: Any = Depends(get_interventions_repo),
     principal: Principal = Depends(require_role("APPROVER")),
 ) -> VoiceEndResponse:
     """Terminate an active call and settle the intervention to EXECUTED."""
 
     try:
-        ended = await voice_repo.end_session(session_id=session_id, status="COMPLETED")
+        finished = await voice_repo.finish_session(
+            session_id=session_id,
+            status="COMPLETED",
+            actor_id=principal.user_id,
+            actor_role=principal.role,
+            correlation_id=get_correlation_id(),
+        )
     except ServiceUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -229,26 +188,15 @@ async def end_voice_session(
             detail={"session_id": session_id, "error": repr(exc)},
         ) from exc
 
-    row = to_mapping(ended)
+    row = to_mapping(finished.get("session")) if isinstance(finished, Mapping) else {}
     if not row:
         raise NotFound("Voice session not found", detail={"session_id": session_id})
 
-    intervention_id = row.get("intervention_id")
-    intervention_status = None
-    if intervention_id is not None:
-        try:
-            settled = await _transition(
-                interventions_repo,
-                int(intervention_id),
-                from_status=["IN_PROGRESS"],
-                to_status="EXECUTED",
-                principal=principal,
-            )
-            if settled is not None:
-                intervention_status = status_value(settled.get("status")) or "EXECUTED"
-        except Exception:  # noqa: BLE001 - call already closed; report honestly
-            intervention_status = None
-
+    intervention_status = (
+        status_value(finished.get("intervention_status")) or None
+        if isinstance(finished, Mapping)
+        else None
+    )
     return VoiceEndResponse(
         session_id=str(row.get("session_id") or session_id),
         status=str(row.get("status") or "COMPLETED"),
@@ -508,17 +456,16 @@ async def voice_websocket(
         if not call_ended_sent and bridge.ended and not closed:
             await _send({"type": "call_ended", **jsonable(summary)})
         closed = True
-        await _persist_session(state, session_id, summary, principal)
+        await _persist_session(voice_repo, session_id, summary, principal)
         if WS_VOICE_SESSIONS is not None:  # pragma: no cover - metric only
             WS_VOICE_SESSIONS.dec()
 
 
 async def _persist_session(
-    state: Any, session_id: str, summary: dict[str, Any], principal: Principal
+    voice_repo: Any, session_id: str, summary: dict[str, Any], principal: Principal
 ) -> None:
     """Persist transcript/outcome and settle the intervention after a call."""
 
-    voice_repo = getattr(state, "voice_repo", None)
     if voice_repo is None:
         return
 
@@ -537,27 +484,15 @@ async def _persist_session(
     payload = {key: value for key, value in payload.items() if value is not None}
 
     try:
-        ended = await voice_repo.end_session(session_id=session_id, **payload)
-        row = to_mapping(ended)
+        finished = await voice_repo.finish_session(
+            session_id=session_id,
+            actor_id=principal.user_id,
+            actor_role=principal.role,
+            correlation_id=get_correlation_id(),
+            **payload,
+        )
     except Exception as exc:  # noqa: BLE001
         _log.warning("voice_session_persist_failed", session_id=session_id, error=repr(exc))
         return
-
-    intervention_id = row.get("intervention_id")
-    interventions_repo = getattr(state, "interventions_repo", None)
-    if intervention_id is None or interventions_repo is None:
-        return
-    try:
-        await _transition(
-            interventions_repo,
-            int(intervention_id),
-            from_status=["IN_PROGRESS"],
-            to_status="EXECUTED",
-            principal=principal,
-        )
-    except Exception as exc:  # noqa: BLE001
-        _log.warning(
-            "voice_intervention_settle_failed",
-            intervention_id=intervention_id,
-            error=repr(exc),
-        )
+    if not (isinstance(finished, Mapping) and to_mapping(finished.get("session"))):
+        _log.warning("voice_session_persist_missing", session_id=session_id)

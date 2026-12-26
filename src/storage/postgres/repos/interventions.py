@@ -122,7 +122,7 @@ async def upsert_pending(
         return row, True
 
     # Guard blocked the update: case already advanced past PENDING_APPROVAL.
-    existing = await get_by_customer_week(session, customer_id, week, commit=False)
+    existing = await get_by_customer_week(session, customer_id, week)
     return existing, False
 
 
@@ -308,15 +308,14 @@ async def mark_failed(session: AsyncSession, intervention_id: int, *, last_error
 
 
 # ------------------------------------------------------------------ reads
-async def get_by_id(session: AsyncSession, intervention_id: int, commit: bool = True) -> Any | None:
+async def get_by_id(session: AsyncSession, intervention_id: int) -> Any | None:
     row = (await session.execute(
         select(interventions).where(interventions.c.id == int(intervention_id))
     )).mappings().first()
     return row
 
 
-async def get_by_customer_week(session: AsyncSession, customer_id: str, observation_week: date,
-                               commit: bool = True) -> Any | None:
+async def get_by_customer_week(session: AsyncSession, customer_id: str, observation_week: date) -> Any | None:
     week = observation_week if isinstance(observation_week, date) else date.fromisoformat(str(observation_week)[:10])
     return (await session.execute(
         select(interventions)
@@ -325,15 +324,13 @@ async def get_by_customer_week(session: AsyncSession, customer_id: str, observat
     )).mappings().first()
 
 
-async def get_by_graph_thread_id(session: AsyncSession, graph_thread_id: str,
-                                 commit: bool = True) -> Any | None:
+async def get_by_graph_thread_id(session: AsyncSession, graph_thread_id: str) -> Any | None:
     return (await session.execute(
         select(interventions).where(interventions.c.graph_thread_id == str(graph_thread_id))
     )).mappings().first()
 
 
-async def get_by_idempotency_key(session: AsyncSession, idempotency_key: str,
-                                 commit: bool = True) -> Any | None:
+async def get_by_idempotency_key(session: AsyncSession, idempotency_key: str) -> Any | None:
     return (await session.execute(
         select(interventions).where(interventions.c.idempotency_key == str(idempotency_key))
     )).mappings().first()
@@ -372,6 +369,17 @@ async def list_interventions(
     return {"items": list(rows), "total": int(total), "summary": summary}
 
 
+async def status_counts(session: AsyncSession) -> dict[str, int]:
+    """Per-status intervention counts in one grouped query."""
+    rows = (await session.execute(
+        select(interventions.c.status, func.count().label("count"))
+        .group_by(interventions.c.status)
+    )).all()
+    summary = {str(r[0]): int(r[1]) for r in rows}
+    summary["ALL"] = int(sum(summary.values()))
+    return summary
+
+
 async def audit_list(
     session: AsyncSession,
     *,
@@ -390,6 +398,21 @@ async def audit_list(
         stmt.order_by(audit_events.c.id.desc()).limit(int(limit)).offset(int(offset))
     )).mappings().all()
     return list(rows)
+
+
+async def audit_count(
+    session: AsyncSession,
+    *,
+    entity_type: str | None = None,
+    entity_id: str | None = None,
+) -> int:
+    """Total matching audit rows for the same snapshot as ``audit_list``."""
+    stmt = select(func.count()).select_from(audit_events)
+    if entity_type:
+        stmt = stmt.where(audit_events.c.entity_type == str(entity_type))
+    if entity_id:
+        stmt = stmt.where(audit_events.c.entity_id == str(entity_id))
+    return int((await session.execute(stmt)).scalar_one())
 
 
 # ------------------------------------------------------------------ audit
