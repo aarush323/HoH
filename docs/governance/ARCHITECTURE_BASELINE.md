@@ -163,3 +163,15 @@ Known violations at baseline:
 - Backend image is multi-stage (`deps` -> `runtime`): compiler toolchain and
   headers only in build, runtime carries `libgomp1`/`libpq5`, non-root app source,
   and no dataset CSVs. Guards enforce all of the above.
+
+
+## Batch 016 storage latency outcome (`API-004`)
+
+- `dashboard.full_snapshot` executes one composed statement using shared metric
+  SQL fragments; stats remain typed columns and list metrics use per-metric JSON
+  aggregates decoded to the exact prior response types (including restored
+  `date` risk-trend weeks).
+- `customers.list_watchlist` uses `count(*) OVER ()` for non-empty page totals
+  and only falls back to a separate count query for empty pages.
+- Live Postgres parity confirmed equivalence with the seven standalone helpers;
+  local benchmark measured ~2.2x lower snapshot latency (`1.22 ms` vs `2.68 ms`).

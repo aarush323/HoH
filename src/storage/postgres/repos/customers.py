@@ -213,6 +213,7 @@ async def list_watchlist(
     base = select(
         customers,
         prev_score.label("prev_risk_score"),
+        func.count().over().label("_total"),
     )
     count_base = select(func.count()).select_from(customers)
 
@@ -234,14 +235,18 @@ async def list_watchlist(
         base = base.where(*conditions)
         count_base = count_base.where(*conditions)
 
-    total = (await session.execute(count_base)).scalar_one()
     rows = (await session.execute(
         base.order_by(sort_expr, tiebreak).limit(int(limit)).offset(int(offset))
     )).mappings().all()
+    if rows:
+        total = rows[0]["_total"]
+    else:
+        total = (await session.execute(count_base)).scalar_one()
 
     items = []
     for row in rows:
         item = dict(row)
+        item.pop("_total", None)
         latest = item.get("latest_risk_score")
         prev = item.get("prev_risk_score")
         item["risk_delta_pp"] = (

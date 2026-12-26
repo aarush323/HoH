@@ -350,7 +350,26 @@ Baseline verification: `python3 -m pytest -q` -> 253 passed.
   architecture suite `26 passed`; full backend suite `345 passed`;
   `git diff --check` clean.
 
+### Batch 016 — Dashboard snapshot and watchlist query batching (`API-004`)
+- Refactored `src/storage/postgres/repos/dashboard.py` so each metric SQL is a
+  shared module fragment; `full_snapshot` composes all seven metrics into one
+  PostgreSQL statement (typed stats columns + per-metric JSON aggregates) and
+  restores chronological risk-trend dates/types. Standalone helpers keep their
+  contracts and use the same fragments (single source of truth).
+- `customers.list_watchlist` now reads total from `count(*) OVER ()` in the page
+  query for non-empty pages, stripping `_total` from item payloads; the separate
+  count query remains only as the empty-page fallback.
+- Added `tests/unit/test_repo_latency.py` covering one-statement snapshot
+  parsing/type restoration, window-total pagination, `_total` stripping, and
+  empty-page fallback (`ADR-0017`).
+- Verified against live Postgres: `full_snapshot` is field-for-field identical to
+  the seven individual helpers (including `Decimal` and `date` values), watchlist
+  totals/empty-page behavior match; local benchmark `1.22 ms` vs `2.68 ms` for
+  seven sequential queries (~2.2x faster on the round-trip-dominated path).
+- Verification: targeted tests `23 passed`; architecture `26 passed`; full
+  backend suite `348 passed`; `git diff --check` clean.
+
 ## Next batches (see `TASK_POOL.md`)
 
-1. Dashboard/watchlist query batching and API latency hardening (`API-004`), canonical test fixtures (`TEST-001`), and LLD alignment (`DOC-001`).
+1. Canonical test fixtures (`TEST-001`) and LLD alignment (`DOC-001`).
 2. Remaining deferred items: pending legacy env alias retirement (`PEND-001`).
