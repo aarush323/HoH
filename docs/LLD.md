@@ -372,6 +372,10 @@ Port `src/ews/{config,data,features,tabular,sequence,stacking,prefilter,explain,
   - A process-local `threading.BoundedSemaphore` (`EWS_INFERENCE_MAX_CONCURRENCY`, default `8`) guards the CPU-bound scoring pipeline; waiting callers time out after `EWS_INFERENCE_ACQUIRE_TIMEOUT_SECONDS` (default `5`) and raise `InferenceOverloadedError`, which API routes map to `503`.
   - Each score records `early_signal_inference_requests_total{operation,outcome}`, `early_signal_inference_duration_seconds{operation}`, the in-flight gauge, and per-stage durations for all 11 pipeline stages via `early_signal_inference_stage_duration_seconds{stage}`. `simulate_relief` records its own operation outcome while reusing instrumented scoring.
   - Warmup, cached booster/AttnGRU, single-pass TreeSHAP, and `explain_seq=False` fast paths remain unchanged; stage/request instrumentation is additive.
+- **Micro-batched serving (`ScorerService.score_raw_batch`, API `_MicroBatcher`):**
+  - Concurrent scoring requests coalesce per event loop (idle `INFERENCE_MICROBATCH_IDLE_MS=2`, window `INFERENCE_MICROBATCH_WINDOW_MS=15`, cap `INFERENCE_MICROBATCH_MAX_SIZE=32`) and run as one pipeline pass: vectorised per-item causal prep (training-time groupby/scaler/codec paths), then one TreeSHAP call, one batched AttnGRU forward with attention, one meta + calibration pass.
+  - Contract: batched outputs are numerically identical to sequential `score_raw` payloads (risk/tier/probabilities/factors/11-stage traces); batch size 1 falls back to the tuned per-item path; malformed items fail alone via pre-concat validation while the rest of the batch completes; a batch holds a single inference slot.
+  - Settings kill-switch: `INFERENCE_MICROBATCH_ENABLED=false` restores the per-request executor path.
 
 ### 5.2 Refactored Transaction Intelligence (`src/ml/txn_intelligence/`)
 - Move the 524-line `SAMPLE_PROFILES` out of code into `sample_profiles.json`.

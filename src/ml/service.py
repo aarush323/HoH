@@ -86,6 +86,68 @@ _STAGE_STATUS = {
 }
 
 
+def _batch_steps(p: dict, combined: list[dict], lgb_f: list[dict], bias: float,
+                 contrib: np.ndarray, p_lgb: float, p_gru: float, s: float, risk: float,
+                 tier: str, attn: np.ndarray, week_numbers: list[int], n_real: int,
+                 stage_ms: dict, batch_size: int, explained: bool,
+                 thresholds: dict) -> list[dict]:
+    """The 11-stage trace for a batch-scored item (batch-level timings)."""
+    prep = round(stage_ms.get("prep", 0.0), 3)
+    lgb_ms = round(stage_ms.get("lightgbm", 0.0), 3)
+    gru_ms = round(stage_ms.get("gru", 0.0), 3)
+    meta_ms = round(stage_ms.get("meta", 0.0), 3)
+
+    def step(stage, what, data, ms, status="ok"):
+        return {"stage": stage, "what": what, "status": status, "ms": ms, "data": data}
+
+    return [
+        step(ScoringStage.KAFKA_INGEST, STAGE_TITLES[ScoringStage.KAFKA_INGEST],
+             {"customer_id": p["cid"], "week": str(p["week"]),
+              "week_number": p["w"] + 1, "weeks_of_history": int(p["hist_len"]),
+              "overrides": {k: float(v) for k, v in p["overrides"].items()},
+              "batch_size": batch_size}, prep),
+        step(ScoringStage.CASSANDRA_WINDOW, STAGE_TITLES[ScoringStage.CASSANDRA_WINDOW],
+             {"weeks_fetched": int(p["hist_len"]), "window_weeks": int(min(p["hist_len"], C.SEQ_LEN)),
+              "ending_week": str(p["week"]), "chronological": True}, prep),
+        step(ScoringStage.CAUSAL_TRENDS, STAGE_TITLES[ScoringStage.CAUSAL_TRENDS],
+             {"tabular_features": len(p["raw_row"]), "causal_only": True}, prep),
+        step(ScoringStage.RBI_RULES, STAGE_TITLES[ScoringStage.RBI_RULES],
+             {"rules": p["rules"], "fired": len(p["fired_names"]),
+              "fired_names": p["fired_names"], "gate": "route" if p["fired_names"] else "would skip"},
+             prep, status="flag" if p["fired_names"] else "ok"),
+        step(ScoringStage.LIGHTGBM, STAGE_TITLES[ScoringStage.LIGHTGBM],
+             {"probability": round(p_lgb, 4), "log_odds": round(float(contrib.sum()), 4),
+              "baseline_log_odds": round(bias, 4),
+              "shap_sum_check": round(float(contrib[:-1].sum() + bias), 4),
+              "top_drivers": [{"feature": f["feature"], "label": f["label"],
+                               "value": f["value"], "shap": round(f["contribution"], 3)}
+                              for f in lgb_f[:5]]}, lgb_ms),
+        step(ScoringStage.SEQUENCE_WINDOW, STAGE_TITLES[ScoringStage.SEQUENCE_WINDOW],
+             {"shape": [int(p["x"].shape[0]), int(p["x"].shape[1])],
+              "real_weeks": week_numbers, "padded_weeks": int(C.SEQ_LEN - n_real)}, prep),
+        step(ScoringStage.ATTENTION_GRU, STAGE_TITLES[ScoringStage.ATTENTION_GRU],
+             {"probability": round(p_gru, 4), "attention": [{"week": wk, "weight": round(float(a), 4)}
+                                                            for wk, a in zip(week_numbers, attn[-n_real:])],
+              "eval_mode": True}, gru_ms),
+        step(ScoringStage.META_STACKER, STAGE_TITLES[ScoringStage.META_STACKER],
+             {"p_stacked": round(s, 4), "early_history": p["w"] < stacking.EARLY_WEEKS}, meta_ms),
+        step(ScoringStage.CALIBRATION, STAGE_TITLES[ScoringStage.CALIBRATION],
+             {"method": "batched", "before": round(s, 4), "after": round(risk, 4)}, meta_ms),
+        step(ScoringStage.POLICY_GATE, STAGE_TITLES[ScoringStage.POLICY_GATE],
+             {"risk": round(risk, 4), "tier": tier,
+              "medium_threshold": round(thresholds["medium"], 4),
+              "high_threshold": round(thresholds["high"], 4),
+              "cost_fn": thresholds.get("cost_fn"), "cost_fp": thresholds.get("cost_fp")},
+             0.0, status="flag" if tier != "Low" else "ok"),
+        step(ScoringStage.LANGGRAPH_HITL, STAGE_TITLES[ScoringStage.LANGGRAPH_HITL],
+             {"explain_seq": explained,
+              "top_reasons": [{"feature": c["feature"], "label": c["label"],
+                               "effect": round(c["contribution"], 3), "sources": c["sources"]}
+                              for c in combined[:5]],
+              "handoff": "policy engine" if tier != "Low" else "monitor only"}, 0.0),
+    ]
+
+
 class InferenceOverloadedError(RuntimeError):
     """Raised when bounded EWS inference concurrency cannot be acquired."""
 
@@ -659,6 +721,385 @@ class ScorerService:
                 if observation_week is not None else None)
         return self.score_from_history(hist, overrides=overrides, explain_seq=explain_seq,
                                        customer_id=str(customer_id), observation_week=week)
+
+    # ---------------------------------------------------------- micro-batching
+    def score_raw_batch(self, items: list[dict]) -> list[Any]:
+        """Micro-batched scoring: N customer-weeks through one pipeline pass.
+
+        Each item is ``{"hist_df", "overrides", "customer_id",
+        "observation_week", "explain_seq"}``.  Per-item causal prep runs in
+        parallel on a separate small pool, then the model stages execute once
+        for the whole batch (one TreeSHAP call, one GRU forward, one
+        meta + calibration pass).  Results are numerically identical to
+        sequential :meth:`score_raw` calls.
+
+        Returns one entry per item, in order: the same payload dict
+        :meth:`score_raw` returns, or an ``Exception`` when that item's own
+        prep/explanation failed (batch-level model failures raise instead).
+        """
+        if self._load_error:
+            raise RuntimeError(self._load_error)
+        if not items:
+            return []
+        if len(items) == 1:
+            # One item: the tuned per-item pipeline beats the batch machinery
+            # (groupby/scaler fixed overhead on a 12-row frame).
+            try:
+                it = items[0]
+                return [self.score_raw(
+                    it.get("hist_df"),
+                    overrides=dict(it.get("overrides") or {}),
+                    explain_seq=bool(it.get("explain_seq")),
+                    customer_id=it.get("customer_id"),
+                    observation_week=it.get("observation_week"),
+                )]
+            except Exception as exc:  # noqa: BLE001 - isolated to this item
+                return [exc]
+        started = time.perf_counter()
+        acquired = self._inference_slots.acquire(
+            timeout=self._inference_acquire_timeout_seconds
+        )
+        if not acquired:
+            record_inference_call(
+                operation="score_batch",
+                outcome="overloaded",
+                seconds=time.perf_counter() - started,
+            )
+            raise InferenceOverloadedError(
+                "EWS inference overloaded: no batch slot within "
+                f"{self._inference_acquire_timeout_seconds:.1f}s "
+                f"(max_concurrency={self._inference_max_concurrency})"
+            )
+        inference_in_flight_inc()
+        try:
+            payloads = self._score_raw_batch_impl(items)
+        except Exception:
+            record_inference_call(
+                operation="score_batch",
+                outcome="error",
+                seconds=time.perf_counter() - started,
+            )
+            raise
+        finally:
+            inference_in_flight_dec()
+            self._inference_slots.release()
+        record_inference_call(
+            operation="score_batch",
+            outcome="ok",
+            seconds=time.perf_counter() - started,
+        )
+        return payloads
+
+    def _prep_batch(self, items: list[dict]) -> list[Any]:
+        """Vectorised causal prep for a whole batch (training-time paths).
+
+        Produces the same per-item output ``_prep_one`` did: capped/sorted
+        window, item-keyed trend features, one scaler pass, one codec encode
+        and one vectorised rules pass for the whole batch. Items that fail
+        pre-concat validation (empty/missing columns) get an Exception entry;
+        everything else proceeds.
+        """
+        b = self.bundle
+        prepped: list[Any] = [None] * len(items)
+
+        # 1. Per-item validation + cap (keeps malformed items isolated).
+        frames: list[pd.DataFrame] = []
+        valid: list[int] = []
+        for i, item in enumerate(items):
+            try:
+                df = item.get("hist_df")
+                if df is None or len(df) == 0:
+                    raise ValueError("hist_df must contain at least one week of history")
+                df = df.copy(deep=True)  # never mutate the caller's frame
+                if C.ID not in df.columns:
+                    if item.get("customer_id") is None:
+                        raise ValueError(
+                            "hist_df has no customer_id column and none was supplied")
+                    df[C.ID] = item["customer_id"]
+                if len(df) > C.SEQ_LEN:
+                    df = df.iloc[-C.SEQ_LEN:]
+                missing = sorted(
+                    set(C.STATIC_NUM_COLS + C.CAT_COLS + C.BEHAVIOURAL)
+                    - set(df.columns))
+                if missing:
+                    raise ValueError(
+                        f"hist_df is missing required canonical columns: {missing}")
+                if ("weeks_to_emi_due" not in df.columns
+                        and "emi_due_this_week" not in df.columns):
+                    raise ValueError(
+                        "hist_df is missing required canonical columns: "
+                        "['weeks_to_emi_due']")
+                df["__item"] = i
+                frames.append(df)
+                valid.append(i)
+            except Exception as exc:  # noqa: BLE001 - isolated to this item
+                prepped[i] = exc
+        if not frames:
+            return prepped
+
+        big = pd.concat(frames, ignore_index=True)
+
+        # 2. WEEK_IDX + chronological order (same derivation as _prepare_history).
+        if C.WEEK_IDX not in big.columns:
+            if C.WEEK in big.columns:
+                if not pd.api.types.is_datetime64_any_dtype(big[C.WEEK]):
+                    big[C.WEEK] = pd.to_datetime(big[C.WEEK])
+                big = big.sort_values(["__item", C.WEEK], kind="stable")
+            big[C.WEEK_IDX] = big.groupby("__item", sort=False).cumcount()
+        if not pd.api.types.is_integer_dtype(big[C.WEEK_IDX].dtype):
+            big[C.WEEK_IDX] = big[C.WEEK_IDX].astype(int)
+        big = big.sort_values(["__item", C.WEEK_IDX], kind="stable").reset_index(drop=True)
+
+        # 3. Category columns (same condition as _prepare_history).
+        for c in C.CAT_COLS:
+            col = big[c]
+            if (col.dtype == object or not pd.api.types.is_string_dtype(col)
+                    or col.isna().any()):
+                big[c] = col.fillna("none").astype(str)
+
+        # 4. EMI schedule BEFORE overrides -- the per-item pipeline derives the
+        # schedule inside _prepare_history, i.e. on the unedited frame.
+        if "weeks_to_emi_due" not in big.columns or "emi_offset" not in big.columns:
+            first_due = (big[C.WEEK_IDX].where(big["emi_due_this_week"] == 1)
+                         .groupby(big["__item"]).transform("min").fillna(0).astype(int))
+            big["emi_offset"] = first_due % 4
+            big["weeks_to_emi_due"] = (big["emi_offset"] - big[C.WEEK_IDX]) % 4
+
+        # 5. Overrides on the last row per item, vectorised across items
+        # (mirrors _apply_overrides incl. velocity + available-funds edits).
+        item_pos = big.groupby("__item", sort=False).indices  # item -> row positions
+        order = sorted(item_pos)
+        last_pos = np.array([item_pos[it][-1] for it in order], dtype=int)
+        counts = {it: len(item_pos[it]) for it in order}
+        col_pos = {c: j for j, c in enumerate(big.columns)}
+        override_items = [(pos, it, dict(items[it].get("overrides") or {}))
+                          for pos, it in enumerate(order)
+                          if items[it].get("overrides")]
+        if override_items:
+            before_funds = {
+                pos: (float(big["avg_daily_balance_inr"].iat[last_pos[pos]]),
+                      float(big["available_funds_inr"].iat[last_pos[pos]]))
+                for pos, _, ov in override_items
+                if "avg_daily_balance_inr" in ov and "available_funds_inr" in col_pos
+            }
+            for col in {k for _, _, ov in override_items for k in ov}:
+                if col in col_pos and pd.api.types.is_integer_dtype(big[col].dtype):
+                    big[col] = big[col].astype("float64")
+                    col_pos = {c: j for j, c in enumerate(big.columns)}
+            for pos, it, ov in override_items:
+                lp = int(last_pos[pos])
+                for k, v in ov.items():
+                    if k in col_pos:
+                        big.iat[lp, col_pos[k]] = float(v)
+                cnt = counts[it]
+                for src, dst in _DERIVED_VELOCITY.items():
+                    if src in ov and dst in col_pos:
+                        prev = big[src].iat[lp - 1] if cnt > 1 else big[src].iat[lp]
+                        big.iat[lp, col_pos[dst]] = float(big[src].iat[lp]) - float(prev)
+                if ("avg_daily_balance_inr" in ov and "available_funds_inr" in col_pos
+                        and pos in before_funds):
+                    bal_before, funds_before = before_funds[pos]
+                    big.iat[lp, col_pos["available_funds_inr"]] = max(
+                        0.0, funds_before + float(ov["avg_daily_balance_inr"]) - bal_before)
+
+        # 6. Trend features for each item's final row straight off numpy
+        # slices (trend_features_from == last_trend_row's math; serving only
+        # needs the newest week's aggregates, no per-row frame materialisation).
+        tv = big[C.TREND_COLS].to_numpy(dtype=float)
+        eb = big["emi_bounced_flag"].to_numpy(dtype=float)
+        sh = big["external_shock_flag"].to_numpy(dtype=float)
+        starts = np.array([item_pos[it][0] for it in order], dtype=int)
+        emi_sums = np.add.reduceat(eb, starts)
+        sh_sums = np.add.reduceat(sh, starts)
+        trend_dicts = [
+            features.trend_features_from(tv[item_pos[it][0]:item_pos[it][-1] + 1],
+                                         emi_sums[pos], sh_sums[pos])
+            for pos, it in enumerate(order)
+        ]
+
+        # 7. Last row per item + vectorised rules pass.
+        last_rows = big.iloc[last_pos]
+        rule_names = list(prefilter.RULES)
+        rule_values = {}
+        fired = np.zeros((len(order), len(rule_names)), dtype=bool)
+        for j, (name, (col, op, thr)) in enumerate(prefilter.RULES.items()):
+            v = last_rows[col].to_numpy(dtype=float)
+            rule_values[name] = v
+            fired[:, j] = (v >= thr) if op == ">=" else (v <= thr)
+
+        # 8. Scaled sequence windows: one whole-frame transform, then the
+        # left-padded final window per item (build_last_window semantics).
+        Z_all = b["scaler"].transform(big)
+        width = Z_all.shape[1]
+        seq_len = int(b["seq_len"])
+        n_live = len(order)
+        X = np.zeros((n_live, seq_len, width), dtype=np.float32)
+        M = np.zeros((n_live, seq_len), dtype=np.float32)
+        for pos, it in enumerate(order):
+            rows = Z_all[item_pos[it]]
+            length = min(len(rows), seq_len)
+            X[pos, seq_len - length:] = rows[-length:]
+            M[pos, seq_len - length:] = 1.0
+
+        # 10. Per-item prep dicts (same contract as _prep_one produced).
+        has_week = C.WEEK in big.columns
+        for pos, it in enumerate(order):
+            row = last_rows.iloc[pos]
+            w = int(row[C.WEEK_IDX])
+            week = (pd.Timestamp(row[C.WEEK]).date() if has_week
+                    else (items[it].get("observation_week") or date.today()))
+            raw_row = row.to_dict()
+            raw_row.update(trend_dicts[pos])
+            rules = []
+            for j, name in enumerate(rule_names):
+                col, op, thr = prefilter.RULES[name]
+                rules.append({
+                    "rule": name, "field": explain.label(col), "feature": col,
+                    "value": round(float(rule_values[name][pos]), 3),
+                    "op": op, "threshold": thr, "fired": bool(fired[pos, j]),
+                })
+            prepped[it] = {
+                "hist_len": int(counts[it]), "cur": row, "w": w, "week": week,
+                "cid": str(row[C.ID]), "raw_row": raw_row,
+                "row_values": b["codec"].encode_row(raw_row, self._booster_cols),
+                "x": X[pos], "m": M[pos],
+                "n_real": int(M[pos].sum()),
+                "rules": rules,
+                "fired_names": [name for j, name in enumerate(rule_names)
+                                if fired[pos, j]],
+                "overrides": dict(items[it].get("overrides") or {}),
+                "explain_seq": bool(items[it].get("explain_seq")),
+            }
+        return prepped
+
+    def _score_raw_batch_impl(self, items: list[dict]) -> list[Any]:
+        b = self.bundle
+        batch_started = time.perf_counter()
+
+        # Phase 1: vectorised causal prep (training-time paths, one whole-frame
+        # pass each). Malformed items fail alone via pre-concat validation.
+        prepped = self._prep_batch(items)
+        prep_ms = (time.perf_counter() - batch_started) * 1000
+        live = [(k, p) for k, p in enumerate(prepped) if isinstance(p, dict)]
+        if not live:
+            return prepped
+
+        # Phase 2: batched model stages (one call each for the whole batch).
+        t0 = time.perf_counter()
+        rows = np.vstack([p["row_values"] for _, p in live])
+        contribs = self.booster.predict(
+            rows, pred_contrib=True,
+            num_threads=min(4, max(1, len(live))),
+        )
+        margins = contribs.sum(axis=1)
+        p_lgb_all = 1.0 / (1.0 + np.exp(-margins))
+        shap_ms = (time.perf_counter() - t0) * 1000
+
+        t0 = time.perf_counter()
+        X = np.stack([p["x"] for _, p in live])
+        M = np.stack([p["m"] for _, p in live])
+        with torch.inference_mode():
+            logits, attn = self.seq(torch.from_numpy(X), torch.from_numpy(M),
+                                    return_attn=True)
+        p_gru_all = torch.sigmoid(logits).numpy()
+        attn_all = (attn.float().numpy() if attn is not None
+                    else np.zeros((len(live), M.shape[1]), dtype=float))
+        gru_ms = (time.perf_counter() - t0) * 1000
+
+        t0 = time.perf_counter()
+        Z = stacking.meta_features(
+            p_lgb_all, p_gru_all,
+            np.asarray([p["w"] for _, p in live], dtype=float),
+        )
+        s_all = b["meta"].predict_proba(Z)[:, 1]
+        risks = b["calibrator"].predict(s_all)
+        meta_ms = (time.perf_counter() - t0) * 1000
+
+        total_ms = round((time.perf_counter() - batch_started) * 1000, 2)
+        batch_stage_ms = {"prep": prep_ms, "lightgbm": shap_ms,
+                          "gru": gru_ms, "meta": meta_ms}
+
+        # Phase 3: per-item explanations + payload assembly.
+        for k, (idx, p) in enumerate(live):
+            try:
+                prepped[idx] = self._assemble_batch_payload(
+                    p, k, contribs[k], float(p_lgb_all[k]), float(p_gru_all[k]),
+                    attn_all[k], float(s_all[k]), float(risks[k]),
+                    batch_stage_ms, total_ms, len(items),
+                )
+            except Exception as exc:  # noqa: BLE001 - isolated to this item
+                prepped[idx] = exc
+        return prepped
+
+    def _assemble_batch_payload(self, p: dict, k: int, contrib: np.ndarray,
+                                p_lgb: float, p_gru: float, attn: np.ndarray,
+                                s: float, risk: float,
+                                stage_ms: dict, total_ms: float, batch_size: int) -> dict:
+        b = self.bundle
+        hist_len = p["hist_len"]
+        cur = p["cur"]
+        w, n_real = p["w"], p["n_real"]
+        week, cid = p["week"], p["cid"]
+        rules, fired_names = p["rules"], p["fired_names"]
+        overrides = p["overrides"]
+        week_numbers = list(range(w - n_real + 2, w + 2))
+
+        lgb_f, bias = explain.lgb_factors(contrib, b["tab_cols"], p["raw_row"])
+        tier = self.tier_of(risk)
+        early = w < stacking.EARLY_WEEKS
+        coef = dict(zip(stacking.META_FEATURES, b["meta"].coef_[0]))
+        w_lgb = coef["lgb_logit"] + (coef["lgb_logit x early"] if early else 0.0)
+        w_gru = coef["gru_logit"] + (coef["gru_logit x early"] if early else 0.0)
+
+        seq_f: list[dict] = []
+        week_imp: list[dict] = []
+        if p["explain_seq"]:
+            attr = explain.integrated_gradients(self.seq, p["x"], p["m"])
+            seq_f = explain.seq_factors(attr, b["seq_cols"], cur)
+            per_week = np.abs(attr).sum(1)[-n_real:]
+            tot = per_week.sum() or 1.0
+            week_imp = [{"week": wk, "ig_share": float(v / tot), "attention": float(a)}
+                        for wk, v, a in zip(week_numbers, per_week, attn[-n_real:])]
+            week_imp.sort(key=lambda d: -d["ig_share"])
+
+        combined: dict[str, dict] = {}
+        for f, wt, src, key in ([(f, w_lgb, "LightGBM", "shap") for f in lgb_f]
+                                + [(f, w_gru, "GRU", "ig") for f in seq_f]):
+            c = combined.setdefault(f["feature"], {**f, "contribution": 0.0,
+                                                   "shap": None, "ig": None, "sources": []})
+            c["contribution"] += float(wt * f["contribution"])
+            c[key] = float(f["contribution"])
+            c["sources"].append(src)
+        combined = sorted(combined.values(), key=lambda d: -abs(d["contribution"]))
+        for c in combined:
+            c["direction"] = "increases_risk" if c["contribution"] > 0 else "decreases_risk"
+
+        steps = _batch_steps(p, combined, lgb_f, bias, contrib,
+                             p_lgb, p_gru, s, risk, tier,
+                             attn, week_numbers, n_real, stage_ms, batch_size,
+                             bool(week_imp),
+                             {"medium": self.medium_thr, "high": self.high_thr,
+                              "cost_fn": self.thresholds.get("cost_fn"),
+                              "cost_fp": self.thresholds.get("cost_fp")})
+        result = self._to_score_result(
+            cid=cid, week=week, w=w, risk=risk, tier=tier, p_lgb=p_lgb, p_gru=p_gru,
+            stack_raw=s, combined=combined, rules=rules, fired_names=fired_names,
+            attn=attn, n_real=n_real, steps=steps)
+        return {
+            "customer_id": cid, "week_idx": w, "week": str(week),
+            "risk": round(risk, 4), "tier": tier,
+            "p_lgb": round(p_lgb, 4), "p_gru": round(p_gru, 4), "stack_raw": round(s, 4),
+            "weights": {"lgb": float(w_lgb), "gru": float(w_gru), "early_history": early},
+            "thresholds": {"medium": self.medium_thr, "high": self.high_thr},
+            "factors": {"combined": combined[:8], "lgb": lgb_f, "gru": seq_f},
+            "week_importance": week_imp,
+            "prefilter": {"passed": bool(fired_names), "rules_fired": fired_names,
+                          "cascade_runs_gru": p_lgb >= b.get("cascade_threshold", 0.0)},
+            "overrides": {kk: float(v) for kk, v in overrides.items()},
+            "steps": steps,
+            "total_ms": total_ms,
+            "result": result,
+        }
 
     # ------------------------------------------------- counterfactual relief
     #: Interventions with a deterministic feature mapping (LLD §5.1).

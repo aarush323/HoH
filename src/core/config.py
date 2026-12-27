@@ -246,6 +246,13 @@ class Settings(BaseSettings):
     agent_workflow_timeout_seconds: float = Field(default=45.0, gt=0, le=600)
     ews_inference_max_concurrency: int = Field(default=8, ge=1, le=128)
     ews_inference_acquire_timeout_seconds: float = Field(default=5.0, gt=0, le=120)
+    # Micro-batching: concurrent scoring requests are collected for a short
+    # window and run as one batched pipeline pass (one SHAP call, one GRU
+    # forward, one meta/calibration pass for the whole batch).
+    inference_microbatch_enabled: bool = True
+    inference_microbatch_window_ms: float = Field(default=15.0, gt=0, le=200)
+    inference_microbatch_idle_ms: float = Field(default=2.0, gt=0, le=50)
+    inference_microbatch_max_size: int = Field(default=32, ge=1, le=256)
 
     # ------------------------------------------- LangGraph checkpoint pool
     # Production checkpointer connections are pooled (never a single shared

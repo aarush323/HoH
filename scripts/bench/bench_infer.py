@@ -117,6 +117,33 @@ def bench_simulate(service, histories, iters: int) -> dict:
     return {"single_method": stats(single), "strategist_3_methods": stats(loop)}
 
 
+def bench_microbatch(service, histories, sizes, iters: int) -> list[dict]:
+    """Batched pass throughput at several batch sizes vs sequential per-item."""
+    items = list(histories.items())
+    jobs = [
+        {"hist_df": hist, "overrides": {}, "customer_id": cid,
+         "observation_week": None, "explain_seq": False}
+        for cid, hist in items
+    ]
+    out = []
+    for size in sizes:
+        # Repeat the customer set until the batch is `size` big.
+        batch = [dict(j) for j in (jobs * (size // len(jobs) + 1))[:size]]
+        times: list[float] = []
+        for _ in range(iters):
+            t0 = time.perf_counter()
+            results = service.score_raw_batch(batch)
+            wall = (time.perf_counter() - t0) * 1000.0
+            if any(isinstance(r, Exception) for r in results):
+                raise SystemExit("batch run returned per-item failure")
+            times.append(wall)
+        s = stats(times)
+        s["batch_size"] = size
+        s["throughput_per_s"] = round(size * iters / sum(times) * 1000.0, 1)
+        out.append(s)
+    return out
+
+
 def bench_policy(iters: int) -> dict:
     t0 = time.perf_counter()
     for _ in range(iters):
@@ -155,6 +182,8 @@ def main() -> None:
         "sequential_explain_on": bench_sequential(service, histories, True, args.iters),
         "thread_scaling": [bench_threads(service, histories, w, args.thread_total)
                            for w in (1, 2, 4, 8)],
+        "microbatch": bench_microbatch(service, histories, (1, 8, 32),
+                                       max(20, args.iters // 2)),
         "simulate_relief": bench_simulate(service, histories, max(10, args.iters // 3)),
         "policy_gate": bench_policy(20000),
     }

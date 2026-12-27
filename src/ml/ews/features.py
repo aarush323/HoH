@@ -31,19 +31,13 @@ def add_trend_features(df: pd.DataFrame) -> pd.DataFrame:
     return pd.concat([df, pd.DataFrame(new, index=df.index)], axis=1)
 
 
-def last_trend_row(df: pd.DataFrame) -> dict[str, float]:
-    """Trend features for the final row of a single-customer frame.
+def trend_features_from(values: np.ndarray, emi_bounced_cum: float,
+                        shock_cum: float) -> dict[str, float]:
+    """Trend features for the final row from a (T, len(TREND_COLS)) matrix.
 
-    Serving only needs the newest week's tabular features; computing every
-    row's rolling/window aggregates would add avoidable pandas overhead.
+    The numpy core of :func:`last_trend_row`, shared by the per-customer and
+    micro-batch serving paths so both stay numerically identical.
     """
-    ids = df[C.ID].to_numpy()
-    if len(ids) > 1 and np.any(ids != ids[-1]):
-        df = df[ids == ids[-1]]
-    if len(df) > 1 and np.any(df[C.WEEK_IDX].to_numpy()[1:] < df[C.WEEK_IDX].to_numpy()[:-1]):
-        df = df.sort_values(C.WEEK_IDX, kind="stable")
-
-    values = df[C.TREND_COLS].to_numpy(dtype=float)
     last = values[-1]
     first = values[0]
     prev = values[-2] if len(values) > 1 else last
@@ -60,9 +54,28 @@ def last_trend_row(df: pd.DataFrame) -> dict[str, float]:
         out[f"{col}__ewm"] = float(ewm[i])
         out[f"{col}__vs_first"] = float(last[i] - first[i])
         out[f"{col}__max_sofar"] = float(max_sofar[i])
-    out["emi_bounced__cum"] = float(df["emi_bounced_flag"].sum())
-    out["shock__cum"] = float(df["external_shock_flag"].sum())
+    out["emi_bounced__cum"] = float(emi_bounced_cum)
+    out["shock__cum"] = float(shock_cum)
     return out
+
+
+def last_trend_row(df: pd.DataFrame) -> dict[str, float]:
+    """Trend features for the final row of a single-customer frame.
+
+    Serving only needs the newest week's tabular features; computing every
+    row's rolling/window aggregates would add avoidable pandas overhead.
+    """
+    ids = df[C.ID].to_numpy()
+    if len(ids) > 1 and np.any(ids != ids[-1]):
+        df = df[ids == ids[-1]]
+    if len(df) > 1 and np.any(df[C.WEEK_IDX].to_numpy()[1:] < df[C.WEEK_IDX].to_numpy()[:-1]):
+        df = df.sort_values(C.WEEK_IDX, kind="stable")
+
+    return trend_features_from(
+        df[C.TREND_COLS].to_numpy(dtype=float),
+        float(df["emi_bounced_flag"].sum()),
+        float(df["external_shock_flag"].sum()),
+    )
 
 
 def _add_trend_single(df: pd.DataFrame) -> pd.DataFrame:

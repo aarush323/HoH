@@ -19,6 +19,7 @@ import asyncio
 import functools
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Mapping
 
@@ -90,6 +91,140 @@ async def _run_inference(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
     if asyncio.iscoroutine(result):
         result = await result
     return result
+
+
+# ---------------------------------------------------------------------------
+# Micro-batcher
+# ---------------------------------------------------------------------------
+# Concurrent scoring requests are collected for a short window and flushed as
+# ONE batched pipeline pass (one TreeSHAP call, one GRU forward, one
+# meta/calibration pass for the whole batch).  The batcher is per event loop
+# and per scorer, so multi-worker processes and test fakes stay isolated.
+class _MicroBatcher:
+    def __init__(self, scorer: Any, loop: asyncio.AbstractEventLoop) -> None:
+        self._batch_fn = getattr(scorer, "score_raw_batch", None)
+        self._loop = loop
+        self._pending: list[tuple[dict[str, Any], asyncio.Future]] = []
+        self._window_handle: asyncio.TimerHandle | None = None
+        self._idle_handle: asyncio.TimerHandle | None = None
+        self._lock = threading.Lock()
+
+    async def submit(self, job: dict[str, Any]) -> dict[str, Any]:
+        settings = get_settings()
+        fut: asyncio.Future = self._loop.create_future()
+        flush = False
+        with self._lock:
+            self._pending.append((job, fut))
+            if len(self._pending) >= max(1, int(settings.inference_microbatch_max_size)):
+                flush = True
+            else:
+                if self._window_handle is None:
+                    self._window_handle = self._loop.call_later(
+                        max(0.001, settings.inference_microbatch_window_ms / 1000.0),
+                        self._flush,
+                    )
+                if self._idle_handle is not None:
+                    self._idle_handle.cancel()
+                # Quiet system: flush shortly after the last arrival instead of
+                # making lone requests wait out the full coalescing window.
+                self._idle_handle = self._loop.call_later(
+                    max(0.0005, settings.inference_microbatch_idle_ms / 1000.0),
+                    self._flush,
+                )
+        if flush:
+            self._flush()
+        return await fut
+
+    def _flush(self) -> None:
+        with self._lock:
+            pending = self._pending
+            self._pending = []
+            if self._window_handle is not None:
+                self._window_handle.cancel()
+                self._window_handle = None
+            if self._idle_handle is not None:
+                self._idle_handle.cancel()
+                self._idle_handle = None
+        if not pending or self._batch_fn is None:
+            for _, fut in pending:
+                if not fut.done():
+                    fut.set_exception(
+                        ServiceUnavailable("EWS scorer is not available"))
+            return
+        jobs = [job for job, _ in pending]
+        run = self._loop.run_in_executor(
+            _inference_executor(),
+            functools.partial(self._batch_fn, jobs),
+        )
+        run.add_done_callback(lambda done: _resolve_batch(pending, done))
+
+
+def _resolve_batch(pending: list[tuple[dict[str, Any], asyncio.Future]],
+                   done: Any) -> None:
+    """Map the batch result list back onto each waiting request future."""
+    exc = done.exception()
+    results: list[Any] | None = None
+    if exc is None:
+        results = done.result()
+        if not isinstance(results, list) or len(results) != len(pending):
+            exc = RuntimeError(
+                f"score_raw_batch returned {type(results).__name__} of "
+                f"{len(results) if isinstance(results, list) else '?'} "
+                f"items for a batch of {len(pending)}")
+            results = None
+    for (_, fut), item in zip(pending, results or [None] * len(pending)):
+        if fut.done():
+            continue
+        if exc is not None:
+            fut.set_exception(exc)
+        elif isinstance(item, Exception):
+            fut.set_exception(item)
+        else:
+            fut.set_result(item)
+
+
+_BATCHERS: "weakref.WeakKeyDictionary[Any, dict[int, _MicroBatcher]]" = \
+    weakref.WeakKeyDictionary()
+_BATCHERS_LOCK = threading.Lock()
+
+
+def _batcher_for(scorer: Any) -> _MicroBatcher | None:
+    """Per (scorer, running-loop) micro-batcher, created lazily."""
+    if getattr(scorer, "score_raw_batch", None) is None:
+        return None
+    loop = asyncio.get_running_loop()
+    with _BATCHERS_LOCK:
+        per_loop = _BATCHERS.get(scorer)
+        if per_loop is None:
+            per_loop = {}
+            _BATCHERS[scorer] = per_loop
+        batcher = per_loop.get(id(loop))
+        if batcher is None:
+            batcher = _MicroBatcher(scorer, loop)
+            per_loop[id(loop)] = batcher
+        return batcher
+
+
+async def _try_microbatch(scorer: Any, job: dict[str, Any]) -> dict[str, Any] | None:
+    """Micro-batched scoring when the scorer supports it, else ``None``.
+
+    A non-``None`` return is already normalised for the HTTP layer; failures
+    (including per-item inference errors and overload) raise ServiceUnavailable.
+    """
+    settings = get_settings()
+    if not settings.inference_microbatch_enabled or scorer is None:
+        return None
+    batcher = _batcher_for(scorer)
+    if batcher is None:
+        return None
+    try:
+        payload = await batcher.submit(job)
+    except Exception as exc:  # noqa: BLE001 - model/bundle failure
+        raise ServiceUnavailable(
+            "EWS scoring failed",
+            detail={"customer_id": job.get("customer_id"), "error": repr(exc)},
+        ) from exc
+    return normalise_score(payload["result"])
 
 
 async def fetch_history(
@@ -203,6 +338,18 @@ async def score_with_overrides(
 
     frame = _as_frame(history)
     week = _as_date(observation_week)
+    batched = await _try_microbatch(
+        scorer,
+        {
+            "hist_df": frame,
+            "overrides": dict(overrides or {}),
+            "customer_id": customer_id,
+            "observation_week": week,
+            "explain_seq": bool(explain_seq),
+        },
+    )
+    if batched is not None:
+        return batched
     try:
         result = await _run_inference(
             scorer.score_from_history,
@@ -270,6 +417,21 @@ async def score_before_after(
 
     frame = _as_frame(history)
     week = _as_date(observation_week)
+
+    if counterfactual:
+        base_job = {
+            "hist_df": frame, "overrides": {}, "customer_id": customer_id,
+            "observation_week": week, "explain_seq": bool(explain_seq),
+        }
+        counter_job = {
+            "hist_df": frame, "overrides": dict(counterfactual),
+            "customer_id": customer_id, "observation_week": week,
+            "explain_seq": bool(explain_seq),
+        }
+        probe = await _try_microbatch(scorer, base_job)
+        if probe is not None:
+            after = await _try_microbatch(scorer, counter_job)
+            return probe, after
 
     def _score_pair() -> tuple[dict[str, Any], dict[str, Any]]:
         base = method(

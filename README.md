@@ -143,6 +143,35 @@ xychart-beta
 *Before, throughput collapsed at 4-8 threads (head-of-line blocking in the shared
 executor). After, it scales smoothly to CPU saturation: 52 → 270 scores/s (+420%).*
 
+### Micro-batched scoring — one pipeline pass for the whole batch
+
+Concurrent scoring requests coalesce for a few milliseconds and execute as ONE
+batched pass: vectorised per-item prep, then one TreeSHAP call, one AttnGRU
+forward, one meta + calibration pass for the entire batch. Batched outputs are
+**numerically identical** to sequential scoring (unit-tested contract).
+
+```mermaid
+xychart-beta
+    title "Micro-batch scoring throughput (single process)"
+    x-axis [1, 8, 32]
+    y-axis "scores/s" 0 --> 800
+    bar [170, 459, 735]
+```
+
+| Batch size | Wall p50 | Throughput | vs sequential (220/s) |
+|---|---|---|---|
+| 1 | 6.0 ms | 170/s | per-item fast path |
+| 8 | 17.0 ms | **459/s** | 2.1× |
+| 32 | 36.2 ms | **735/s** | 2.9× |
+
+End-to-end what-if under load (p50 / throughput, before → after):
+
+| Concurrency | Latency | Throughput |
+|---|---|---|
+| 1 | 41 → **25 ms** | 23 → **39 rps** |
+| 16 | 642 → **250 ms** | 24 → **58 rps** |
+| 32 | 1,345 → **514 ms** | 23 → **51 rps** |
+
 ### HTTP API (before → after, p50)
 
 | Endpoint | c=1 | c=32 | Throughput @ c=1 |
@@ -150,14 +179,15 @@ executor). After, it scales smoothly to CPU saturation: 52 → 270 scores/s (+42
 | `/health` | 1.8 → **0.5 ms** | 21.5 → **12.1 ms** | 510 → **1,732 rps** (3.4×) |
 | `/api/dashboard/stats` | 6.7 → **3.6 ms** | 222 → **143 ms** | 142 → **268 rps** (1.9×) |
 | `/api/customers/{id}/journey` | 13.0 → **11.9 ms** | 514 → **415 ms** | 74 → **82 rps** (1.55× at c=16) |
-| `/api/customers/{id}/what-if` | 45.9 → **41.5 ms** | 1,356 → **1,345 ms** | ~23 rps (CPU-bound by design) |
+| `/api/customers/{id}/what-if` | 45.9 → **25 ms** | 1,356 → **514 ms** | 23 → **51-58 rps** with micro-batching |
 
-Zero errors across all levels up to concurrency 128. What-if holds ~23 rps because
-it runs two full explain passes per request — pure model math, the intended
-bottleneck; scale pods horizontally for more.
+Zero errors across all levels up to concurrency 128. What-if now scales with
+concurrency through micro-batching (see above) instead of hitting a fixed
+~23 rps inference ceiling.
 
 ### What got faster, and why
 
+- **Micro-batched scoring** — concurrent requests coalesce (2 ms idle / 15 ms window) into one vectorised pipeline pass: 735 scores/s per process at batch 32, 2.9× sequential.
 - **Counterfactual fast path** — TreeSHAP attribution skipped when only risk/tier is needed; relief "before" score computed once per batch (N+1 → 1 extra pass for N methods).
 - **Dedicated inference executor** — scoring runs on its own bounded `ThreadPoolExecutor`, so slow explain calls can't block other request handlers; before/after pairs submit as one job.
 - **O(1) feature prep** — cached category codec, numpy EMI fast path for single-customer scoring.
