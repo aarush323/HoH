@@ -3,7 +3,9 @@
 
 CREATE KEYSPACE IF NOT EXISTS predelinquency
 WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};
--- Production override via env/Helm: NetworkTopologyStrategy, RF=3
+-- Bootstrap value only. scripts/migrate.py immediately runs an idempotent
+-- ALTER KEYSPACE from CASSANDRA_REPLICATION_STRATEGY/_FACTOR/_DATACENTER, so
+-- HA deployments get NetworkTopologyStrategy RF=3 without editing this file.
 
 CREATE TABLE IF NOT EXISTS predelinquency.weekly_feature_snapshots (
     customer_id text,

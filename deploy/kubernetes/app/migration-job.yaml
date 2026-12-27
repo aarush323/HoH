@@ -1,0 +1,101 @@
+# One-shot idempotent migration: alembic + Cassandra DDL/replication + Kafka
+# topics + LangGraph checkpoint tables. Job specs are immutable — if you change
+# the command, `kubectl -n early-signal delete job early-signal-migrate` first.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: early-signal-migrate
+  labels:
+    app.kubernetes.io/name: migrate
+    app.kubernetes.io/part-of: early-signal
+spec:
+  backoffLimit: 4
+  activeDeadlineSeconds: 1800
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: migrate
+        app.kubernetes.io/part-of: early-signal
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: earlysignal-backend:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "scripts/migrate.py"]
+          envFrom:
+            - configMapRef:
+                name: backend-config
+            - secretRef:
+                name: backend-provider-secrets
+                optional: true
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: early-signal-pg-app
+                  key: username
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: early-signal-pg-app
+                  key: password
+            - name: CASSANDRA_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: early-signal-cassandra-superuser
+                  key: username
+            - name: CASSANDRA_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: early-signal-cassandra-superuser
+                  key: password
+            - name: KAFKA_SASL_USERNAME
+              value: early-signal-app
+            - name: KAFKA_SASL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: early-signal-app
+                  key: password
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-auth
+                  key: password
+            - name: REDIS_URL
+              value: "redis://:$(REDIS_PASSWORD)@rfr-early-signal:6379/0"
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: jwt_secret
+            # The migration Job must not seed demo users in production.
+            - name: SEED_DEMO_USERS
+              value: "false"
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: kafka-ca
+              mountPath: /etc/kafka/tls
+              readOnly: true
+      volumes:
+        - name: kafka-ca
+          secret:
+            secretName: early-signal-kafka-cluster-ca-cert

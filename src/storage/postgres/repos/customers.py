@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -200,20 +200,23 @@ async def list_watchlist(
     # Stable tiebreaker so pagination never shuffles equal keys.
     tiebreak = customers.c.customer_id.asc()
 
+    # Previous week's score via a single LEFT JOIN LATERAL instead of a
+    # correlated scalar subquery that Postgres would re-execute per output row.
     prev_score = (
-        select(model_predictions_tbl.c.risk_score)
+        select(model_predictions_tbl.c.risk_score.label("prev_risk_score"))
         .where(model_predictions_tbl.c.customer_id == customers.c.customer_id)
         .where(model_predictions_tbl.c.observation_week < customers.c.latest_week)
-        .order_by(model_predictions_tbl.c.observation_week.desc())
+        .order_by(
+            model_predictions_tbl.c.observation_week.desc(),
+            model_predictions_tbl.c.predicted_at.desc(),
+        )
         .limit(1)
         .correlate(customers)
-        .scalar_subquery()
+        .lateral()
     )
 
-    base = select(
-        customers,
-        prev_score.label("prev_risk_score"),
-        func.count().over().label("_total"),
+    base = select(customers, prev_score.c.prev_risk_score).select_from(
+        customers.outerjoin(prev_score, true())
     )
     count_base = select(func.count()).select_from(customers)
 
@@ -238,15 +241,15 @@ async def list_watchlist(
     rows = (await session.execute(
         base.order_by(sort_expr, tiebreak).limit(int(limit)).offset(int(offset))
     )).mappings().all()
-    if rows:
-        total = rows[0]["_total"]
-    else:
-        total = (await session.execute(count_base)).scalar_one()
+    # The window function (count(*) OVER ()) forced Postgres to materialise the
+    # whole filtered set just to read one page. A plain count + a LIMIT-ed page
+    # is cheaper and lets the planner use an index-only scan; the API needs an
+    # exact ``total`` (the Watchlist paginates on it) so we always issue it.
+    total = (await session.execute(count_base)).scalar_one()
 
     items = []
     for row in rows:
         item = dict(row)
-        item.pop("_total", None)
         latest = item.get("latest_risk_score")
         prev = item.get("prev_risk_score")
         item["risk_delta_pp"] = (

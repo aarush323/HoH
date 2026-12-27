@@ -104,12 +104,14 @@ async def _init_graph(_settings: Settings) -> Any:
 
 
 async def _init_ews(settings: Settings) -> dict[str, Any]:
-    """Verify the EWS bundle exists (the tensors load lazily on first score).
+    """Verify the EWS bundle exists and matches its integrity manifest.
 
     Loading LightGBM/Torch inside the boot window would add seconds to every
     container start and risks tripping the startup timeout; the first
     ``what-if``/score request loads it once and maps failures to 503.
     """
+
+    from ..ml.artifacts import ArtifactIntegrityError, verify_artifacts
 
     artifact_dir = Path(settings.ews_artifact_dir)
     if not artifact_dir.is_absolute():
@@ -119,17 +121,24 @@ async def _init_ews(settings: Settings) -> dict[str, Any]:
         settings.ews_lgb_file,
         settings.ews_seq_file,
     )
-    missing = [name for name in artifacts if not (artifact_dir / name).exists()]
-    if missing:
-        raise ServiceUnavailable(
-            "EWS artifact bundle is missing",
-            detail={"artifact_dir": str(artifact_dir), "missing": missing},
+    try:
+        manifest = verify_artifacts(
+            artifact_dir,
+            required=artifacts,
+            require_manifest=bool(settings.ews_require_artifact_manifest),
         )
+    except ArtifactIntegrityError as exc:
+        raise ServiceUnavailable(
+            "EWS artifact integrity check failed",
+            detail={"artifact_dir": str(artifact_dir), "error": str(exc)},
+        ) from exc
     return {
         "ok": True,
-        "detail": "artifacts present; bundle loads on first score",
+        "detail": "artifacts verified; bundle loads on first score",
         "artifact_dir": str(artifact_dir),
         "version": settings.ews_model_version,
+        "artifact_digest": (manifest or {}).get("digest"),
+        "manifest_verified": manifest is not None,
     }
 
 
@@ -205,6 +214,9 @@ def _register_checks(app: FastAPI) -> None:
             entry: dict[str, Any] = {"ok": True, "detail": "bundle loaded"}
             if version:
                 entry["version"] = str(version)
+            digest = getattr(scorer, "artifact_digest", "")
+            if digest:
+                entry["artifact_digest"] = digest
             return entry
 
         checks["ews_bundle"] = _ews

@@ -1,0 +1,24 @@
+{
+  "created_at": "2026-12-26T17:52:04.357941+00:00",
+  "digest": "0220c61e0997af7ac24d49aebdbc63ccb24c570919b61dcb1efd6ca839597f22",
+  "files": {
+    "bundle.joblib": {
+      "sha256": "3ea5b3129517015508252cccf708ef4956d19fdf458cea5e0887a669e35722eb",
+      "size": 138940
+    },
+    "lgb_model.txt": {
+      "sha256": "3bf6050378eb0fd65685d063ea6639f3e48cfe91f86b08b5f10f5d7f69a50956",
+      "size": 339138
+    },
+    "portfolio.json": {
+      "sha256": "bf3cc604502e8621d9db22c8683c56e3cfdf9a20c9d1ca801ee58123240cec49",
+      "size": 5109176
+    },
+    "seq_model.pt": {
+      "sha256": "b81523604ce206c47a7555a93dc3371ca4e2d99e4c27156b6f659aa13dacfd57",
+      "size": 106465
+    }
+  },
+  "model_version": "ews-v2.0.0",
+  "schema": 1
+}

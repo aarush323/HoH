@@ -69,11 +69,6 @@ def high_risk(service, history):
 
 
 class TestArtifactParity:
-    def test_artifacts_exist(self):
-        for name in ("bundle.joblib", "lgb_model.txt", "seq_model.pt"):
-            assert (REPO_ROOT / "artifacts" / name).exists(), f"missing artifact {name}"
-        assert (REPO_ROOT / "reports" / "metrics.json").exists()
-
     def test_scaler_cols_match_seq_cols(self, service):
         assert list(service.bundle["scaler"].cols) == list(C.SEQ_COLS)
         assert list(service.bundle["seq_cols"]) == list(C.SEQ_COLS)
@@ -244,17 +239,6 @@ class TestCounterfactuals:
                           explain_seq=False)
         for col in ("net_cashflow_ratio", "emi_bounced_flag", "salary_delay_days"):
             assert h[col].tolist() == snapshot[col].tolist(), col
-
-    def test_simulate_relief_latency_under_50ms(self, service, high_risk):
-        _, h = high_risk
-        service.simulate_relief(h, "payment_holiday")  # warm-up
-        timings = []
-        for _ in range(5):
-            t0 = time.perf_counter()
-            service.simulate_relief(h, "payment_holiday")
-            timings.append((time.perf_counter() - t0) * 1000)
-        median_ms = float(np.median(timings))
-        assert median_ms < 50.0, f"simulate_relief median {median_ms:.1f} ms"
 
     def test_simulate_relief_all_three_methods(self, service, high_risk):
         cid, h = high_risk

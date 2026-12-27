@@ -25,7 +25,7 @@ from typing import Any, Awaitable, Callable
 from fastapi.responses import JSONResponse
 
 from ..core.logging import get_logger
-from .auth import decode_token
+from .auth import decode_token, remember_token_claims
 from .errors import error_body
 
 __all__ = ["RateLimitDecision", "RateLimiter", "build_rate_limit_middleware"]
@@ -121,6 +121,9 @@ class RateLimiter:
                     token, settings=self._settings, expected_type="access"
                 )
                 subject = str(claims.get("sub") or "")
+                # Re-use this verified decode in the auth dependency instead of
+                # decoding the same bearer token a second time per request.
+                remember_token_claims(request, token, claims)
             except Exception:  # noqa: BLE001 - malformed/expired bearer falls back to host
                 subject = ""
             if subject:
@@ -152,11 +155,23 @@ class RateLimiter:
         if redis_client is None:
             return None
         increment = getattr(redis_client, "increment_window", None)
-        if increment is None:
-            return None
         try:
-            raw = await increment(redis_key, self._window_seconds)
-            count, ttl = int(raw[0]), int(raw[1])
+            if increment is not None:
+                # One atomic round-trip: INCR + first-hit EXPIRE + TTL all run
+                # inside a single Lua EVAL.
+                raw = await increment(redis_key, self._window_seconds)
+                count, ttl = int(raw[0]), int(raw[1])
+            else:
+                # Generic client: still a single pipelined round-trip.
+                pipeline_factory = getattr(redis_client, "pipeline", None)
+                if pipeline_factory is None:
+                    return None
+                pipe = pipeline_factory(transaction=True)
+                pipe.incr(redis_key)
+                pipe.expire(redis_key, self._window_seconds)
+                pipe.ttl(redis_key)
+                count, _expire, ttl = await pipe.execute()
+                count, ttl = int(count), int(ttl)
         except Exception as exc:  # noqa: BLE001 - Redis is optional infrastructure
             if not self._redis_warned:
                 self._redis_warned = True

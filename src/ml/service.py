@@ -36,10 +36,13 @@ from src.core.metrics import (
     inference_in_flight_inc,
     observe_inference_stage,
     record_inference_call,
+    set_model_info,
 )
 from src.domain.enums import (InterventionMethod, RiskTier, ScoringStage,
                               Severity, StageStatus)
 from src.domain.schemas import Attribution, FiredRule, ScoreResult, StageTrace
+
+from .artifacts import verify_artifacts
 
 from .ews import _compat
 from .ews import config as C
@@ -142,10 +145,29 @@ class ScorerService:
                    f"artifact_dir at a valid bundle.")
             if self.demo_mode:
                 self._load_error: str | None = msg
+                self.artifact_manifest: dict | None = None
+                self.artifact_digest = ""
                 return
             raise RuntimeError(msg)
+        # Supply-chain check: verify the signed-off manifest before loading.
+        self.artifact_manifest = verify_artifacts(
+            self.artifact_dir,
+            required=required,
+            require_manifest=bool(
+                getattr(settings, "ews_require_artifact_manifest", False)
+            ),
+        )
+        self.artifact_digest = (
+            str(self.artifact_manifest.get("digest") or "")
+            if self.artifact_manifest
+            else ""
+        )
         self._load_error = None
         self._load_artifacts()
+        set_model_info(
+            model_version=self.model_version,
+            artifact_digest=self.artifact_digest,
+        )
         if not self.demo_mode:
             self._warm_up()
 
@@ -639,6 +661,13 @@ class ScorerService:
                                        customer_id=str(customer_id), observation_week=week)
 
     # ------------------------------------------------- counterfactual relief
+    #: Interventions with a deterministic feature mapping (LLD §5.1).
+    RELIEF_METHODS = frozenset({
+        InterventionMethod.PAYMENT_HOLIDAY.value,
+        InterventionMethod.RESTRUCTURING.value,
+        InterventionMethod.FINANCIAL_COUNSELING.value,
+    })
+
     def simulate_relief(self, hist_df: pd.DataFrame,
                         method: InterventionMethod | str) -> dict:
         """Instrumented counterfactual relief wrapper."""
@@ -659,15 +688,38 @@ class ScorerService:
         )
         return result
 
-    def _simulate_relief_impl(self, hist_df: pd.DataFrame,
-                              method: InterventionMethod | str) -> dict:
-        """Deterministic what-if: apply one relief intervention to the last week
-        and re-score (explain_seq=False for speed). Exact LLD §5.1 mappings."""
-        m = method.value if isinstance(method, InterventionMethod) else str(method)
-        base = hist_df.iloc[-1]
+    def simulate_relief_batch(self, hist_df: pd.DataFrame,
+                              methods: Any) -> list[dict]:
+        """All counterfactuals for one history in a single scoring session.
 
-        if m == InterventionMethod.PAYMENT_HOLIDAY.value:
-            overrides = {
+        The "before" risk is identical for every method, so it is computed once
+        (N+1 pipeline passes instead of 2N), the causal window and scaled
+        sequence are built once, and only the edited last row is re-normalised
+        per method. Methods without a relief mapping are skipped (the caller's
+        per-method loop treats them as failures, which is what a single
+        :meth:`simulate_relief` call would raise).
+        """
+        started = time.perf_counter()
+        try:
+            results = self._simulate_relief_batch_impl(hist_df, methods)
+        except Exception:
+            record_inference_call(
+                operation="simulate_relief_batch",
+                outcome="error",
+                seconds=time.perf_counter() - started,
+            )
+            raise
+        record_inference_call(
+            operation="simulate_relief_batch",
+            outcome="ok",
+            seconds=time.perf_counter() - started,
+        )
+        return results
+
+    def _relief_overrides(self, base: Any, method: str) -> dict[str, float]:
+        """Exact LLD §5.1 relief-to-feature mappings for the last week."""
+        if method == InterventionMethod.PAYMENT_HOLIDAY.value:
+            return {
                 "emi_due_this_week": 0.0,
                 "emi_amount_inr": 0.0,
                 "net_cashflow_ratio": float(base["net_cashflow_ratio"])
@@ -675,32 +727,101 @@ class ScorerService:
                 "available_funds_inr": float(base["available_funds_inr"])
                 + float(base["emi_amount_inr"]),
             }
-        elif m == InterventionMethod.RESTRUCTURING.value:
-            overrides = {
+        if method == InterventionMethod.RESTRUCTURING.value:
+            return {
                 "emi_amount_inr": float(base["emi_amount_inr"]) * RESTRUCTURING_EMI_CUT,
                 "emi_to_income_ratio": float(base["emi_to_income_ratio"]) * RESTRUCTURING_EMI_CUT,
                 "net_cashflow_ratio": float(base["net_cashflow_ratio"])
                 + 0.30 * float(base["emi_to_income_ratio"]),
             }
-        elif m == InterventionMethod.FINANCIAL_COUNSELING.value:
-            overrides = {
+        if method == InterventionMethod.FINANCIAL_COUNSELING.value:
+            return {
                 "discretionary_spend_inr": float(base["discretionary_spend_inr"]) * 0.75,
                 "upi_to_lending_apps_count": 0.0,
                 "gambling_lottery_spend_inr": 0.0,
             }
-        else:
-            raise ValueError(f"No relief mapping for intervention method {m!r}")
+        raise ValueError(f"No relief mapping for intervention method {method!r}")
 
-        before = self.score_raw(hist_df, explain_seq=False)
-        after = self.score_raw(hist_df, overrides=overrides, explain_seq=False)
-        risk_before = float(before["risk"])
-        risk_after = float(after["risk"])
+    def _risk_from_prepared(self, hist: pd.DataFrame, x: np.ndarray,
+                            m: np.ndarray, overrides: dict[str, float] | None) -> tuple[float, str]:
+        """Risk-only pass over an already-prepared window (no SHAP, no traces).
+
+        Numerically identical to the risk half of :meth:`_score_raw_impl`; used
+        for counterfactuals where attributions and stage traces are discarded.
+        Only the final sequence row changes under overrides, so the scaled
+        window is reused and that one row is re-normalised.
+        """
+        b = self.bundle
+        if overrides:
+            hist = self._apply_overrides(hist.copy(deep=True), overrides)
+        cur = hist.iloc[-1]
+        raw_row = cur.to_dict()
+        raw_row.update(features.last_trend_row(hist))
+        row_values = b["codec"].encode_row(raw_row, self._booster_cols)
+
+        margin = float(self.booster.predict(row_values, raw_score=True, num_threads=1)[0])
+        p_lgb = float(1.0 / (1.0 + np.exp(-margin)))
+
+        w = int(cur[C.WEEK_IDX])
+        if overrides:
+            x = x.copy()
+            x[-1] = b["scaler"].transform_array(
+                hist[b["scaler"].cols].to_numpy()[-1:])[0]
+        with torch.inference_mode():
+            logit_g = self.seq(torch.from_numpy(x[None]), torch.from_numpy(m[None]))
+        p_gru = float(torch.sigmoid(logit_g)[0])
+
+        Z = stacking.meta_features([p_lgb], [p_gru], [w])
+        s = float(b["meta"].predict_proba(Z)[0, 1])
+        risk = float(b["calibrator"].predict([s])[0])
+        return risk, self.tier_of(risk)
+
+    @staticmethod
+    def _relief_payload(method: str, risk_before: float, risk_after: float,
+                        new_tier: str) -> dict:
+        # 4dp matches the published score payload this counterfactual mirrors.
+        risk_before = round(float(risk_before), 4)
+        risk_after = round(float(risk_after), 4)
         return {
-            "method": m,
+            "method": method,
             "risk_before": risk_before,
             "risk_after": risk_after,
             "risk_delta_pct": (round((risk_after - risk_before) / risk_before * 100, 2)
                                if risk_before > 0 else 0.0),
             "risk_delta_pp": round((risk_after - risk_before) * 100, 2),
-            "new_tier": after["tier"],
+            "new_tier": new_tier,
         }
+
+    def _simulate_relief_impl(self, hist_df: pd.DataFrame,
+                              method: InterventionMethod | str) -> dict:
+        """Deterministic what-if: apply one relief intervention to the last week
+        and re-score (explain_seq=False for speed). Exact LLD §5.1 mappings."""
+        m = method.value if isinstance(method, InterventionMethod) else str(method)
+        b = self.bundle
+        prepared = self._prepare_history(hist_df, None)
+        x, mask = features.build_last_window(prepared, b["scaler"], b["seq_len"])
+        overrides = self._relief_overrides(prepared.iloc[-1], m)
+        before, _ = self._risk_from_prepared(prepared, x, mask, None)
+        after, after_tier = self._risk_from_prepared(prepared, x, mask, overrides)
+        return self._relief_payload(m, before, after, after_tier)
+
+    def _simulate_relief_batch_impl(self, hist_df: pd.DataFrame,
+                                    methods: Any) -> list[dict]:
+        b = self.bundle
+        prepared = self._prepare_history(hist_df, None)
+        x, mask = features.build_last_window(prepared, b["scaler"], b["seq_len"])
+        base = prepared.iloc[-1]
+        before, _ = self._risk_from_prepared(prepared, x, mask, None)
+
+        results: list[dict] = []
+        for method in methods:
+            m = method.value if isinstance(method, InterventionMethod) else str(method)
+            if m not in self.RELIEF_METHODS:
+                continue
+            try:
+                overrides = self._relief_overrides(base, m)
+                after, after_tier = self._risk_from_prepared(prepared, x, mask, overrides)
+            except Exception:
+                continue
+            results.append(self._relief_payload(m, before, after, after_tier))
+        return results

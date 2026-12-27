@@ -7,11 +7,16 @@ honestly return zeros/empty lists.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import date
+from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.config import get_settings
 
 _PORTFOLIO_STATS_SQL = """
     WITH tiers AS (
@@ -98,6 +103,12 @@ _RISK_TREND_SQL = """
            count(*) FILTER (WHERE risk_tier = 'Low')    AS low,
            count(*)                                     AS scored
     FROM model_predictions
+    -- Bound the scan to the trailing :weeks weeks so the planner can range-scan
+    -- ix_predictions_week_model instead of aggregating the whole history. The
+    -- anchor is the newest stored week (not now()) so backfills/replays behave.
+    WHERE observation_week >= (
+        SELECT max(observation_week) FROM model_predictions
+    ) - make_interval(weeks => :weeks)
     GROUP BY observation_week, model_version
     ORDER BY observation_week DESC
     LIMIT :weeks
@@ -221,24 +232,114 @@ def _decode_rows(raw: str | None) -> list[dict]:
     return json.loads(raw) if raw else []
 
 
-async def full_snapshot(session: AsyncSession, weeks: int = 12) -> dict:
-    """Everything the Watchlist / LiveOps dashboards need in one query."""
-    row = (
-        await session.execute(text(_SNAPSHOT_SQL), {"weeks": int(weeks)})
-    ).mappings().one()
-    stats = {k: v for k, v in row.items() if k not in _JSON_SNAPSHOT_FIELDS}
-    trend = _decode_rows(row["risk_trend_json"])
-    trend.reverse()
-    for item in trend:
+# --------------------------------------------------------------- read cache
+# A short-TTL Redis cache in front of the (still single-statement) snapshot.
+# There is no cheap write-hook in the storage layer that knows when a scored
+# week lands (that lives in the Kafka/AI workers), so invalidation is purely
+# TTL-based. The cache is per-process fault-isolated: one Redis hiccup disables
+# it for this process instead of making every dashboard read wait on a timeout.
+_CACHE_KEY_PREFIX = "dash:snapshot:"
+_CACHE_OP_TIMEOUT_SECONDS = 0.5
+_cache_unavailable = False
+
+
+def _cache_ttl_seconds() -> int:
+    # Live Ops tolerates a few seconds of lag, not the generic 5-minute cache.
+    return max(1, min(int(getattr(get_settings(), "redis_cache_ttl_seconds", 30)), 15))
+
+
+def _cache_client() -> Any | None:
+    if _cache_unavailable:
+        return None
+    try:
+        from src.storage.redis.client import get_redis_if_ready
+
+        return get_redis_if_ready()
+    except Exception:  # noqa: BLE001 - cache is strictly optional
+        return None
+
+
+async def _cache_get(key: str) -> Any | None:
+    global _cache_unavailable
+    client = _cache_client()
+    if client is None:
+        return None
+    try:
+        return await asyncio.wait_for(
+            client.get_json(key), timeout=_CACHE_OP_TIMEOUT_SECONDS
+        )
+    except Exception:  # noqa: BLE001 - degrade to the live query
+        _cache_unavailable = True
+        return None
+
+
+async def _cache_set(key: str, payload: dict) -> None:
+    global _cache_unavailable
+    client = _cache_client()
+    if client is None:
+        return
+    try:
+        await asyncio.wait_for(
+            client.set_json(key, payload, ttl=_cache_ttl_seconds()),
+            timeout=_CACHE_OP_TIMEOUT_SECONDS,
+        )
+    except Exception:  # noqa: BLE001 - a failed cache write must never surface
+        _cache_unavailable = True
+
+
+def _normalise_stats(stats: dict) -> dict:
+    # Numeric SUMs arrive as Decimal; coerce to float so a cache round-trip
+    # (JSON has no Decimal) and the live path serialise identically.
+    return {
+        key: (float(value) if isinstance(value, Decimal) else value)
+        for key, value in stats.items()
+    }
+
+
+def _restore_trend(rows: list[dict]) -> list[dict]:
+    for item in rows:
         week = item.get("observation_week")
         if isinstance(week, str):
             item["observation_week"] = date.fromisoformat(week)
+    return rows
+
+
+def _build_snapshot(row: Any) -> dict:
+    stats = _normalise_stats(
+        {k: v for k, v in row.items() if k not in _JSON_SNAPSHOT_FIELDS}
+    )
+    trend = _decode_rows(row["risk_trend_json"])
+    trend.reverse()  # DB returns DESC for the LIMIT; charts want ASC
     return {
         "stats": stats,
         "tier_counts": _decode_rows(row["tier_counts_json"]),
         "channel_mix": _decode_rows(row["channel_mix_json"]),
         "shock_breakdown": _decode_rows(row["shock_breakdown_json"]),
-        "risk_trend": trend,
+        "risk_trend": _restore_trend(trend),
         "voice_outcomes": json.loads(row["voice_outcomes_json"] or "{}"),
         "intervention_outcomes": _decode_rows(row["intervention_outcomes_json"]),
     }
+
+
+async def full_snapshot(session: AsyncSession, weeks: int = 12) -> dict:
+    """Everything the Watchlist / LiveOps dashboards need in one query.
+
+    Served from a short-TTL Redis cache when one is wired; a cache miss,
+    malformed payload or Redis failure transparently falls back to the single
+    PostgreSQL snapshot.
+    """
+    cache_key = f"{_CACHE_KEY_PREFIX}{int(weeks)}"
+    cached = await _cache_get(cache_key)
+    if isinstance(cached, dict) and "stats" in cached:
+        return {
+            **cached,
+            "risk_trend": _restore_trend(list(cached.get("risk_trend") or [])),
+        }
+
+    row = (
+        await session.execute(text(_SNAPSHOT_SQL), {"weeks": int(weeks)})
+    ).mappings().one()
+    snapshot = _build_snapshot(row)
+    await _cache_set(cache_key, snapshot)
+    return snapshot
+

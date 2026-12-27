@@ -317,6 +317,12 @@ class AgenticCaseWorkflowAdapter:
         }
         return await call_maybe_async(self._workflow.run_case, payload)
 
+    async def aclose(self) -> None:
+        """Forward shutdown to the wrapped workflow (checkpointer pool)."""
+        closer = getattr(self._workflow, "aclose", None)
+        if closer is not None:
+            await call_maybe_async(closer)
+
 
 def resolve_workflow() -> CaseWorkflow:
     """Resolve (or construct) the LangGraph agentic case workflow."""

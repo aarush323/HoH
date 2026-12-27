@@ -386,6 +386,42 @@ async def test_duplicate_interrupt_resume_is_idempotent_persist():
     assert keys == {("CUST001", "2026-12-21")}
 
 
+async def test_duplicate_case_delivery_replays_persisted_interrupt():
+    """A redelivered risk.scored event must not re-run nodes or the LLM."""
+    scorer = FakeScorer()
+    gateway = RecordingGateway()
+    repo = FakeInterventionsRepo()
+    workflow = make_workflow(scorer=scorer, gateway=gateway, repo=repo)
+
+    first = await workflow.run_case(case_payload())
+    assert first["status"] == PENDING_APPROVAL
+    assert gateway.calls == 1
+    calls_before = len(scorer.calls)
+    pending_before = len(repo.pending)
+
+    second = await workflow.run_case(case_payload())
+
+    assert second["status"] == PENDING_APPROVAL
+    assert second["intervention_id"] == first["intervention_id"]
+    assert gateway.calls == 1, "duplicate delivery must not spend another LLM call"
+    assert len(scorer.calls) == calls_before
+    assert len(repo.pending) == pending_before
+
+
+async def test_duplicate_case_delivery_after_resume_replays_terminal_state():
+    repo = FakeInterventionsRepo()
+    gateway = RecordingGateway()
+    workflow = make_workflow(gateway=gateway, repo=repo)
+    await workflow.run_case(case_payload())
+    await workflow.resume_case("case:CUST001:2026-12-21", {"decision": "APPROVED"})
+
+    replay = await workflow.run_case(case_payload())
+
+    assert replay["status"] == APPROVED
+    assert gateway.calls == 1
+    assert len(repo.approved) == 1
+
+
 # ---------------------------------------------------------------------------
 # 4. LLM gateway: template fallback + structured output path
 # ---------------------------------------------------------------------------

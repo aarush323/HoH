@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
+
 from src.storage.postgres.repos import customers, dashboard
+
+
+@pytest.fixture(autouse=True)
+def _disable_dashboard_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep these query-shape tests hermetic: never touch a real Redis."""
+    monkeypatch.setattr(dashboard, "_cache_unavailable", True)
 
 
 class _Mappings:
@@ -73,29 +81,41 @@ async def test_dashboard_full_snapshot_is_one_statement_and_restores_types() -> 
     assert snapshot["voice_outcomes"] == {"total_calls": 2}
 
 
-async def test_watchlist_uses_window_total_for_nonempty_page() -> None:
+async def test_watchlist_uses_lateral_join_and_separate_count() -> None:
     row = {
         "customer_id": "C1",
         "latest_risk_score": 0.7,
         "prev_risk_score": 0.5,
-        "_total": 9,
     }
-    session = _Session([_Result([row])])
+    session = _Session([_Result([row]), _Result([], scalar=9)])
 
     result = await customers.list_watchlist(session, limit=1, offset=0)
 
-    assert len(session.calls) == 1
-    assert "count(*) OVER ()" in session.calls[0][0]
+    # One page query + one count query — never a window function over the set.
+    assert len(session.calls) == 2
+    page_sql = session.calls[0][0]
+    assert "LATERAL" in page_sql.upper()
+    assert "count(*) OVER" not in page_sql
     assert result["total"] == 9
     assert len(result["items"]) == 1
     assert result["items"][0]["risk_delta_pp"] == 0.2
     assert "_total" not in result["items"][0]
 
 
-async def test_watchlist_counts_separately_only_when_page_is_empty() -> None:
+async def test_watchlist_empty_page_still_returns_exact_total() -> None:
     session = _Session([_Result([]), _Result([], scalar=4)])
 
     result = await customers.list_watchlist(session, limit=5, offset=99)
 
     assert len(session.calls) == 2
     assert result == {"items": [], "total": 4}
+
+
+async def test_watchlist_filtered_count_applies_the_same_predicate() -> None:
+    session = _Session([_Result([]), _Result([], scalar=2)])
+
+    result = await customers.list_watchlist(session, tier="High", limit=5)
+
+    assert result["total"] == 2
+    count_sql = session.calls[1][0]
+    assert "latest_risk_tier" in count_sql

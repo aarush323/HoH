@@ -63,6 +63,7 @@ __all__ = [
     "INFERENCE_DURATION_SECONDS",
     "INFERENCE_STAGE_DURATION_SECONDS",
     "INFERENCE_IN_FLIGHT",
+    "MODEL_INFO",
     "DISPATCH_OUTCOMES_TOTAL",
     "POLICY_DECISIONS_TOTAL",
     "INTERVENTIONS_TOTAL",
@@ -100,6 +101,7 @@ __all__ = [
     "observe_inference_stage",
     "inference_in_flight_inc",
     "inference_in_flight_dec",
+    "set_model_info",
     "record_dispatch_outcome",
     "record_policy_decision",
     "record_intervention_transition",
@@ -462,6 +464,12 @@ INFERENCE_IN_FLIGHT = Gauge(
     "EWS scoring operations currently executing.",
 )
 
+MODEL_INFO = Gauge(
+    f"{PREFIX}_model_info",
+    "Loaded EWS model identity (always 1; label carries version + digest).",
+    labelnames=("model_version", "artifact_digest"),
+)
+
 DISPATCH_OUTCOMES_TOTAL = Counter(
     f"{PREFIX}_dispatch_outcomes_total",
     "Dispatch worker outcomes by disposition and channel.",
@@ -604,6 +612,15 @@ def inference_in_flight_dec() -> None:
         INFERENCE_IN_FLIGHT.dec()
     except ValueError:  # pragma: no cover - gauge cannot go below 0
         INFERENCE_IN_FLIGHT.set(0)
+
+
+def set_model_info(*, model_version: str, artifact_digest: str) -> None:
+    """Publish the loaded model identity; clears stale label sets."""
+    MODEL_INFO.clear()
+    MODEL_INFO.labels(
+        model_version=model_version or "unknown",
+        artifact_digest=(artifact_digest or "unknown")[:64],
+    ).set(1)
 
 
 def record_dispatch_outcome(*, outcome: str, channel: str) -> None:

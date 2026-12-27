@@ -63,4 +63,4 @@ EXPOSE 8000 9101 9102 9103
 # Default command is overridden per-service in docker-compose.yml.
 # Trust forwarded headers only because the API port is loopback-published and
 # sits behind the Nginx edge on the private compose network.
-CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*", "--no-server-header", "--timeout-graceful-shutdown", "25"]
+CMD ["sh", "-c", "uvicorn src.api.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips '*' --no-server-header --limit-concurrency 400 --workers ${API_WORKERS:-2} --timeout-graceful-shutdown 25"]

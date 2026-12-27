@@ -15,6 +15,7 @@ from sqlalchemy import (
     DateTime,
     Double,
     ForeignKey,
+    Index,
     Integer,
     MetaData,
     Numeric,
@@ -154,6 +155,84 @@ audit_events = Table(
     Column("created_at", DateTime(timezone=True), nullable=False),
 )
 
+model_registry = Table(
+    "model_registry",
+    metadata,
+    Column("id", BigInteger, primary_key=True, autoincrement=True),
+    Column("model_version", String(64), nullable=False),
+    Column("artifact_digest", String(64), nullable=False),
+    Column("status", String(16), nullable=False),
+    Column("metrics", JSONB, nullable=False),
+    Column("promoted_by", String(255)),
+    Column("promoted_at", DateTime(timezone=True)),
+    Column("notes", Text),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint(
+        "model_version", "artifact_digest", name="uq_model_registry_version_digest"
+    ),
+    CheckConstraint(
+        "status IN ('candidate', 'production', 'archived')",
+        name="ck_model_registry_status",
+    ),
+)
+
+
+# ---------------------------------------------------------------------------
+# Read-path indexes (mirrored by migrations/versions/004_perf_indexes.py).
+# Alembic owns the real DDL; these declarations keep the Core table metadata in
+# sync for anything that inspects introspected indexes.
+# ---------------------------------------------------------------------------
+
+Index(
+    "ix_customers_full_name_trgm",
+    customers.c.full_name,
+    postgresql_using="gin",
+    postgresql_ops={"full_name": "gin_trgm_ops"},
+)
+Index(
+    "ix_customers_email_trgm",
+    customers.c.email,
+    postgresql_using="gin",
+    postgresql_ops={"email": "gin_trgm_ops"},
+)
+Index(
+    "ix_customers_customer_id_trgm",
+    customers.c.customer_id,
+    postgresql_using="gin",
+    postgresql_ops={"customer_id": "gin_trgm_ops"},
+)
+Index(
+    "ix_predictions_week_model",
+    model_predictions.c.observation_week.desc(),
+    model_predictions.c.model_version,
+)
+Index(
+    "ix_customers_geo_shock",
+    customers.c.geography_zone,
+    customers.c.latest_shock_type,
+)
+Index(
+    "ix_voice_active",
+    voice_sessions.c.intervention_id,
+    voice_sessions.c.status,
+    voice_sessions.c.started_at.desc(),
+)
+Index(
+    "ix_voice_cust_started",
+    voice_sessions.c.customer_id,
+    voice_sessions.c.started_at.desc(),
+)
+Index(
+    "ix_voice_status_started",
+    voice_sessions.c.status,
+    voice_sessions.c.started_at.desc(),
+)
+Index(
+    "ix_audit_entity_id",
+    audit_events.c.entity_type,
+    audit_events.c.entity_id,
+    audit_events.c.id.desc(),
+)
 
 # NOTE: server_default values are owned by the Alembic migration; the Core
 # definitions above omit them (`server_default=...` placeholders are only for

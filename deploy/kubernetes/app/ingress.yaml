@@ -1,0 +1,34 @@
+# Public ingress. SSE (/api/.../stream) and WebSocket (/ws) require buffering
+# off and long read timeouts; the frontend nginx already disables buffering for
+# those paths, this keeps the ingress from re-enabling it.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: early-signal
+  labels:
+    app.kubernetes.io/part-of: early-signal
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: 4m
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - early-signal.example.com
+      secretName: early-signal-tls
+  rules:
+    - host: early-signal.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port:
+                  name: http

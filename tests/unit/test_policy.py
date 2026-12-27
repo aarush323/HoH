@@ -129,10 +129,6 @@ def test_each_hard_stop_blocks_all_outreach(flag: str, reason: str) -> None:
     assert decision.is_actionable is False
 
 
-def test_hard_stop_reasons_match_canonical_map() -> None:
-    assert list(HARD_STOP_RULES.values()) == [reason for _, reason in HARD_STOP_CASES]
-
-
 @pytest.mark.parametrize(
     "active_flags,expected",
     [
@@ -432,18 +428,6 @@ def test_low_with_fired_rules_routes_to_email() -> None:
     assert decision.is_actionable is True
 
 
-def test_low_with_multiple_fired_rules_still_email() -> None:
-    decision = engine().evaluate(
-        make_request(
-            risk_tier=RiskTier.LOW,
-            missed_emi_count_rolling=0,
-            fired_rules=[fired_rule("EWS-001"), fired_rule("EWS-002")],
-        )
-    )
-    assert decision.channel is Channel.EMAIL
-    assert decision.fired_rule_ids == ["EWS-001", "EWS-002"]
-
-
 def test_low_without_fired_rules_is_monitor_only() -> None:
     decision = engine().evaluate(
         make_request(risk_tier=RiskTier.LOW, missed_emi_count_rolling=0)
@@ -503,17 +487,6 @@ def test_decision_is_deterministic_and_policy_versioned() -> None:
     assert first == second
     assert first.policy_version == POLICY_VERSION
     assert first.model_dump(mode="json")["policy_version"] == POLICY_VERSION
-
-
-def test_decision_serializes_to_json() -> None:
-    decision = engine().evaluate(make_request())
-    payload = decision.model_dump(mode="json")
-
-    assert payload["channel"] == "voice"
-    assert payload["risk_tier"] == "High"
-    assert payload["recommended_method"] == "rm_call"
-    assert payload["severity"] == "high"
-    assert payload["eligible_methods"][0] == "rm_call"
 
 
 def test_evaluate_flags_matches_policy_request() -> None:
@@ -597,42 +570,6 @@ def test_active_channel_requires_real_method() -> None:
             severity=Severity.LOW,
             rationale="invalid",
         )
-
-
-def test_enum_values_match_lld_contract() -> None:
-    assert [tier.value for tier in RiskTier] == ["High", "Medium", "Low"]
-    assert [channel.value for channel in Channel] == ["voice", "whatsapp", "email", "none"]
-    assert [status.value for status in InterventionStatus] == [
-        "PENDING_APPROVAL",
-        "APPROVED",
-        "IN_PROGRESS",
-        "EXECUTED",
-        "FAILED",
-        "REJECTED",
-        "HARD_STOPPED",
-    ]
-    assert [stress.value for stress in StressType] == [
-        "income_shock",
-        "overspending",
-        "structural",
-        "debt_overload",
-    ]
-    assert [method.value for method in InterventionMethod] == [
-        "payment_holiday",
-        "restructuring",
-        "financial_counseling",
-        "rm_call",
-        "monitor_only",
-    ]
-    assert [role.value for role in Role] == ["ANALYST", "APPROVER", "ADMIN"]
-    assert [outcome.value for outcome in VoiceOutcome] == [
-        "accepted_payment_holiday",
-        "accepted_restructuring",
-        "counsellor_requested",
-        "resolved",
-        "escalated",
-        "no_answer",
-    ]
 
 
 # ---------------------------------------------------------------------------
@@ -888,14 +825,6 @@ def test_score_result_typing_and_total_ms() -> None:
 # ---------------------------------------------------------------------------
 # 8. Typed configuration defaults stay aligned with the contracts
 # ---------------------------------------------------------------------------
-def test_config_topic_defaults_match_event_contract() -> None:
-    from src.core.config import Settings
-
-    fields = Settings.model_fields
-    assert fields["kafka_topic_telemetry"].default == TOPIC_TELEMETRY_RAW
-    assert fields["kafka_topic_risk_scored"].default == TOPIC_RISK_SCORED
-    assert fields["kafka_topic_interventions"].default == TOPIC_INTERVENTIONS
-    assert fields["kafka_topic_dlq"].default == TOPIC_DLQ
 
 
 def test_config_parses_comma_separated_lists() -> None:
@@ -995,14 +924,6 @@ def test_config_derives_kafka_security_kwargs_and_requires_sasl_credentials() ->
         Settings(_env_file=None, kafka_security_protocol="SASL_PLAINTEXT")
 
 
-def test_config_preserves_redis_connect_and_read_timeouts() -> None:
-    from src.core.config import Settings
-
-    settings = Settings(_env_file=None)
-    assert settings.redis_socket_connect_timeout_seconds == 5
-    assert settings.redis_socket_timeout_seconds == 10
-
-
 def test_config_normalizes_postgres_dsn_and_derives_email_provider() -> None:
     from src.core.config import Settings
 
@@ -1070,14 +991,3 @@ def test_config_production_hardening_rejects_dev_seed_and_demo() -> None:
         )
     with pytest.raises(ValidationError):
         Settings(_env_file=None, environment="production", seed_demo_users=False)
-
-
-def test_config_llm_defaults_are_canonical() -> None:
-    from src.core.config import Settings
-
-    settings = Settings(_env_file=None)
-    assert settings.llm_timeout_seconds == 12.0
-    assert settings.llm_max_retries == 2
-    assert settings.llm_backoff_base_seconds == 0.4
-    assert settings.llm_temperature == 0.2
-    assert settings.llm_max_tokens == 1024

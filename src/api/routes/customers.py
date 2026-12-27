@@ -37,7 +37,12 @@ from ..schemas import (
     WhatIfRequest,
     WhatIfResponse,
 )
-from ..scoring import fetch_history, fetch_score_traces, score_with_overrides, timed
+from ..scoring import (
+    fetch_history,
+    fetch_score_traces,
+    score_before_after,
+    timed,
+)
 
 router = APIRouter(prefix="/api/customers", tags=["customers"])
 
@@ -146,25 +151,16 @@ async def _run_what_if(
     explain_seq: bool,
 ) -> WhatIfResponse:
     with timed() as clock:
-        before = await score_with_overrides(
+        # One inference round-trip for both scores (sync scorers run before +
+        # after back-to-back inside a single executor submission).
+        before, after = await score_before_after(
             scorer,
             customer_id=customer_id,
             observation_week=observation_week,
             history=history,
-            overrides={},
-            explain_seq=False,
+            overrides=overrides,
+            explain_seq=explain_seq,
         )
-        if overrides:
-            after = await score_with_overrides(
-                scorer,
-                customer_id=customer_id,
-                observation_week=observation_week,
-                history=history,
-                overrides=overrides,
-                explain_seq=explain_seq,
-            )
-        else:
-            after = before
 
     risk_before = before.get("risk_score")
     risk_after = after.get("risk_score")
@@ -426,8 +422,12 @@ async def what_if(
 ) -> WhatIfResponse:
     """Live counterfactual re-scoring with editable behavioural overrides."""
 
-    await _get_customer(repo, customer_id)
-    history = await _history(cassandra, customer_id, limit=12)
+    # The profile lookup and the causal history are independent reads: issue
+    # them together so the request pays one round-trip instead of two.
+    _, history = await asyncio.gather(
+        _get_customer(repo, customer_id),
+        _history(cassandra, customer_id, limit=12),
+    )
     observation_week = _observed_week(history, body.observation_week)
     return await _run_what_if(
         scorer=scorer,

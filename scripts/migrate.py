@@ -20,6 +20,7 @@ Every step is safe to run twice. Exit code 0 only if everything succeeded.
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 import time
 from pathlib import Path
@@ -227,8 +228,32 @@ def run_alembic_upgrade() -> None:
 
 # ------------------------------------------------------- 3. Cassandra CQL
 
+_CQL_IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+
+
+def _cassandra_replication_clause() -> str:
+    """Replication map for ALTER KEYSPACE, driven by Settings.
+
+    The bootstrap CQL hardcodes SimpleStrategy RF=1 so a single node works; this
+    is the idempotent override that upgrades an existing keyspace to
+    NetworkTopologyStrategy RF=N in HA deployments.
+    """
+    strategy = SETTINGS.cassandra_replication_strategy
+    rf = int(SETTINGS.cassandra_replication_factor)
+    if strategy == "NetworkTopologyStrategy":
+        dc = SETTINGS.cassandra_datacenter
+        if not _CQL_IDENTIFIER.match(dc):
+            raise RuntimeError(f"invalid CASSANDRA_DATACENTER {dc!r}")
+        return f"{{'class': 'NetworkTopologyStrategy', {dc!r}: {rf}}}"
+    return f"{{'class': 'SimpleStrategy', 'replication_factor': {rf}}}"
+
+
 def apply_cassandra_cql() -> None:
     from cassandra.cluster import Cluster
+
+    keyspace = SETTINGS.cassandra_keyspace
+    if not _CQL_IDENTIFIER.match(keyspace):
+        raise RuntimeError(f"invalid CASSANDRA_KEYSPACE {keyspace!r}")
 
     cql_text = CASSANDRA_CQL_FILE.read_text(encoding="utf-8")
     # Strip full-line AND inline comments (no string literals in our DDL contain '--'),
@@ -248,12 +273,16 @@ def apply_cassandra_cql() -> None:
         system_session = cluster.connect()
         for stmt in statements:
             system_session.execute(stmt)
+        # Idempotent replication override (no-op when already at target).
+        system_session.execute(
+            f"ALTER KEYSPACE {keyspace} WITH replication = {_cassandra_replication_clause()}"
+        )
         # Verify all objects exist (idempotency proof on 2nd run).
-        session = cluster.connect(SETTINGS.cassandra_keyspace)
+        session = cluster.connect(keyspace)
         tables = {
             r.table_name
             for r in session.execute("SELECT keyspace_name, table_name FROM system_schema.tables")
-            if r.keyspace_name == SETTINGS.cassandra_keyspace
+            if r.keyspace_name == keyspace
         }
         required = {"weekly_feature_snapshots", "score_traces_by_customer", "raw_transactions_by_customer"}
         missing = required - tables
@@ -261,8 +290,11 @@ def apply_cassandra_cql() -> None:
             raise RuntimeError(f"Cassandra schema incomplete, missing: {missing}")
         log.info(
             "cassandra_schema_applied",
-            keyspace=SETTINGS.cassandra_keyspace,
+            keyspace=keyspace,
             tables=sorted(tables),
+            replication_strategy=SETTINGS.cassandra_replication_strategy,
+            replication_factor=SETTINGS.cassandra_replication_factor,
+            datacenter=SETTINGS.cassandra_datacenter,
         )
     finally:
         cluster.shutdown()

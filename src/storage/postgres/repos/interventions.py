@@ -11,6 +11,7 @@ resurrects APPROVED / IN_PROGRESS / EXECUTED / REJECTED cases.
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import date
 from typing import Any
@@ -385,29 +386,56 @@ async def list_interventions(
     limit: int = 50,
     offset: int = 0,
 ) -> dict:
-    """Paginated list + summary counts across every status (Approvals page)."""
-    base = select(interventions)
-    count_base = select(func.count()).select_from(interventions)
+    """Paginated list + summary counts across every status (Approvals page).
+
+    One round-trip: a filtered CTE feeds both the page and its total, while a
+    second CTE aggregates the global status buckets. Returned shape is
+    ``{"items", "total", "summary"}`` exactly as before.
+    """
+    clauses: list[str] = []
+    params: dict[str, Any] = {"limit": int(limit), "offset": int(offset)}
     if status and str(status).upper() != "ALL":
-        base = base.where(interventions.c.status == str(status).upper())
-        count_base = count_base.where(interventions.c.status == str(status).upper())
+        clauses.append("status = :status")
+        params["status"] = str(status).upper()
     if customer_id:
-        base = base.where(interventions.c.customer_id == str(customer_id))
-        count_base = count_base.where(interventions.c.customer_id == str(customer_id))
+        clauses.append("customer_id = :customer_id")
+        params["customer_id"] = str(customer_id)
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
 
-    total = (await session.execute(count_base)).scalar_one()
-    rows = (await session.execute(
-        base.order_by(interventions.c.created_at.desc(), interventions.c.id.desc())
-        .limit(int(limit)).offset(int(offset))
-    )).mappings().all()
-
-    summary_rows = (await session.execute(
-        select(interventions.c.status, func.count().label("count"))
-        .group_by(interventions.c.status)
-    )).all()
-    summary = {r[0]: int(r[1]) for r in summary_rows}
+    sql = f"""
+        WITH filtered AS (
+            SELECT * FROM interventions {where_sql}
+        ),
+        page AS (
+            SELECT * FROM filtered
+            ORDER BY created_at DESC, id DESC
+            LIMIT :limit OFFSET :offset
+        ),
+        buckets AS (
+            SELECT status, count(*) AS count
+            FROM interventions
+            GROUP BY status
+        )
+        SELECT
+            (SELECT coalesce(
+                        json_agg(row_to_json(p) ORDER BY p.created_at DESC, p.id DESC),
+                        '[]'::json
+                    )::text
+             FROM page p) AS items_json,
+            (SELECT count(*) FROM filtered) AS total,
+            (SELECT coalesce(
+                        json_agg(row_to_json(b)), '[]'::json
+                    )::text
+             FROM buckets b) AS buckets_json
+    """
+    row = (await session.execute(text(sql), params)).mappings().one()
+    items = json.loads(row["items_json"] or "[]")
+    summary = {
+        str(bucket["status"]): int(bucket["count"])
+        for bucket in json.loads(row["buckets_json"] or "[]")
+    }
     summary["ALL"] = int(sum(summary.values()))
-    return {"items": list(rows), "total": int(total), "summary": summary}
+    return {"items": items, "total": int(row["total"]), "summary": summary}
 
 
 async def status_counts(session: AsyncSession) -> dict[str, int]:

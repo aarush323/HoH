@@ -138,6 +138,30 @@ class AgenticToolkit:
         raw = await call_maybe_async(self.scorer.simulate_relief, history, method_value)
         return _normalize_relief_result(raw, method_value)
 
+    async def simulate_relief_batch_what_if(
+        self, customer_id: str, methods: Any, *, history: Any = None
+    ) -> list[dict[str, Any]]:
+        """Counterfactuals for several methods in one scoring session.
+
+        Falls back to per-method calls when the scorer has no batch entry point.
+        Methods without a deterministic relief mapping are omitted, matching the
+        per-method loop's "log and continue" behaviour.
+        """
+        if self.scorer is None:
+            raise RuntimeError("AgenticToolkit.scorer is not configured")
+        values = [normalize_method(m) for m in methods]
+        if history is None:
+            history = await self.get_customer_history(customer_id)
+        history = _history_for_scorer(history, customer_id)
+        batch = getattr(self.scorer, "simulate_relief_batch", None)
+        if batch is None:
+            return [await self.simulate_relief_what_if(customer_id, v, history=history)
+                    for v in values]
+        raws = await call_maybe_async(batch, history, values)
+        by_method = {str(r.get("method")): r for r in (raws or [])}
+        return [_normalize_relief_result(by_method[v], v)
+                for v in values if v in by_method]
+
     # ------------------------------------------------------------------
     # LangChain tool wrappers (langgraph-compatible StructuredTools)
     # ------------------------------------------------------------------

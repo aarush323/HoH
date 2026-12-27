@@ -296,6 +296,17 @@ class AgentWorker(KafkaWorker):
         )
 
     # -- paths -------------------------------------------------------------
+    async def on_stop(self) -> None:
+        """Release the LangGraph checkpointer pool when the worker drains."""
+        closer = getattr(self._workflow, "aclose", None)
+        if closer is None:
+            return
+        try:
+            await call_maybe_async(closer)
+            self.log.info("agent_workflow_closed")
+        except Exception as exc:  # shutdown best-effort; never mask exit
+            self.log.warning("agent_workflow_close_failed", error=str(exc))
+
     async def _load_customer_context(self, customer_id: str) -> dict[str, Any]:
         """Compliance flags plus policy profile fields from PostgreSQL."""
         raw = await call_maybe_async(self._compliance.get_customer_context, customer_id)

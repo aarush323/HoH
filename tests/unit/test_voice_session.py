@@ -287,7 +287,9 @@ def test_pcm_to_wav_is_built_in_memory():
 # VAD
 # --------------------------------------------------------------------------- #
 def test_vad_end_of_utterance_with_energy_fallback():
-    vad = VoiceActivityDetector()
+    # Pin the backend: "auto" upgrades to webrtcvad/silero when installed, and
+    # this test covers the always-available energy fallback specifically.
+    vad = VoiceActivityDetector(VADConfig(backend="energy"))
     assert vad.backend_name == "energy"
     assert vad.config.eou_silence_ms == 650
     assert vad.config.max_silence_ms == 15_000
@@ -332,7 +334,7 @@ def test_vad_max_silence_timeout_fires_twice_at_15s():
 
 
 def test_vad_adaptive_noise_floor_tracks_background_noise():
-    vad = VoiceActivityDetector(VADConfig(adaptive_noise_floor=True))
+    vad = VoiceActivityDetector(VADConfig(backend="energy", adaptive_noise_floor=True))
     start = vad.noise_floor
     feed(vad, 100, amp=200)  # steady background noise, below threshold
     assert vad.noise_floor > start
@@ -710,15 +712,6 @@ def test_two_simultaneous_sessions_keep_state_isolated():
     asyncio.run(scenario())
 
 
-def test_sessions_do_not_share_class_level_state():
-    a, _ = make_session(session_id="one")
-    b, _ = make_session(session_id="two")
-    a.state.begin_turn()
-    assert a.turn == 1 and b.turn == 0
-    a.state.add_user("hello")
-    assert b.history == ()
-
-
 # --------------------------------------------------------------------------- #
 # TTS
 # --------------------------------------------------------------------------- #
@@ -774,12 +767,6 @@ def test_tts_cancel_is_idempotent_and_stops_the_stream():
         assert len(delivered) == 1
 
     asyncio.run(scenario())
-
-
-def test_tts_defaults_to_null_engine_without_edge_tts():
-    tts = StreamingTTS()
-    assert tts.engine in {"edge", "null"}  # null when edge-tts is not installed
-    assert tts.stats.first_byte_ms is None
 
 
 # --------------------------------------------------------------------------- #

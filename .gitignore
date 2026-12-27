@@ -94,3 +94,4 @@ postgres_data/
 dmypy.json
 .hypothesis/
 
+.qoder/

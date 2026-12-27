@@ -37,6 +37,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.core.config import get_settings  # noqa: E402
 from src.core.logging import configure_logging, get_logger  # noqa: E402
 from src.ml.ews import config as C  # noqa: E402
 from src.ml.ews import data, features, metrics, prefilter, sequence, stacking, tabular  # noqa: E402
@@ -328,6 +329,18 @@ def main():
     port["p_lgb"], port["p_gru"], port["risk"] = pl_te, pg_te, final_te
     port["tier"], port["label"] = tiers_te, yt
     port.round(4).to_json(C.ARTIFACT_DIR / "portfolio.json", orient="records")
+
+    # Integrity manifest: serving verifies these hashes at startup
+    # (EWS_REQUIRE_ARTIFACT_MANIFEST=true makes absence fatal in production).
+    from src.ml.artifacts import build_manifest, write_manifest
+
+    manifest = build_manifest(
+        C.ARTIFACT_DIR,
+        model_version=get_settings().ews_model_version,
+        filenames=(C.BUNDLE_FILE, C.LGB_FILE, C.SEQ_FILE, "portfolio.json"),
+    )
+    write_manifest(C.ARTIFACT_DIR, manifest)
+    log(f"wrote manifest.json digest={manifest['digest'][:12]}…")
 
     report = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M"),

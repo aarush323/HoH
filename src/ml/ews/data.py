@@ -22,6 +22,14 @@ def add_emi_schedule(df: pd.DataFrame) -> None:
     Every loan in the panel is on a strict 4-week EMI cycle; the lender knows the
     due date from the contract on day one, so this is not future information.
     """
+    if df[C.ID].nunique(dropna=False) == 1:
+        # Serving path: one customer, so no groupby needed.
+        weeks = df[C.WEEK_IDX].to_numpy()
+        due = df["emi_due_this_week"].to_numpy() == 1
+        offset = (int(weeks[due].min()) if due.any() else 0) % 4
+        df["emi_offset"] = offset
+        df["weeks_to_emi_due"] = (offset - weeks) % 4
+        return
     first_due = (df[C.WEEK_IDX].where(df["emi_due_this_week"] == 1)
                  .groupby(df[C.ID]).transform("min").fillna(0).astype(int))
     df["emi_offset"] = first_due % 4

@@ -1,0 +1,249 @@
+# Default-deny plus explicit flows.
+#
+# Data-plane pods accept traffic from any namespace only on their service and
+# replication/management ports: operators (cass-operator, CNPG, RedisFailover,
+# Strimzi entity operator) run outside this namespace and must keep managing
+# them, while everything else stays closed.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# Cassandra: CQL, internode (storage/ssl), JMX + management API.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cassandra-plane
+spec:
+  podSelector:
+    matchLabels:
+      cassandra.datastax.com/cluster: early-signal-cassandra
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 9042
+        - protocol: TCP
+          port: 7000
+        - protocol: TCP
+          port: 7001
+        - protocol: TCP
+          port: 7199
+        - protocol: TCP
+          port: 8080
+  egress:
+    - ports:
+        - protocol: TCP
+          port: 9042
+        - protocol: TCP
+          port: 7000
+        - protocol: TCP
+          port: 7001
+        - protocol: TCP
+          port: 7199
+---
+# PostgreSQL: client, streaming replication and the CNPG instance manager.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-plane
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: early-signal-pg
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 5432
+  egress:
+    - ports:
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 8000
+---
+# Redis: client + sentinel + replication.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis-plane
+spec:
+  podSelector:
+    matchLabels:
+      redisfailovers.databases.spotahome.com/name: early-signal
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 6379
+        - protocol: TCP
+          port: 26379
+  egress:
+    - ports:
+        - protocol: TCP
+          port: 6379
+        - protocol: TCP
+          port: 26379
+---
+# Kafka brokers + entity/topic/user operators (all in this namespace).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kafka-plane
+spec:
+  podSelector:
+    matchLabels:
+      strimzi.io/cluster: early-signal-kafka
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 9090
+        - protocol: TCP
+          port: 9091
+        - protocol: TCP
+          port: 9094
+        - protocol: TCP
+          port: 8443
+  egress:
+    - ports:
+        - protocol: TCP
+          port: 9090
+        - protocol: TCP
+          port: 9091
+        - protocol: TCP
+          port: 9094
+        - protocol: TCP
+          port: 8443
+    # Topic/User operator -> Kubernetes API.
+    - ports:
+        - protocol: TCP
+          port: 443
+---
+# Application pods: reach the data plane, the LLM/connector providers over
+# HTTPS, and SMTP for the email executor.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: app-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: early-signal
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: early-signal-pg
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - podSelector:
+            matchLabels:
+              cassandra.datastax.com/cluster: early-signal-cassandra
+      ports:
+        - protocol: TCP
+          port: 9042
+        - protocol: TCP
+          port: 7000
+    - to:
+        - podSelector:
+            matchLabels:
+              strimzi.io/cluster: early-signal-kafka
+      ports:
+        - protocol: TCP
+          port: 9094
+    - to:
+        - podSelector:
+            matchLabels:
+              redisfailovers.databases.spotahome.com/name: early-signal
+      ports:
+        - protocol: TCP
+          port: 6379
+        - protocol: TCP
+          port: 26379
+    # Groq/Cerebras/Twilio/Resend and the Kubernetes API (client certs).
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 587
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: app-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: early-signal
+  policyTypes:
+    - Ingress
+  ingress:
+    # 8000 (API) and 8080 (frontend) stay reachable from the edge and from
+    # kubelet probes; the API is internet-facing anyway, so restricting it to
+    # in-cluster sources would only break node-originated health checks.
+    - ports:
+        - protocol: TCP
+          port: 8000
+        - protocol: TCP
+          port: 8080
+    # Prometheus scrapes the worker/API metrics ports.
+    - from:
+        - podSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9101
+        - protocol: TCP
+          port: 9102
+        - protocol: TCP
+          port: 9103

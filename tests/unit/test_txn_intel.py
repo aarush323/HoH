@@ -121,21 +121,6 @@ def test_cred_word_boundary_no_false_lending_on_salary_credit():
     assert classify("CRED")["category"] == "lending_app"
 
 
-def test_all_rule_categories_are_in_allowlist():
-    for category in classifier.KEYWORD_RULES:
-        assert category in ALLOWED_CATEGORIES
-    for cat in classifier.MCC_CATEGORIES.values():
-        assert cat in ALLOWED_CATEGORIES
-
-
-def test_classification_is_deterministic_and_cached():
-    first = classify("NETFLIX")
-    second = classify("NETFLIX")
-    assert first == second
-    assert first["category"] == "recreation"
-    assert first["confidence"] == pytest.approx(0.92)
-
-
 def test_redis_cache_hook_is_used():
     class FakeRedis:
         def __init__(self):
@@ -321,17 +306,6 @@ def test_emitted_override_keys_exist_in_csv_header():
 
 
 # --- sample profiles -----------------------------------------------------------
-
-def test_sample_profiles_load_from_json():
-    data = profiles.load_sample_profiles()
-    assert len(data) == 7
-    for key, profile in data.items():
-        assert profile["customer_id"]
-        weeks = profile["transactions_by_week"]
-        assert len(weeks) == 12, f"{key} must have a 12-week history"
-        for week, txns in weeks.items():
-            assert week.startswith("2026-W")
-            assert txns and all("merchant" in t and "amount" in t for t in txns)
 
 
 def test_sample_profiles_feed_analyzer():

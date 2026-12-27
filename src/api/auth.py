@@ -43,6 +43,8 @@ __all__ = [
     "dev_seed_user",
     "get_current_principal",
     "hash_password",
+    "principal_from_claims",
+    "remember_token_claims",
     "require_role",
     "role_at_least",
     "verify_password",
@@ -259,6 +261,45 @@ def principal_from_claims(claims: Mapping[str, Any]) -> Principal:
 
 
 # ---------------------------------------------------------------------------
+# Per-request decode cache
+# ---------------------------------------------------------------------------
+# The rate-limit middleware already verifies the bearer token to pick a budget
+# bucket.  Stash that verified result on ``request.state`` so the auth
+# dependency re-uses it instead of decoding the same JWT a second time.
+
+
+def remember_token_claims(request: Any, token: str, claims: Mapping[str, Any]) -> None:
+    """Cache a successfully verified token's claims on ``request.state``."""
+
+    state = getattr(request, "state", None)
+    if state is None:
+        return
+    try:
+        state.jwt_token = token
+        state.jwt_claims = dict(claims)
+    except Exception:  # noqa: BLE001 - state cache is strictly best effort
+        return
+
+
+def _cached_principal(request: Any, token: str) -> Principal | None:
+    state = getattr(request, "state", None)
+    if state is None or getattr(state, "jwt_token", None) != token:
+        return None
+    principal = getattr(state, "jwt_principal", None)
+    if isinstance(principal, Principal):
+        return principal
+    claims = getattr(state, "jwt_claims", None)
+    if not claims:
+        return None
+    resolved = principal_from_claims(claims)
+    try:
+        state.jwt_principal = resolved
+    except Exception:  # noqa: BLE001 - state cache is strictly best effort
+        pass
+    return resolved
+
+
+# ---------------------------------------------------------------------------
 # Login / refresh
 # ---------------------------------------------------------------------------
 
@@ -359,8 +400,19 @@ async def get_current_principal(
     """Return the verified caller for any authenticated endpoint."""
 
     raw = _token_from_credentials(request, credentials, token)
+    cached = _cached_principal(request, raw)
+    if cached is not None:
+        return cached
     claims = decode_token(raw, settings=settings_from_app(request), expected_type=_ACCESS)
-    return principal_from_claims(claims)
+    principal = principal_from_claims(claims)
+    remember_token_claims(request, raw, claims)
+    state = getattr(request, "state", None)
+    if state is not None:
+        try:
+            state.jwt_principal = principal
+        except Exception:  # noqa: BLE001 - state cache is strictly best effort
+            pass
+    return principal
 
 
 def require_role(minimum: Any) -> Callable[..., Awaitable[Principal]]:

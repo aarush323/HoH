@@ -3,15 +3,24 @@
 Per-customer-week pipeline (docs/HLD.md section 3.1, LLD section 5.1):
 
 1. validate ``TelemetryEvent`` / ``TelemetryRecord46``;
-2. upsert the Cassandra weekly feature snapshot;
-3. read the causal 12-week window (``observation_week <= target``);
-4. run the EWS ensemble (``ScorerService.score_from_history(explain_seq=True)``);
-5. atomically upsert PostgreSQL ``customers`` (denormalised latest risk) and
+2. read the causal 12-week window once (``observation_week <= target``);
+3. upsert the Cassandra weekly feature snapshot;
+4. re-derive the in-memory window by appending the just-written row to the
+   causal read (no second Cassandra round-trip);
+5. run the EWS ensemble (``ScorerService.score_from_history``); ``explain_seq``
+   defaults to ``False`` on this bulk path because integrated gradients'
+   ``week_importance`` is a UI-only artefact - it is neither persisted by
+   ``PostgresScorePersistence`` nor published on ``risk.scored`` (attention
+   weights and TreeSHAP factors are computed regardless);
+6. atomically upsert PostgreSQL ``customers`` (denormalised latest risk) and
    ``model_predictions`` (+ TreeSHAP / attention);
-6. insert the Cassandra score trace;
-7. produce ``RiskScoredEvent`` to ``risk.scored``;
-8. publish a lightweight ``sse:live`` delta;
-9. return - the base class then commits the Kafka offset.
+7. insert the Cassandra score trace;
+8. produce ``RiskScoredEvent`` to ``risk.scored``;
+9. publish a lightweight ``sse:live`` delta;
+10. return - the base class then commits the Kafka offset.
+
+Pandas window preparation runs in a worker thread so the shared event loop
+keeps polling while other partitions are scored.
 
 Any failure re-raises into the base runtime: 3 exponential-backoff attempts,
 then a ``DLQEnvelope`` on ``predelinquency.dlq`` and a committed offset so a
@@ -148,6 +157,35 @@ def _prepare_history(history: Any) -> Any:
     return frame
 
 
+def _merge_history(
+    prior: Any, record: Mapping[str, Any], week: date | None, limit: int = 12
+) -> list[dict[str, Any]]:
+    """Append the just-upserted row to the pre-upsert causal window.
+
+    Mirrors ``fetch_latest_window(up_to_week=week, limit=limit)`` after the
+    upsert: the current week is replaced (idempotent replay), rows stay
+    chronological and at most ``limit`` of the most recent weeks are kept.
+    ``customer_id`` is dropped because the Cassandra window projects it
+    implicitly and the worker assigns it back uniformly.
+    """
+    if hasattr(prior, "to_dict") and hasattr(prior, "columns"):
+        rows = list(prior.to_dict("records"))
+    elif isinstance(prior, Mapping):
+        rows = [dict(prior)]
+    else:
+        rows = [dict(row) for row in (prior or [])]
+    merged = [
+        {key: value for key, value in row.items() if key != "customer_id"}
+        for row in rows
+        if week is None or parse_date(row.get("observation_week")) != week
+    ]
+    merged.append(
+        {key: value for key, value in dict(record).items() if key != "customer_id"}
+    )
+    merged.sort(key=lambda row: parse_date(row.get("observation_week")) or date.min)
+    return merged[-limit:]
+
+
 class RetryableDependencyError(Exception):
     """Dependency not ready / transient infra failure (retryable)."""
 
@@ -164,7 +202,7 @@ class ScoringWorker(KafkaWorker):
         scorer: Scorer,
         predictions: ScorePersistence,
         publisher: EventPublisher | None = None,
-        explain_seq: bool = True,
+        explain_seq: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -180,18 +218,15 @@ class ScoringWorker(KafkaWorker):
     async def handle(self, ctx: MessageContext, value: Any) -> None:
         started = time.perf_counter()
         event = TelemetryEvent.model_validate(value)
-        event_fields = to_mapping(event)
-        record = to_mapping(event_fields.get("record"))
-        customer_id = _require_customer_id(record, event_fields)
-        week = parse_date(
-            record.get("observation_week") or event_fields.get("observation_week")
-        )
+        # Only the nested record is expanded; the envelope attributes are read
+        # directly to avoid a second full model_dump on the ingest hot path.
+        record = to_mapping(event.record)
+        customer_id = _require_customer_id(record, {})
+        week = parse_date(event.record.observation_week)
         if week is None:
             raise NonRetryableError("telemetry record is missing observation_week")
         correlation_id = (
-            normalize_correlation_id(
-                ctx.correlation_id or event_fields.get("correlation_id")
-            )
+            normalize_correlation_id(ctx.correlation_id or event.correlation_id)
             or new_id()
         )
 
@@ -206,21 +241,18 @@ class ScoringWorker(KafkaWorker):
         )
         week_idx = coerce_int(record.get("week_idx"), default=-1)
         if week_idx < 0:
-            week_idx = _derive_week_idx(prior, week)
+            week_idx = await asyncio.to_thread(_derive_week_idx, prior, week)
         store_record = dict(record)
         store_record["week_idx"] = week_idx
-        if event_fields.get("ingested_at") is not None:
-            store_record.setdefault("ingested_at", event_fields["ingested_at"])
+        store_record.setdefault("ingested_at", event.ingested_at)
         await call_maybe_async(
             self._store.upsert_weekly_snapshot, customer_id, store_record
         )
-        history = await call_maybe_async(
-            self._store.fetch_latest_window,
-            customer_id,
-            up_to_week=week,
-            limit=12,
+        # Reuse the causal read instead of a second Cassandra round-trip: the
+        # just-written row is merged in (replacing an existing same-week row).
+        window = await asyncio.to_thread(
+            _prepare_history, _merge_history(prior, store_record, week)
         )
-        window = _prepare_history(history)
         if "customer_id" not in window.columns:
             # Cassandra's causal window is keyed by partition, so the column is
             # implicit there; the EWS history contract requires it explicitly.

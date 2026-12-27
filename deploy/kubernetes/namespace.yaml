@@ -1,0 +1,10 @@
+# Early Signal (HoH v2) — production HA namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: early-signal
+  labels:
+    app.kubernetes.io/part-of: early-signal
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

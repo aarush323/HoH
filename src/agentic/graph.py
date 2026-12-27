@@ -33,6 +33,7 @@ Postgres repo to these methods):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 from dataclasses import dataclass, field
@@ -78,6 +79,13 @@ try:  # AsyncPostgresSaver is production-only; guarded so tests never need it.
 except ImportError:  # pragma: no cover - optional dependency
     AsyncPostgresSaver = None  # type: ignore[assignment]
 
+try:  # Pooled checkpointer connections (production concurrency).
+    from psycopg.rows import dict_row
+    from psycopg_pool import AsyncConnectionPool
+except ImportError:  # pragma: no cover - optional dependency
+    AsyncConnectionPool = None  # type: ignore[assignment]
+    dict_row = None  # type: ignore[assignment]
+
 from src.domain.enums import Channel, InterventionStatus, ProductType, RiskTier
 from src.domain.policy import PolicyEngine
 from src.domain.schemas import ComplianceFlags, FiredRule
@@ -88,6 +96,7 @@ APPROVED = InterventionStatus.APPROVED.value
 REJECTED = InterventionStatus.REJECTED.value
 HARD_STOPPED = InterventionStatus.HARD_STOPPED.value
 MONITOR_ONLY = "monitor_only"
+TERMINAL_STATUSES = frozenset({HARD_STOPPED, MONITOR_ONLY, APPROVED, REJECTED})
 
 
 # ---------------------------------------------------------------------------
@@ -372,18 +381,26 @@ def _make_strategist_node(deps: WorkflowDeps):
                     error=str(exc),
                 )
             if history_ok:
-                for method in eligible:
-                    try:
-                        result = await deps.toolkit.simulate_relief_what_if(
-                            state["customer_id"], method, history=history
-                        )
-                        results.append(result)
-                    except Exception as exc:
-                        logger.warning(
-                            "strategist_what_if_failed",
-                            method=method,
-                            error=str(exc),
-                        )
+                batch = getattr(deps.toolkit, "simulate_relief_batch_what_if", None)
+                try:
+                    if batch is not None:
+                        results = list(await batch(
+                            state["customer_id"], eligible, history=history))
+                    else:
+                        for method in eligible:
+                            try:
+                                result = await deps.toolkit.simulate_relief_what_if(
+                                    state["customer_id"], method, history=history
+                                )
+                                results.append(result)
+                            except Exception as exc:
+                                logger.warning(
+                                    "strategist_what_if_failed",
+                                    method=method,
+                                    error=str(exc),
+                                )
+                except Exception as exc:
+                    logger.warning("strategist_what_if_batch_failed", error=str(exc))
         else:
             logger.warning("strategist_scorer_missing")
 
@@ -720,20 +737,60 @@ class AgenticCaseWorkflow:
         self.deps = deps or WorkflowDeps(**dep_kwargs)
         self._provided_checkpointer = checkpointer
         self._dsn = dsn
-        default_timeout = getattr(
-            get_settings(), "agent_workflow_timeout_seconds", 45.0
-        )
+        settings = get_settings()
+        default_timeout = getattr(settings, "agent_workflow_timeout_seconds", 45.0)
         self.timeout_seconds = float(
             timeout_seconds if timeout_seconds is not None else default_timeout
         )
         if self.timeout_seconds <= 0:
             raise ValueError("workflow timeout_seconds must be > 0")
+        self._pool_min_size = int(
+            getattr(settings, "langgraph_checkpoint_pool_min_size", 2)
+        )
+        self._pool_max_size = int(
+            getattr(settings, "langgraph_checkpoint_pool_max_size", 10)
+        )
+        self._pool_open_timeout = float(
+            getattr(settings, "postgres_connect_timeout_seconds", 10)
+        )
         self._checkpointer_cm: Any = None
+        self._pool: Any = None
         self._graph: Any = None
 
     @property
     def graph(self) -> Any:
         return self._graph
+
+    async def _open_checkpointer(self, dsn: str) -> Any:
+        """Open a pooled AsyncPostgresSaver (falls back to a single connection
+        when psycopg_pool is unavailable)."""
+        if AsyncConnectionPool is not None:
+            pool = AsyncConnectionPool(
+                conninfo=dsn,
+                min_size=self._pool_min_size,
+                max_size=self._pool_max_size,
+                open=False,
+                # Must match AsyncPostgresSaver.from_conn_string semantics.
+                kwargs={
+                    "autocommit": True,
+                    "prepare_threshold": 0,
+                    "row_factory": dict_row,
+                },
+            )
+            await pool.open(wait=True, timeout=self._pool_open_timeout)
+            self._pool = pool
+            logger.info(
+                "langgraph_checkpointer_pool_opened",
+                min_size=self._pool_min_size,
+                max_size=self._pool_max_size,
+            )
+            return AsyncPostgresSaver(pool)
+        cm = AsyncPostgresSaver.from_conn_string(dsn)
+        if hasattr(cm, "__aenter__"):
+            checkpointer = await cm.__aenter__()
+            self._checkpointer_cm = cm
+            return checkpointer
+        return cm
 
     async def ensure_graph(self) -> Any:
         if self._graph is not None:
@@ -742,21 +799,21 @@ class AgenticCaseWorkflow:
         if checkpointer is None and AsyncPostgresSaver is not None:
             dsn = self._dsn or get_settings().database_url
             if dsn:
-                cm = AsyncPostgresSaver.from_conn_string(_psycopg_dsn(dsn))
-                if hasattr(cm, "__aenter__"):
-                    checkpointer = await cm.__aenter__()
-                    self._checkpointer_cm = cm
-                else:
-                    checkpointer = cm
+                checkpointer = await self._open_checkpointer(_psycopg_dsn(dsn))
         self._graph = build_graph(self.deps, checkpointer=checkpointer)
         return self._graph
 
     async def aclose(self) -> None:
-        """Release the Postgres checkpointer connection if this workflow opened one."""
+        """Release the checkpointer pool/connection if this workflow opened one."""
+        self._graph = None
+        if self._pool is not None:
+            pool, self._pool = self._pool, None
+            with contextlib.suppress(Exception):
+                await pool.close()
+            logger.info("langgraph_checkpointer_pool_closed")
         if self._checkpointer_cm is not None:
             cm, self._checkpointer_cm = self._checkpointer_cm, None
             await cm.__aexit__(None, None, None)
-        self._graph = None
 
     def _config(self, graph_thread_id: str) -> RunnableConfig:
         return {"configurable": {"thread_id": graph_thread_id}}
@@ -836,10 +893,83 @@ class AgenticCaseWorkflow:
         final.pop("__interrupt__", None)
         return dict(final)
 
+    async def _state_snapshot(self, graph: Any, thread_id: str) -> Any:
+        """Read the persisted checkpoint, tolerating test doubles without
+        `aget_state` (fake graphs only implement `ainvoke`)."""
+        getter = getattr(graph, "aget_state", None)
+        if getter is None:
+            return None
+        try:
+            return await getter(self._config(thread_id))
+        except Exception as exc:  # checkpoint read is advisory, never fatal
+            logger.warning(
+                "agent_workflow_state_lookup_failed",
+                thread_id=thread_id,
+                error_type=exc.__class__.__name__,
+                error=str(exc),
+            )
+            return None
+
+    @staticmethod
+    def _pending_interrupt(snapshot: Any) -> bool:
+        if snapshot is None:
+            return False
+        for task in getattr(snapshot, "tasks", ()) or ():
+            if getattr(task, "interrupts", ()) or ():
+                return True
+        return bool(getattr(snapshot, "interrupts", ()) or ())
+
+    async def _replay(
+        self, *, operation: str, thread_id: str, snapshot: Any
+    ) -> dict[str, Any]:
+        """Return persisted state without re-executing nodes (duplicate
+        risk.scored deliveries must not spend LLM calls or double-persist)."""
+        record_agent_workflow_run(
+            workflow=WORKFLOW_NAME,
+            operation=operation,
+            outcome="replayed",
+            seconds=0.0,
+        )
+        logger.info(
+            "agent_workflow_replayed",
+            workflow=WORKFLOW_NAME,
+            operation=operation,
+            thread_id=thread_id,
+            status=(getattr(snapshot, "values", None) or {}).get("status"),
+        )
+        return dict(getattr(snapshot, "values", None) or {})
+
     async def run_case(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Run a new (or crash-recovered) case through policy -> strategy ->
-        draft -> HITL interrupt. Returns the final persisted state."""
+        draft -> HITL interrupt. Idempotent per (customer, week) thread:
+
+        - paused on a pending interrupt -> replay the persisted state
+        - finished (terminal status, nothing pending) -> replay
+        - checkpointed mid-flight after a crash -> resume with None
+        - no checkpoint -> start from the initial state
+        """
         thread_id = self.thread_id_for(payload)
+        graph = await self.ensure_graph()
+        snapshot = await self._state_snapshot(graph, thread_id)
+        values = dict(getattr(snapshot, "values", None) or {}) if snapshot is not None else {}
+        if values:
+            if self._pending_interrupt(snapshot):
+                return await self._replay(
+                    operation="run", thread_id=thread_id, snapshot=snapshot
+                )
+            if (
+                not getattr(snapshot, "next", ())
+                and values.get("status") in TERMINAL_STATUSES
+            ):
+                return await self._replay(
+                    operation="run", thread_id=thread_id, snapshot=snapshot
+                )
+            # Interrupted by a crash/timeout with work still scheduled.
+            return await self._invoke_bounded(
+                operation="recover",
+                payload_or_command=None,
+                thread_id=thread_id,
+            )
         state = initial_state(payload, thread_id)
         return await self._invoke_bounded(
             operation="run",

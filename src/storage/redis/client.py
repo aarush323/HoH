@@ -118,6 +118,24 @@ class RedisClient:
         raw = await self._ensure_client().get(key)
         return json.loads(raw) if raw else None
 
+    # --------------------------------------------------------------- generic
+    async def get_json(self, key: str) -> Any | None:
+        """Read a JSON value, returning ``None`` on miss or malformed payload."""
+        raw = await self._ensure_client().get(key)
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+
+    async def set_json(self, key: str, payload: Any, ttl: int | None = None) -> None:
+        """Store a JSON value with a TTL (defaults to the shared cache TTL)."""
+        resolved_ttl = ttl if ttl is not None else get_settings().redis_cache_ttl_seconds
+        await self._ensure_client().set(
+            key, json.dumps(payload, default=str), ex=int(resolved_ttl)
+        )
+
     # ------------------------------------------------------- fixed windows
     _INCREMENT_WINDOW_SCRIPT = """
 local current = redis.call('INCR', KEYS[1])
@@ -168,3 +186,13 @@ return {current, ttl}
 def get_redis() -> RedisClient:
     """Process-wide singleton accessor (lazy — never connects at import)."""
     return RedisClient.get_instance()
+
+
+def get_redis_if_ready() -> RedisClient | None:
+    """Return the singleton only if it was already created by the app wiring.
+
+    Read-path caches use this so importing/using a repository never triggers a
+    new Redis connection attempt (unit tests and workers without an app stay
+    hermetic); the API initialises the singleton during startup.
+    """
+    return RedisClient._instance  # noqa: SLF001 - same module owns the state

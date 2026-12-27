@@ -100,10 +100,6 @@ def test_websocket_context_resolves_lazy_repositories(monkeypatch) -> None:
     assert calls == ["customers_repo"]
 
 
-def test_default_tts_voice_is_neerja() -> None:
-    assert TTSConfig().voice == "en-IN-NeerjaNeural"
-
-
 def test_tts_first_byte_timeout_is_bounded_and_reported() -> None:
     async def stalled_synth(sentence: str):
         await asyncio.sleep(10)

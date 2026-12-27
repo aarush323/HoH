@@ -1,0 +1,69 @@
+# Non-secret runtime configuration shared by the API, workers and migration Job.
+# Every key is a canonical Settings field (src/core/config.py).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backend-config
+  labels:
+    app.kubernetes.io/part-of: early-signal
+data:
+  ENVIRONMENT: production
+  DEMO_MODE: "false"
+  SEED_DEMO_USERS: "false"
+  CORS_ORIGINS: https://early-signal.example.com
+
+  # --- PostgreSQL (CloudNativePG RW service) ---
+  POSTGRES_HOST: early-signal-pg-rw
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: early_signal
+  POSTGRES_POOL_SIZE: "10"
+  POSTGRES_MAX_OVERFLOW: "20"
+  POSTGRES_CONNECT_TIMEOUT_SECONDS: "10"
+
+  # --- Cassandra (RF=3 via NetworkTopologyStrategy) ---
+  CASSANDRA_CONTACT_POINTS: cassandra.early-signal.svc.cluster.local
+  CASSANDRA_PORT: "9042"
+  CASSANDRA_KEYSPACE: predelinquency
+  CASSANDRA_REPLICATION_STRATEGY: NetworkTopologyStrategy
+  CASSANDRA_REPLICATION_FACTOR: "3"
+  CASSANDRA_DATACENTER: dc1
+  CASSANDRA_CONNECT_TIMEOUT_SECONDS: "10"
+  CASSANDRA_REQUEST_TIMEOUT_SECONDS: "15"
+
+  # --- Kafka (Strimzi, internal TLS listener 9094, SCRAM-SHA-512) ---
+  KAFKA_BOOTSTRAP_SERVERS: early-signal-kafka-kafka-bootstrap:9094
+  KAFKA_SECURITY_PROTOCOL: SASL_SSL
+  KAFKA_SASL_MECHANISM: SCRAM-SHA-512
+  KAFKA_SSL_CA_FILE: /etc/kafka/tls/ca.crt
+  KAFKA_REPLICATION_FACTOR: "3"
+  KAFKA_AUTO_OFFSET_RESET: earliest
+  KAFKA_MAX_POLL_RECORDS: "100"
+  KAFKA_PRODUCER_COMPRESSION: zstd
+  KAFKA_PRODUCER_LINGER_MS: "10"
+  KAFKA_SCORING_GROUP_ID: scoring-worker
+  KAFKA_AGENT_GROUP_ID: agent-worker
+  KAFKA_DISPATCH_GROUP_ID: dispatch-worker
+  SCORING_WORKER_HEALTH_PORT: "9101"
+  AGENT_WORKER_HEALTH_PORT: "9102"
+  DISPATCH_WORKER_HEALTH_PORT: "9103"
+
+  # --- ML / EWS ---
+  EWS_MODEL_VERSION: ews-v2.0.0
+  EWS_REQUIRE_ARTIFACT_MANIFEST: "true"
+  EWS_INFERENCE_MAX_CONCURRENCY: "8"
+  EWS_INFERENCE_ACQUIRE_TIMEOUT_SECONDS: "5"
+  OMP_NUM_THREADS: "1"
+
+  # --- LangGraph durability ---
+  AGENT_WORKFLOW_TIMEOUT_SECONDS: "45"
+  LANGGRAPH_CHECKPOINT_POOL_MIN_SIZE: "2"
+  LANGGRAPH_CHECKPOINT_POOL_MAX_SIZE: "10"
+
+  # --- Resilience ---
+  CIRCUIT_BREAKER_FAILURE_THRESHOLD: "5"
+  CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS: "30"
+  CIRCUIT_BREAKER_HALF_OPEN_MAX_CALLS: "1"
+  CONNECTOR_TIMEOUT_SECONDS: "15"
+  CONNECTOR_MAX_RETRIES: "2"
+  CONNECTOR_BACKOFF_BASE_SECONDS: "0.25"
+  CONNECTOR_BACKOFF_MAX_SECONDS: "2"

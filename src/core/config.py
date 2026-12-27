@@ -149,6 +149,13 @@ class Settings(BaseSettings):
     cassandra_password: str | None = None
     cassandra_connect_timeout_seconds: int = Field(default=10, ge=1)
     cassandra_request_timeout_seconds: int = Field(default=15, ge=1)
+    # Production HA uses NetworkTopologyStrategy with RF=3 across racks. The
+    # compose default stays SimpleStrategy RF=1 so a single node still works.
+    cassandra_replication_strategy: Literal[
+        "SimpleStrategy", "NetworkTopologyStrategy"
+    ] = "SimpleStrategy"
+    cassandra_replication_factor: int = Field(default=1, ge=1, le=5)
+    cassandra_datacenter: str = Field(default="dc1", max_length=48)
 
     # --------------------------------------------------------------- kafka
     kafka_bootstrap_servers: str = "kafka:9092"
@@ -157,6 +164,9 @@ class Settings(BaseSettings):
     kafka_group_prefix: str = Field(default="early-signal", max_length=64)
     kafka_auto_offset_reset: Literal["earliest", "latest"] = "earliest"
     kafka_max_poll_records: int = Field(default=100, ge=1, le=5000)
+    # Partitions in one poll batch processed concurrently. Each partition's
+    # messages stay strictly ordered; this only bounds cross-partition fan-out.
+    kafka_max_concurrent_batches: int = Field(default=8, ge=1, le=64)
     kafka_poll_timeout_ms: int = Field(default=1000, ge=100, le=60_000)
     kafka_session_timeout_ms: int = Field(default=30_000, ge=1000)
     kafka_max_poll_interval_ms: int = Field(default=300_000, ge=1000)
@@ -169,6 +179,9 @@ class Settings(BaseSettings):
     kafka_sasl_mechanism: str | None = None
     kafka_sasl_username: str | None = None
     kafka_sasl_password: str | None = None
+    # PEM CA bundle for SSL/SASL_SSL listeners (Strimzi mounts its cluster CA
+    # into every client pod). Empty means the system trust store is used.
+    kafka_ssl_ca_file: str | None = None
     kafka_topic_telemetry: str = TOPIC_TELEMETRY_RAW
     kafka_topic_risk_scored: str = TOPIC_RISK_SCORED
     kafka_topic_interventions: str = TOPIC_INTERVENTIONS
@@ -234,6 +247,12 @@ class Settings(BaseSettings):
     ews_inference_max_concurrency: int = Field(default=8, ge=1, le=128)
     ews_inference_acquire_timeout_seconds: float = Field(default=5.0, gt=0, le=120)
 
+    # ------------------------------------------- LangGraph checkpoint pool
+    # Production checkpointer connections are pooled (never a single shared
+    # connection), so concurrent API/worker resumptions don't serialise.
+    langgraph_checkpoint_pool_min_size: int = Field(default=2, ge=1, le=50)
+    langgraph_checkpoint_pool_max_size: int = Field(default=10, ge=1, le=100)
+
     # -------------------------------------------------------------- twilio
     twilio_enabled: bool = False
     twilio_account_sid: str | None = Field(default=None, repr=False)
@@ -280,6 +299,9 @@ class Settings(BaseSettings):
     ews_bundle_file: str = "bundle.joblib"
     ews_lgb_file: str = "lgb_model.txt"
     ews_seq_file: str = "seq_model.pt"
+    # A manifest.json (hashes per artifact) is verified whenever present. In
+    # production this flag makes its absence a hard startup failure.
+    ews_require_artifact_manifest: bool = False
     ews_sequence_weeks: int = Field(default=12, ge=1, le=52)
     ews_high_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
     ews_medium_threshold: float = Field(default=0.30, ge=0.0, le=1.0)
@@ -337,6 +359,7 @@ class Settings(BaseSettings):
         "kafka_sasl_mechanism",
         "kafka_sasl_username",
         "kafka_sasl_password",
+        "kafka_ssl_ca_file",
         mode="before",
     )
     @classmethod
@@ -408,6 +431,14 @@ class Settings(BaseSettings):
         if self.circuit_breaker_half_open_max_calls > self.circuit_breaker_failure_threshold:
             raise ValueError(
                 "CIRCUIT_BREAKER_HALF_OPEN_MAX_CALLS must be <= CIRCUIT_BREAKER_FAILURE_THRESHOLD"
+            )
+        if (
+            self.langgraph_checkpoint_pool_max_size
+            < self.langgraph_checkpoint_pool_min_size
+        ):
+            raise ValueError(
+                "LANGGRAPH_CHECKPOINT_POOL_MAX_SIZE must be >= "
+                "LANGGRAPH_CHECKPOINT_POOL_MIN_SIZE"
             )
         if self.kafka_security_protocol.startswith("SASL"):
             if not self.kafka_sasl_username or not self.kafka_sasl_password:
@@ -522,7 +553,9 @@ class Settings(BaseSettings):
             kwargs["sasl_plain_username"] = self.kafka_sasl_username or ""
             kwargs["sasl_plain_password"] = self.kafka_sasl_password or ""
         if protocol in {"SSL", "SASL_SSL"}:
-            kwargs["ssl_context"] = ssl.create_default_context()
+            kwargs["ssl_context"] = ssl.create_default_context(
+                cafile=self.kafka_ssl_ca_file or None
+            )
         return kwargs
 
     @property

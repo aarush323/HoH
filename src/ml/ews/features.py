@@ -116,6 +116,16 @@ class CategoryCodec:
             df[c] = pd.Categorical(df[c].astype(str), categories=self.levels[c])
         return df
 
+    def _code_map(self, col: str) -> dict[str, float]:
+        """Level -> positional code, cached (levels are immutable after fit)."""
+        cache = self.__dict__.setdefault("_code_maps", {})
+        levels = self.levels[col]
+        mapping = cache.get(col)
+        if mapping is None or len(mapping) != len(levels):
+            mapping = {value: float(i) for i, value in enumerate(levels)}
+            cache[col] = mapping
+        return mapping
+
     def encode_row(self, row, cols):
         """Encode one row into the numeric matrix LightGBM consumes.
 
@@ -125,12 +135,7 @@ class CategoryCodec:
         vector = np.empty((1, len(cols)), dtype=np.float64)
         for i, c in enumerate(cols):
             if c in self.levels:
-                levels = self.levels[c]
-                value = str(row.get(c))
-                try:
-                    vector[0, i] = float(levels.index(value))
-                except ValueError:
-                    vector[0, i] = np.nan
+                vector[0, i] = self._code_map(c).get(str(row.get(c)), np.nan)
             else:
                 try:
                     vector[0, i] = float(row.get(c, np.nan))

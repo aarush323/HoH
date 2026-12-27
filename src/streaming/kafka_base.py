@@ -7,6 +7,13 @@ Design guarantees (docs/HLD.md sections 2-3, docs/LLD.md section 2.2):
 * ``KafkaWorker`` consumes with ``enable_auto_commit=False`` and commits an
   offset only after the handler (or the DLQ publish for a poison pill) has
   succeeded.
+* One poll batch is processed per ``(topic, partition)`` group: messages inside
+  a partition stay strictly ordered while partitions run concurrently under a
+  semaphore sized by ``KAFKA_MAX_CONCURRENT_BATCHES`` (default 8). Each
+  partition commits its own prefix offset as soon as its work is durable.
+* Produced records are pipelined - only the broker-ack future is collected
+  while handling - and every collected ack is awaited (logged + re-raised on
+  failure) before the offset of the record that produced it is committed.
 * Transient failures are retried three times with exponential backoff; once
   exhausted, the message is published to ``predelinquency.dlq`` as a
   ``DLQEnvelope`` and its offset is committed so the partition never stalls.
@@ -23,6 +30,8 @@ from __future__ import annotations
 import abc
 import asyncio
 import contextlib
+import contextvars
+import inspect
 import json
 import random
 import signal
@@ -74,6 +83,23 @@ except Exception:  # pragma: no cover - exercised when aiokafka is absent
 
 DEFAULT_CORRELATION_HEADER = "correlation_id"
 DEFAULT_SCHEMA_VERSION = SCHEMA_VERSION
+
+#: Per-message bucket of broker-ack futures produced while handling one record.
+#: Each partition task binds its own list so acks can be awaited (and failures
+#: surfaced) before that partition's offset commit, while sends across records
+#: stay pipelined instead of being acknowledged one at a time.
+_PRODUCED_FUTURES: contextvars.ContextVar[list[Any] | None] = contextvars.ContextVar(
+    "early_signal_produced_futures", default=None
+)
+
+
+def _ack_future(result: Any) -> Any | None:
+    """Return an awaitable broker-ack future, or ``None`` for inline fakes."""
+    if result is None:
+        return None
+    if inspect.isawaitable(result):
+        return result
+    return None
 
 
 def topic_partition(topic: str, partition: int) -> Any:
@@ -290,18 +316,17 @@ class IdempotentProducer:
         if not self._started:
             await self.start()
 
-    async def send(
+    def _encode(
         self,
-        topic: str,
         value: Any,
         *,
-        key: str | bytes | None = None,
-        headers: Sequence[tuple[str, bytes]] | Mapping[str, Any] | None = None,
-        correlation_id: str | None = None,
-        event_type: str | None = None,
-        schema_version: str | None = None,
-    ) -> Any:
-        await self._ensure_started()
+        key: str | bytes | None,
+        headers: Sequence[tuple[str, bytes]] | Mapping[str, Any] | None,
+        correlation_id: str | None,
+        event_type: str | None,
+        schema_version: str | None,
+    ) -> tuple[bytes, Any, list[tuple[str, bytes]]]:
+        """Encode one record exactly once (payload + key + headers)."""
         payload = serialize_value(value)
         if headers is None:
             header_list = build_headers(
@@ -317,6 +342,60 @@ class IdempotentProducer:
         else:
             header_list = list(headers)
         key_bytes = key.encode("utf-8") if isinstance(key, str) else key
+        return payload, key_bytes, header_list
+
+    async def send(
+        self,
+        topic: str,
+        value: Any,
+        *,
+        key: str | bytes | None = None,
+        headers: Sequence[tuple[str, bytes]] | Mapping[str, Any] | None = None,
+        correlation_id: str | None = None,
+        event_type: str | None = None,
+        schema_version: str | None = None,
+    ) -> Any:
+        """Send one record and confirm delivery.
+
+        Inside a worker poll batch the ack future is collected so sends pipeline
+        and the offset commit waits for it; everywhere else (e.g. the ingest
+        API) the ack is awaited here so "accepted" really means "broker has it".
+        """
+        result = await self.send_nowait(
+            topic,
+            value,
+            key=key,
+            headers=headers,
+            correlation_id=correlation_id,
+            event_type=event_type,
+            schema_version=schema_version,
+        )
+        if _PRODUCED_FUTURES.get() is not None:
+            return result
+        pending = _ack_future(result)
+        return await pending if pending is not None else result
+
+    async def send_nowait(
+        self,
+        topic: str,
+        value: Any,
+        *,
+        key: str | bytes | None = None,
+        headers: Sequence[tuple[str, bytes]] | Mapping[str, Any] | None = None,
+        correlation_id: str | None = None,
+        event_type: str | None = None,
+        schema_version: str | None = None,
+    ) -> Any:
+        """Pipelined send: enqueue and return the broker-ack future."""
+        await self._ensure_started()
+        payload, key_bytes, header_list = self._encode(
+            value,
+            key=key,
+            headers=headers,
+            correlation_id=correlation_id,
+            event_type=event_type,
+            schema_version=schema_version,
+        )
         result = await self._producer.send(
             topic, value=payload, key=key_bytes, headers=header_list
         )
@@ -476,6 +555,10 @@ class KafkaWorker(abc.ABC):
             if max_poll_records is None
             else int(max_poll_records)
         )
+        # Cross-partition fan-out bound for one poll batch.
+        self.max_concurrent_batches = max(
+            1, int(self.settings.kafka_max_concurrent_batches)
+        )
         self._producer = producer
         self._consumer = consumer
         self._owns_producer = producer is None
@@ -484,6 +567,7 @@ class KafkaWorker(abc.ABC):
         self._health: HealthServer | None = None
         self._install_signals = install_signal_handlers
         self._stop_event: asyncio.Event | None = None
+        self._commit_lock: asyncio.Lock | None = None
         self._started = False
         self._started_at: datetime | None = None
         self._messages_processed = 0
@@ -583,6 +667,9 @@ class KafkaWorker(abc.ABC):
         self._started_at = utcnow()
         self._started = True
 
+    async def on_stop(self) -> None:
+        """Worker-specific teardown hook (run after drain, before exit)."""
+
     async def stop(self) -> None:
         self.request_stop()
         if self._health is not None:
@@ -597,6 +684,8 @@ class KafkaWorker(abc.ABC):
         if self._consumer is not None:
             with contextlib.suppress(Exception):
                 await self._consumer.stop()
+        with contextlib.suppress(Exception):
+            await self.on_stop()
         self._started = False
 
     def _install_signal_handlers(self) -> None:
@@ -740,44 +829,154 @@ class KafkaWorker(abc.ABC):
         return sum(len(messages) for messages in batches.values())
 
     async def _drain(self, batches: Mapping[Any, Sequence[Any]]) -> None:
-        """Process a poll batch with prefix-only offset commits."""
-        pending: dict[Any, int] = {}
-        stop_after_batch = False
-        for tp, messages in batches.items():
-            for message in messages:
-                if self.stopping:
-                    # Graceful drain: do not start new messages. Uncommitted
-                    # offsets are redelivered after rebalance.
-                    stop_after_batch = True
-                    break
-                ctx = self._context(message)
-                committed = await self._process(ctx)
-                if committed:
-                    pending[topic_partition(ctx.topic, ctx.partition)] = ctx.offset + 1
-                else:
-                    # DLQ publish failed: keep the message uncommitted and
-                    # hand its offset back so the batch can be replayed.
-                    with contextlib.suppress(Exception):
-                        await self._consumer.seek(
-                            topic_partition(ctx.topic, ctx.partition), ctx.offset
-                        )
-                    stop_after_batch = True
-                    break
-            if stop_after_batch:
+        """Process one poll batch with bounded per-partition concurrency.
+
+        Messages inside a partition stay strictly ordered; distinct partitions
+        run concurrently under a semaphore sized by
+        ``KAFKA_MAX_CONCURRENT_BATCHES``. Each partition commits its own
+        prefix offset after its produced records are acknowledged, so a slow
+        partition never holds back the others and a failed send never gets
+        committed.
+        """
+        groups = [(tp, messages) for tp, messages in batches.items() if messages]
+        if not groups:
+            return
+        semaphore = asyncio.Semaphore(
+            max(1, min(self.max_concurrent_batches, len(groups)))
+        )
+        results = await asyncio.gather(
+            *(
+                asyncio.create_task(
+                    self._drain_partition(tp, messages, semaphore)
+                )
+                for tp, messages in groups
+            ),
+            # Settle every partition before surfacing a failure so no handler
+            # is left running (and unawaited) behind a failing sibling.
+            return_exceptions=True,
+        )
+        failures = [result for result in results if isinstance(result, BaseException)]
+        if failures:
+            raise next(
+                (
+                    failure
+                    for failure in failures
+                    if not isinstance(failure, asyncio.CancelledError)
+                ),
+                failures[0],
+            )
+
+    async def _drain_partition(
+        self, tp: Any, messages: Sequence[Any], semaphore: asyncio.Semaphore
+    ) -> None:
+        async with semaphore:
+            await self._process_partition(tp, messages)
+
+    async def _process_partition(
+        self, tp: Any, messages: Sequence[Any]
+    ) -> None:
+        # (message offset, commit offset, ack futures produced by the handler)
+        completed: list[tuple[int, int, list[Any]]] = []
+        seek_offset: int | None = None
+        for message in messages:
+            if self.stopping:
+                # Graceful drain: finish what is in flight, start nothing new.
+                # Uncommitted offsets are redelivered after rebalance.
                 break
-        if pending:
+            ctx = self._context(message)
+            produced: list[Any] = []
+            token = _PRODUCED_FUTURES.set(produced)
             try:
+                committed = await self._process(ctx)
+            finally:
+                _PRODUCED_FUTURES.reset(token)
+            if not committed:
+                # DLQ publish failed: keep the message uncommitted, drain its
+                # acks best-effort and replay from this offset.
+                await self._discard_produced(produced)
+                seek_offset = ctx.offset
+                break
+            completed.append((ctx.offset, ctx.offset + 1, produced))
+
+        last_commit: int | None = None
+        for index, (message_offset, commit_offset, produced) in enumerate(completed):
+            try:
+                await self._flush_produced(
+                    produced, tp=tp, offset=message_offset
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # The record that produced the failed ack must be replayed;
+                # nothing at or after it may be committed.
+                seek_offset = message_offset
+                for _, _, later in completed[index:]:
+                    await self._discard_produced(later)
+                break
+            last_commit = commit_offset
+
+        if last_commit is not None:
+            await self._commit_offsets({tp: last_commit})
+        if seek_offset is not None and self._consumer is not None:
+            with contextlib.suppress(Exception):
+                await self._consumer.seek(tp, seek_offset)
+
+    async def _flush_produced(
+        self, produced: Sequence[Any], *, tp: Any, offset: int
+    ) -> None:
+        """Await broker acks for one record; log and raise the first failure."""
+        pending = [future for future in (_ack_future(item) for item in produced) if future]
+        if not pending:
+            return
+        outcomes = await asyncio.gather(*pending, return_exceptions=True)
+        failure = next(
+            (outcome for outcome in outcomes if isinstance(outcome, BaseException)),
+            None,
+        )
+        if failure is None:
+            return
+        self.log.error(
+            "producer_ack_failed",
+            worker=self.name,
+            topic=getattr(tp, "topic", None),
+            partition=getattr(tp, "partition", None),
+            offset=offset,
+            error_type=type(failure).__name__,
+            error=str(failure),
+        )
+        if isinstance(failure, asyncio.CancelledError):
+            # A cancelled ack may mean the record was never delivered; replay
+            # the message rather than tearing down the partition task.
+            raise RuntimeError("producer acknowledgement was cancelled") from failure
+        raise failure
+
+    async def _discard_produced(self, produced: Sequence[Any]) -> None:
+        """Best-effort drain of acks that will never be committed."""
+        pending = [future for future in (_ack_future(item) for item in produced) if future]
+        if not pending:
+            return
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _commit_offsets(self, offsets: Mapping[Any, int]) -> None:
+        if not offsets or self._consumer is None:
+            return
+        if self._commit_lock is None:
+            self._commit_lock = asyncio.Lock()
+        try:
+            async with self._commit_lock:
                 await self._consumer.commit(
                     {
                         tp: offset_and_metadata(offset)
-                        for tp, offset in pending.items()
+                        for tp, offset in offsets.items()
                     }
                 )
-            except Exception as exc:  # commit failure => at-least-once replay
-                self.log.error(
-                    "offset_commit_failed", worker=self.name, error=str(exc)
-                )
-                record_kafka_commit_failure(worker=self.name)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # commit failure => at-least-once replay
+            self.log.error(
+                "offset_commit_failed", worker=self.name, error=str(exc)
+            )
+            record_kafka_commit_failure(worker=self.name)
 
     # -- message handling --------------------------------------------------
     def _context(self, message: Any) -> MessageContext:
@@ -919,7 +1118,7 @@ class KafkaWorker(abc.ABC):
         }
         payload = DLQEnvelope(**fields)
         try:
-            await self._producer.send(
+            sent = await self._producer.send(
                 self.settings.kafka_topic_dlq,
                 value=serialize_value(payload),
                 key=(
@@ -933,6 +1132,13 @@ class KafkaWorker(abc.ABC):
                     SCHEMA_VERSION,
                     extra={"source_topic": ctx.topic},
                 ),
+            )
+            # The source offset may only be committed once the DLQ record is
+            # actually acknowledged by the broker.
+            await self._flush_produced(
+                [sent],
+                tp=topic_partition(ctx.topic, ctx.partition),
+                offset=ctx.offset,
             )
         except Exception as dlq_exc:  # noqa: BLE001
             log.error(
@@ -962,7 +1168,13 @@ class KafkaWorker(abc.ABC):
         correlation_id: str | None = None,
         event_type: str | None = None,
     ) -> Any:
-        """Produce an event with standard headers via the injected producer."""
+        """Produce an event with standard headers via the injected producer.
+
+        Inside a poll batch the record is pipelined: only the broker-ack future
+        is collected, and :meth:`_flush_produced` awaits it before the offset
+        commit. Outside a poll batch the ack is awaited inline so direct
+        ``handle()`` calls keep at-least-once delivery.
+        """
         payload = serialize_value(event)
         headers = build_headers(
             ensure_correlation_id(correlation_id or get_correlation_id()),
@@ -970,9 +1182,24 @@ class KafkaWorker(abc.ABC):
             SCHEMA_VERSION,
         )
         key_bytes = key.encode("utf-8") if isinstance(key, str) else key
-        return await self._producer.send(
-            topic, value=payload, key=key_bytes, headers=headers
-        )
+        producer = self._producer
+        pipelined = getattr(producer, "send_nowait", None)
+        if callable(pipelined):
+            result = await pipelined(
+                topic, value=payload, key=key_bytes, headers=headers
+            )
+        else:
+            result = await producer.send(
+                topic, value=payload, key=key_bytes, headers=headers
+            )
+        bucket = _PRODUCED_FUTURES.get()
+        if bucket is not None:
+            bucket.append(result)
+        else:
+            pending = _ack_future(result)
+            if pending is not None:
+                result = await pending
+        return result
 
     @abc.abstractmethod
     async def handle(self, ctx: MessageContext, value: Any) -> None:
